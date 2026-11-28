@@ -75,22 +75,9 @@
   // 改网址，这正是产品承诺的"随时可以手动介入"。
   var q = new URLSearchParams(location.search);
   var failedUrl = q.get('url') || '';
-  // 主进程记下的"上一个真的打开过的页面"。有这个值，返回就**直接导航过去**，
-  // 不用依赖浏览器历史（历史里那条失败条目加载不了，goBack 会被静默吞掉 ——
-  // 表现就是"点了返回页面不动"，2026-11-29 修）。
-  var prevUrl = q.get('prev') || '';
   var errCode = q.get('code') || '';
   var errText = q.get('text') || '';
   document.getElementById('url').textContent = failedUrl || '(未知网址)';
-
-  var backBtn = document.getElementById('back');
-  if (prevUrl) {
-    var backHost = '';
-    try { backHost = new URL(prevUrl).host; } catch (e) { backHost = ''; }
-    // 告诉用户"会回到哪"，而不是一个含糊的"上一页" —— 出错时人多半已经慌了，
-    // 按钮上写着目的地，点下去才有底。
-    backBtn.textContent = backHost ? '返回 ' + backHost : '返回上一页';
-  }
 
   var REASONS = {
     '-3': '网络中断（ERR_INTERNET_DISCONNECTED）',
@@ -139,10 +126,11 @@
     if (u) location.href = u;
   });
   document.getElementById('back').addEventListener('click', function () {
-    // 有 prev 就直接回那一页 —— 历史里那条失败条目加载不了，history.back()
-    // 会被浏览器静默吞掉（实测：点了 URL 和 history.length 都不动）。
-    var u = toUrl(prevUrl);
-    if (u) location.href = u;
+    // 交给主进程：它按历史条目一个个退，跳过"打不开的地址"和错误页本身。
+    // 页面自己 history.back() 会正好落回那条打不开的条目 → 又失败（实测）。
+    // 桥只对 file:// 页面暴露，主进程还会再校验 sender，站点调不动这个。
+    var b = window.__ai_browser__;
+    if (b && typeof b.navBack === 'function') b.navBack();
     else history.back();
   });
   var go = document.getElementById('go');

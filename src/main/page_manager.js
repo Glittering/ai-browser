@@ -145,6 +145,9 @@ const WINDOW_OPEN_NAV_WAIT_MS = 2000;
 // （深链 4 发、表单键入 3 发、空 profile、真实 profile 各 1 发，全 0）。没有那一发
 // 就没法谈判据 —— 那就让它自己把现场留下，别再猜。
 const CAPTCHA_WALL_RE = /wappass\.baidu\.com|antispider|\/captcha|captcha\.|verify\.baidu\.com|\/sorry\/|challenge-platform/i;
+// 我们自己加载的错误页（file://…/renderer/error_page.html?url=…&code=…）。
+// 它只是展示层的临时文档，不该被当成"一个可返回的页面"。
+const ERROR_PAGE_RE = /\/renderer\/error_page\.html/;
 
 // 具名按键 → CDP Input.dispatchKeyEvent 参数。agent 用自然名字（'Delete'、
 // 'Escape'、'ArrowRight'、'a'）而不是让人去查 Windows 虚拟键码。
@@ -342,11 +345,9 @@ class PageManager {
     // tabId -> 上一次主框架导航的 URL。只为"撞上验证码墙时把上一页记下来"存在：
     // 判据必须拿这一发对差（从哪来的、前面发了什么），只记一个验证页 URL 等于没记。
     this._lastMainUrl = new Map();
-    // tabId -> 最近一次**真的 commit 了**的 http(s) 网址。和 _lastMainUrl 的区别：
-    // _lastMainUrl 由 did-frame-navigate 更新，失败的那一发也会写进去（风控现场
-    // 恰恰需要"失败的这一发"）；这张表只由 did-navigate 更新，失败导航不 commit，
-    // 所以它永远指向"上一个能打开的页面"。错误页的「返回」靠它（见 back()）。
-    this._goodUrl = new Map();
+    // tabId -> Set<url>：这个 tab 上"刚加载失败过"的地址。返回时要跳过它们，
+    // 否则会落回那条打不开的条目 → 重新请求 → 又失败（见 did-fail-load 与 back()）。
+    this._failedNav = new Map();
     this.networkMonitor = new NetworkMonitor({}, { captureEnabled: NETWORK_CAPTURE_DEFAULT });
     this.canvasMonitor = new CanvasMonitor();
     this._canvasBindings = new Map(); // bindingName -> tabId（hook 回传时据此归 tab）
@@ -900,64 +901,48 @@ class PageManager {
   }
 
   /**
-   * 记"这个 tab 最近一次真的打开了的网址"。
+   * "返回"的唯一入口（工具条按钮 / 错误页上的按钮 / 快捷键都走这里）。
    *
-   * 为什么要有这张表（2026-11-29 用户报的阿里活动页）：
-   * 导航失败时 Chromium 会把失败的那一发也留在历史里（chrome-error://chromewebdata/），
-   * 我们又 loadURL 一张错误页 —— 历史于是变成 [原页面, 失败条目, 错误页]。
-   * 用户点返回 → 落回"失败条目" → 重新请求 → 又失败 → 又挂错误页，界面上
-   * 就是"怎么点都停在错误页"。实测：一次失败让 history.length 从 4 变 6，
-   * 而在错误页上连续调 history.back() 两次，URL 和 length **纹丝不动** ——
-   * 回退被 Chromium 静默吞掉了（目标条目不可加载，导航直接 abort）。
+   * **只用历史栈，不另记"上一个页面"**。记住单值只能退一层，用户再点一次就
+   * 落到那张错误页上，等于换个死循环（2026-11-29 用户当场指出）。
    *
-   * 所以错误页上的"返回"不再赌历史栈，而是直接导航回这条记录（见 back()）。
+   * 做法：从当前条目往前逐个看，**跳过两类垃圾条目**，落到第一个真实页面上；
+   * 再点一次就从那个位置继续往前找 —— 所以"继续返回"是一路能退的。
    *
-   * 只认 did-navigate（= 主帧真的 commit 了）。did-frame-navigate 在失败时也 fire，
-   * 用它记会把"失败的那个网址"当成好页面。
-   */
-  _noteGoodUrl(tabId, url) {
-    const u = String(url || '');
-    // 错误页/占位页都是 file://，不是"打开过的网页"，别让它们覆盖记录。
-    if (!/^https?:/i.test(u)) return;
-    if (this._goodUrl.get(tabId) === u) return;
-    this._goodUrl.set(tabId, u);
-  }
-
-  /** 这个 tab 最近一次真的打开了的网址；没有（新标签页还没成功导航过）返回 ''。 */
-  goodUrlOf(tabId) {
-    return this._goodUrl.get(tabId) || '';
-  }
-
-  /**
-   * "返回"的唯一入口（工具条按钮、错误页上的按钮、快捷键都走这里）。
+   *   ① 我们自己加载的错误页（file://…/error_page.html）—— 展示层临时文档，
+   *      不该成为落点；
+   *   ② 刚加载失败过的地址（_failedNav）—— 点回去只会重新失败一次，
+   *      然后又被错误页接住，看效果就是"点了没反应"。
    *
-   * 两种情况：
-   *   当前停在我们自己的错误页 → 直接导航回上一个真实页面。不用 goBack，
-   *     因为历史里那条失败条目加载不了，回退会被吞（现象是"点了没反应"）。
-   *   其他情况 → Chromium 原生历史，和以前一样。
+   * 为什么不是"删掉这些条目"：Chromium 不提供删除单条历史的 API，
+   * `loadURL(url,{replace:true})` 对失败条目也不生效（实测过）。跳过是唯一
+   * 能既保持"一步一层"、又不让用户撞墙的做法。
    *
-   * 返回 true 表示"动作已经发出"，false 表示"无处可退"（按钮该是灰的）。
+   * 返回 true 表示动作已发出，false 表示前面没有可退的真实页面（按钮该是灰的）。
    */
   back(tabId) {
     const id = tabId === undefined ? this.activeTab : tabId;
     const view = this._getView(id);
     const wc = view && view.webContents;
     if (!wc || wc.isDestroyed()) return false;
-    let cur = '';
-    try { cur = String(wc.getURL() || ''); } catch (_) { cur = ''; }
-    if (/\/renderer\/error_page\.html/.test(cur)) {
-      const prev = this._goodUrl.get(id) || '';
-      // prev 为空 = 这个 tab 从来没成功打开过任何页面（新标签页直接撞了失败），
-      // 那就没有"上一页"可回，交给原生历史碰碰运气。
-      if (prev) {
-        this.navigate(prev, id).catch(() => {});
-        return true;
+    const nh = wc.navigationHistory;
+    if (!nh) return false;
+    const entries = typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
+    const idx = typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
+    if (entries.length && idx >= 0) {
+      const failed = this._failedNav.get(id);
+      const isJunk = (u) => ERROR_PAGE_RE.test(u) || (!!failed && failed.has(u));
+      let target = -1;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (!isJunk(String((entries[i] && entries[i].url) || ''))) { target = i; break; }
       }
-    }
-    if (wc.navigationHistory && wc.navigationHistory.canGoBack()) {
-      wc.navigationHistory.goBack();
+      if (target < 0) return false;           // 前面全是垃圾条目，没有真实页面
+      if (typeof nh.goToIndex === 'function') nh.goToIndex(target);
+      else nh.goBack();
       return true;
     }
+    // 拿不到条目（老内核 / 异常状态）就退回原生回退，至少不会假装什么都没发生
+    if (nh.canGoBack()) { nh.goBack(); return true; }
     return false;
   }
 
@@ -967,7 +952,7 @@ class PageManager {
     this._tabUsedAt.delete(tabId);
     this._pendingNavUrl.delete(tabId);
     this._lastMainUrl.delete(tabId);
-    this._goodUrl.delete(tabId);
+    this._failedNav.delete(tabId);
     if (!gid || gid === tabGroup.HUMAN_GROUP) return;
     // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组，下次同名 agent
     // 重连还会复用那个组的编号/颜色，看起来像"上一轮的残留"。
@@ -4686,7 +4671,12 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 还在（或者刚变成"提交出去的内容"），跟着清等于保护从来没生效过。
     view.webContents.on('did-navigate', (_e, navUrl) => {
       this._setDraft(tabId, false);
-      this._noteGoodUrl(tabId, navUrl);
+      // 这一页现在真的打开了 → 从"失败名单"里划掉，下次返回可以落在它上面
+      // （比如站点恢复了、用户点重试成功了）。
+      try {
+        const failed = this._failedNav.get(tabId);
+        if (failed && navUrl) failed.delete(String(navUrl));
+      } catch (_) { /* 记账失败不许影响导航 */ }
     });
     // 风控墙的导航侧记录 + "上一页"追踪（判据要拿这一发对差，见 _recordCaptchaWall）。
     // 用 did-frame-navigate 而不是只挂 did-navigate：百度的验证经常藏在**子帧**里，
@@ -4945,36 +4935,29 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         url: String(validatedURL || ''),
         code: String(errorCode),
         text: String(errorDescription || ''),
-        // 错误页自己也要知道"该退回哪一页"：工具条上的返回、页面里的
-        // 「返回上一页」都不用再猜历史（见 back()）。
-        prev: this._goodUrl.get(tabId) || '',
       });
 
-      // 错误页要不要**顶掉**当前那条历史，取决于"失败的那一发有没有占住当前条目"。
+      // 记下"这个地址刚失败过"。
       //
-      // 不加判断地 push 是这次 bug 的另一半：失败导航本身已经留了一条
-      // （chrome-error://chromewebdata/），我们再追加一张错误页，历史变成
-      // [原页面, 失败条目, 错误页]；用户点返回落回失败条目 → 重新请求 →
-      // 又失败 → 又追加 —— 用户看到的就是"永远停在这张错误页上"。
-      // 当前条目就是这次失败时用 replace 顶掉它，历史回到 [原页面, 错误页]，
-      // 原生 goBack 也能一步回去。
-      // 反过来，当前条目还是原来的好页面（失败导航没占条目）时**不能** replace，
-      // 否则会把好页面一起顶掉，用户连点返回会静默跳过它。
-      let replaceEntry = false;
+      // 为什么必须单独记（2026-11-29，用 ui.history 读真栈得出的结论）：
+      // Chromium 会把失败的那一发留在历史里，条目 url 就是**原始地址**；
+      // 我们再把错误页 loadURL 进去，一次失败就让栈多出两条：
+      //   3  http://127.0.0.1:59999/        ← 失败导航自己占的
+      //   4  file:///…/error_page.html?…    ← 我们追加的
+      // 而 Electron 既没有"删除某条历史"的 API，`loadURL(url,{replace:true})`
+      // 对失败条目也**不生效**（实测：fail_snapshot 里 replace=true，栈里照样
+      // 多一条）。所以只能在返回时把这两条跳过 —— 见 back()。
       try {
-        const nh = view.webContents.navigationHistory;
-        const entries = nh && typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
-        const idx = nh && typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
-        const curEntryUrl = String((entries[idx] && entries[idx].url) || '');
-        replaceEntry = /^chrome-error:\/\//.test(curEntryUrl)
-          || (!!validatedURL && curEntryUrl === String(validatedURL));
-      } catch (_) {
-        replaceEntry = false; // 拿不到历史就按老行为追加，至少不会丢页面
-      }
+        let failed = this._failedNav.get(tabId);
+        if (!failed) { failed = new Set(); this._failedNav.set(tabId, failed); }
+        if (validatedURL) failed.add(String(validatedURL));
+        // 上限 50：一张页反复失败会往里灌，但"跳过"这件事只需要最近的一批
+        if (failed.size > 50) failed.delete(failed.values().next().value);
+      } catch (_) { /* 记账失败不许影响错误页 */ }
 
       try {
         if (!target) throw new Error('bad page path');
-        view.webContents.loadURL(target, replaceEntry ? { replace: true } : undefined);
+        view.webContents.loadURL(target);
       } catch (e) {
         console.error('[page_manager] error page load failed:', e.message);
         this._failureGuard.delete(tabId);

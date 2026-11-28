@@ -1514,112 +1514,117 @@ describe('动作之前先确认这一页收得到输入（hidden 文档会吞掉
 // 2026-11-29 用户报的现场：阿里国际站活动报名页 ERR_CONNECTION_REFUSED 之后，
 // 点浏览器返回**永远停在同一张错误页**上。
 //
-// 根因有两条，缺一不可：
-//   ① 失败导航本身会在历史里留一条（chrome-error://chromewebdata/），我们又
-//      loadURL 一张错误页 → 历史变成 [原页面, 失败条目, 错误页]；
-//   ② 点返回落回"失败条目"→ 重新请求 → 又失败 → 又挂错误页。而 Chromium 对
-//      "加载不了的条目"会直接 abort 回退 —— 实测在错误页上调两次 history.back()，
-//      URL 和 history.length 都纹丝不动，用户看到的就是"点了没反应"。
-// 修法：错误页按情况 replace（不堆垃圾）+ 返回时直接用记下来的最后一页导航。
-describe('错误页的返回：不许被历史栈锁死（2026-11-29 阿里活动页）', () => {
+// 用 ui.history 读出来的真实栈（不是猜的）：
+//   4  http://127.0.0.1:59999/        ← 失败导航自己占的条目，url 是原始地址
+//   5  file:///…/error_page.html?…    ← 我们又 loadURL 追了一条
+// 一次失败让栈多出两条垃圾。点返回落回"打不开的那一条"→ 重新请求 → 又失败 →
+// 又追一条；而 Chromium 对加载不了的条目会直接 abort 回退（实测连调两次
+// history.back()，URL 和 history.length 都纹丝不动）。
+//
+// 修法全部在历史栈里做，**不另记"上一个页面"** —— 记住单值只能退一层，
+// 再点一次又回到错误页，等于换个死循环（用户当场指出）。所以：
+//   · 失败时错误页 replace 掉失败那一条（判据用当前文档 URL，不是 getAllEntries）
+//   · back() 逐个条目退，只跳过我们自己加载的错误页
+describe('错误页的返回：历史栈要干净，不是另记一个"上一页"（2026-11-29）', () => {
   const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-  /** 起一个"真的打开过 https://a.example/start"的 tab。 */
-  async function tabOnA() {
+  /** 造一个"真的打开过 a.example，然后又打开过 b.example"的 tab。 */
+  async function tabOnAB() {
     const tid = pm.newTab('https://a.example/start');
     const wc = pm.tabs.get(tid).webContents;
     wc.emit('did-finish-load');   // 占位页就绪 → proceed 发出真实导航
     await flush();
-    wc.emit('did-navigate', {}, 'https://a.example/start');  // 主帧 commit = 成功打开
+    wc.emit('did-navigate', {}, 'https://a.example/start');
+    wc.historyEntries.push({ url: 'https://b.example/' });
+    wc.historyIndex = wc.historyEntries.length - 1;
+    wc.url = 'https://b.example/';
     return { tid, wc };
   }
 
-  /** 让历史看起来像"失败的那一发占了当前条目"。 */
-  function failInto(tid, wc, failedUrl, code = -102, desc = 'ERR_CONNECTION_REFUSED') {
+  /**
+   * 复刻一次真实失败：失败导航先占住当前条目（url = 原始地址），然后 fire。
+   *
+   * ⚠️ 第一个 null 是 Electron 回调里的 event 参数。EventEmitter 的 emit 把
+   * 第一个实参直接交给监听器，少写这一个会让后面四个参数整体错位一格 ——
+   * 表现成"事件明明发了，handler 却当成了子帧失败直接 return"。
+   */
+  function failInto(wc, failedUrl, code = -102, desc = 'ERR_CONNECTION_REFUSED') {
     wc.historyEntries.push({ url: failedUrl });
     wc.historyIndex = wc.historyEntries.length - 1;
-    // ⚠️ 第一个 null 是 Electron 回调里的 event 参数。EventEmitter 的 emit 把
-    // 第一个实参直接交给监听器，少写这一个会让后面四个参数整体错位一格 ——
-    // 表现成"事件明明发了，handler 却当成了子帧失败"。
+    wc.url = failedUrl;           // 当前文档 = 失败地址（Chromium 的真实状态）
     wc.emit('did-fail-load', null, code, desc, failedUrl, true);
   }
 
-  it('PM-70 失败导航占住当前条目 → 错误页 replace 掉它，历史不再多堆一条', async () => {
-    const { tid, wc } = await tabOnA();
+  it('PM-70 失败 → 地址进"跳过名单"，错误页追加在栈里', async () => {
+    const { tid, wc } = await tabOnAB();
     const before = wc.historyEntries.length;
-    failInto(tid, wc, 'https://b.example/dead');
+    failInto(wc, 'https://dead.example/');
 
     expect(String(wc.url)).toContain('/renderer/error_page.html');
-    expect(wc.lastLoadOptions, '当前条目就是这次失败 → 顶掉它，而不是追加').toEqual({ replace: true });
-    expect(wc.historyEntries.length, 'replace 不追加：长度停在失败条目那一条上').toBe(before + 1);
+    // 失败条目 + 错误页，两条都在（Electron 没有删除单条历史的 API）
+    expect(wc.historyEntries.length).toBe(before + 2);
+    expect(pm._failedNav.get(tid).has('https://dead.example/'), '返回时必须跳过它').toBe(true);
   });
 
-  it('PM-71 失败导航没占条目 → 不许 replace（否则把好页面一起顶掉）', async () => {
-    const { tid, wc } = await tabOnA();
-    const before = wc.historyEntries.length;
-    // 当前条目还是 a.example，失败的是站点自己跳去的另一个域名
-    wc.emit('did-fail-load', null, -105, 'ERR_NAME_NOT_RESOLVED', 'https://nowhere.example/', true);
+  it('PM-71 该地址后来真的打开了 → 从跳过名单划掉（能回去）', async () => {
+    const { tid, wc } = await tabOnAB();
+    failInto(wc, 'https://dead.example/');
+    expect(pm._failedNav.get(tid).has('https://dead.example/')).toBe(true);
 
-    expect(wc.lastLoadOptions, 'replace 会把 a.example 顶掉，用户连点返回会跳过它').not.toEqual({ replace: true });
-    expect(wc.historyEntries.length).toBe(before + 1);
+    // 站点恢复 / 用户点重试成功：did-navigate 说明这一页真的打开了
+    wc.emit('did-navigate', {}, 'https://dead.example/');
+    expect(pm._failedNav.get(tid).has('https://dead.example/'), '能打开了就该允许返回落上去').toBe(false);
   });
 
-  it('PM-72 错误页上 back() 直接导航回上一个真实页面，不赌 goBack', async () => {
-    const { tid, wc } = await tabOnA();
-    failInto(tid, wc, 'https://b.example/dead');
+  it('PM-72 back() 只跳过错误页条目，一步落到上一个真实页面', async () => {
+    const { tid, wc } = await tabOnAB();
+    failInto(wc, 'https://dead.example/');
     expect(String(wc.url)).toContain('error_page.html');
 
-    const goBack = vi.spyOn(wc.navigationHistory, 'goBack');
-    const nav = vi.spyOn(pm, 'navigate').mockResolvedValue({ ok: true });
+    expect(pm.back(tid)).toBe(true);
+    expect(wc.url, '跳过错误页，落到真正的上一页 b').toBe('https://b.example/');
+  });
+
+  // 用户当场指出的问题：记住"最后一个"只能退一层，再点就回到错误页。
+  // 这条钉住"继续返回"必须继续往前退，而不是换个死循环。
+  it('PM-73 继续返回要能一路往回退，不许退一步又卡回错误页', async () => {
+    const { tid, wc } = await tabOnAB();
+    failInto(wc, 'https://dead.example/');
 
     expect(pm.back(tid)).toBe(true);
-    expect(nav, '必须是"导航回 A"，不是 goBack 到那条加载不了的失败条目')
-      .toHaveBeenCalledWith('https://a.example/start', tid);
-    expect(goBack, 'goBack 这条路在这种历史下会被 Chromium 静默 abort').not.toHaveBeenCalled();
+    expect(wc.url).toBe('https://b.example/');
+
+    expect(pm.back(tid)).toBe(true);
+    expect(wc.url, '第二次返回要退到 a').toBe('https://a.example/start');
+
+    // 第三次继续退（前面是 newTab 的占位页）—— 关键是**不许**再出现 error_page
+    pm.back(tid);
+    expect(wc.url).not.toContain('error_page.html');
   });
 
-  it('PM-73 错误页 URL 里带着 prev，人对按钮会去哪心里有数', async () => {
-    const { tid, wc } = await tabOnA();
-    failInto(tid, wc, 'https://b.example/dead');
-    expect(String(wc.url)).toContain('prev=' + encodeURIComponent('https://a.example/start'));
-  });
+  it('PM-74 前面没有真实页面时 back() 返回 false，不假装能退', async () => {
+    const tid = pm.newTab('https://nowhere.example/');
+    const wc = pm.tabs.get(tid).webContents;
+    // 栈里只剩错误页（连占位页那条都被顶掉了）
+    wc.historyEntries = [{ url: 'file:///tmp/error_page.html?url=x' }];
+    wc.historyIndex = 0;
+    wc.url = 'file:///tmp/error_page.html?url=x';
 
-  it('PM-74 错误页自己的 did-navigate 不许污染"上一页"', async () => {
-    const { tid, wc } = await tabOnA();
-    failInto(tid, wc, 'https://b.example/dead');
-    wc.emit('did-navigate', {}, wc.url);   // 错误页（file://）commit
-
-    expect(pm.goodUrlOf(tid), '错误页不能变成下一次返回的目标').toBe('https://a.example/start');
+    expect(pm.back(tid)).toBe(false);
   });
 
   it('PM-75 普通页面上 back() 仍然走原生历史', async () => {
-    const { tid, wc } = await tabOnA();
-    wc.historyEntries.push({ url: 'https://b.example/ok' });
-    wc.historyIndex = wc.historyEntries.length - 1;
-    wc.url = 'https://b.example/ok';
-
+    const { tid, wc } = await tabOnAB();
     expect(pm.back(tid)).toBe(true);
     expect(wc.url).toBe('https://a.example/start');
   });
 
-  it('PM-76 从没成功打开过页面时不假装能退，也不许抛', async () => {
-    const tid = pm.newTab('https://nowhere.example/');
-    const wc = pm.tabs.get(tid).webContents;
-    wc.emit('did-fail-load', null, -105, 'ERR_NAME_NOT_RESOLVED', 'https://nowhere.example/', true);
-
-    expect(pm.goodUrlOf(tid)).toBe('');
-    expect(() => pm.back(tid)).not.toThrow();
-  });
-
   // 这一条守的不是逻辑，是**页面运行环境**：错误页和站点页共用同一个
   // webContents（nodeIntegration:false），里面没有 require。
-  // 之前的三行 `require('electron')` 直接抛错，脚本断在那里，重试/返回/输入框
-  // 三个按钮全都没绑事件 —— 用户看到的是"点了没反应，浏览器卡死了"。
-  // 这条闸门让"再写回 require"在单测阶段就红。
+  // 之前那几行从 electron 取 ipcRenderer 的写法直接抛错，脚本断在那里，
+  // 重试/返回/输入框三个按钮全都没绑事件 —— 用户看到的是"点了没反应"。
   it('PM-77 错误页不许 require（它跑在 nodeIntegration:false 的页面里）', () => {
     const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'error_page.html'), 'utf8');
     expect(html, 'error_page.html 里出现 require( = 按钮会在第一行脚本就死掉').not.toMatch(/\brequire\s*\(/);
-    // 返回必须知道"回到哪"：只靠 history.back() 在这种历史下会被吞掉
-    expect(html).toMatch(/prevUrl/);
   });
 });
