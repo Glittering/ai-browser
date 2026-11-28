@@ -43,6 +43,15 @@ const { ensureRunning, checkPort } = ensureMod;
 // (`ai-browser call` / `ai-browser ensure`) shares ONE implementation with this
 // server. Duplicating it here is what made "install and use" a two-step dance
 // for CLI callers: MCP auto-started the browser, the CLI did not.
+// 这个 MCP 进程的身份 —— 一次 agent 会话一个，进程内所有重连共用。
+//
+// 为什么需要它(2026-11-29 用户反馈"agent 开了一堆标签组")：组的归属以前是
+// **一次 WS 连接**，而 mcp_ws 会自动重连 —— 浏览器重启、网络抖动、断线重试，
+// 每重连一次就是一个新连接、一个新组，旧组带着页留在标签栏上。
+// 现在由进程自己报一个稳定 key：进程内的重连复用同一组；
+// 同一框架里开多个 agent（各自一个进程）仍然是各自独立的组 —— 它们干的事不一样。
+const AGENT_KEY = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 const wsClient = createWsClient({
   url: WS_URL,
   timeout: WS_TIMEOUT,
@@ -50,7 +59,8 @@ const wsClient = createWsClient({
   // 自报家门：告诉浏览器"我是一个 agent"，于是它会给我一块自己的标签组
   // （默认目标永远是组里我自己的页，绝不开在人眼前那一页上）。
   // 名字只用于标签栏上那个小圆点旁边的文字，猜不出来就留空让服务端编号。
-  hello: { label: agentLabel(), auto_workspace: true },
+  // key 是**组的归属键**：同一个进程重连不变，不同进程不同。
+  hello: { label: agentLabel(), auto_workspace: true, key: AGENT_KEY },
 });
 
 /** 从环境推断是哪个客户端在驱动我。猜不出来就返回空串（服务端会编 "Agent N"）。 */

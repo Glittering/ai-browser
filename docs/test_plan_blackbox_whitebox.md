@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| 架构 | Electron 33 + ESM；主进程 = WS JSON-RPC 服务 + CDP 网络监控；渲染端 preload = 语义提取/动作执行/事件观测 |
+| 架构 | Electron 45 + ESM；主进程 = WS JSON-RPC 服务 + CDP 网络监控；渲染端 preload = 语义提取/动作执行/事件观测 |
 | 对外入口 | ① MCP server（`browse_*` 工具，stdio）② WS JSON-RPC（`ui.*`，`ws://127.0.0.1:9223`）③ Skills（ai-browser / read-webpage / content-publish） |
 | 单测 | `npm test`（Vitest，jsdom 环境） |
 | 集成真实层 | `npm run smoke`（真实 Electron + 本地 CSP 页，自包含，失败退出码非零） |

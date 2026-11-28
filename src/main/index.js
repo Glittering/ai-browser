@@ -1,6 +1,7 @@
 // main/index.js — Electron entry v5 (multi-tab, real UI)
 // One process, one WS server, multiple tabs with real tab bar.
-import { app, BrowserWindow, BrowserView, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage } from 'electron';
+import { createView, attach, detach, raise } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -108,7 +109,7 @@ try {
 // macOS 底层仍是 NSAlert 模态循环，**会阻塞主进程**。对照实验：不弹框时 WS 4ms
 // 返回，弹框期间 8 秒无响应。一次"能自愈的异常"就这样被放大成"所有 RPC 超时"，
 // agent 那边看到的是满屏 timed_out，与真实原因（一个无关的 JS 异常）完全对不上。
-// 横幅是窗口里的一个 BrowserView：主进程照常跑，RPC 不受影响。
+// 横幅是窗口里的一个独立视图：主进程照常跑，RPC 不受影响。
 //
 // 原生框仍作为调试开关保留（AI_BROWSER_ERROR_DIALOG=1），但只在需要"停下来盯着看"
 // 时用；默认路径绝不允许阻塞。
@@ -204,18 +205,18 @@ function showNativeFatalDialog(detail) {
 //      .webContents.isDestroyed()；
 //   2. tabBarView 每次被 pushNavState 摸到时顺手体检一次，死了就重建 —— 把原来的
 //      "崩溃点"变成"自愈点"；
-//   3. 重建有节流与上限：GPU 连续崩溃时不能无限 new BrowserView（那就是另一种死循环）。
+//   3. 重建有节流与上限：GPU 连续崩溃时不能无限 new WebContentsView（那就是另一种死循环）。
 let tabBarRebuildAt = 0;
 let tabBarRebuildCount = 0;
 const TAB_BAR_REBUILD_MIN_GAP = 1500;   // 两次重建至少隔 1.5s
 const TAB_BAR_REBUILD_MAX = 8;          // 单进程生命周期内最多重建 8 次
 
-/** 造一个全新的标签栏 BrowserView 并挂进窗口。交互靠主进程全局 IPC，不用逐 view 重绑。 */
+/** 造一个全新的标签栏视图并挂进窗口。交互靠主进程全局 IPC，不用逐 view 重绑。 */
 function createTabBarView() {
-  const view = new BrowserView({
+  const view = createView({
     webPreferences: { contextIsolation: false, nodeIntegration: true },
   });
-  mainWindow.addBrowserView(view);
+  attach(mainWindow, view);
   try {
     const cb = mainWindow.getContentBounds();
     view.setBounds({ x: 0, y: 0, width: cb.width, height: TAB_BAR_HEIGHT });
@@ -262,7 +263,7 @@ function ensureTabBarAlive(force = false) {
   }
   // 摘掉悬空的旧对象（try 包裹：它可能已经被 Electron 内部拆掉了）。
   if (tabBarView) {
-    try { mainWindow.removeBrowserView(tabBarView); } catch {}
+    try { detach(mainWindow, tabBarView); } catch {}
   }
   try {
     tabBarView = createTabBarView();
@@ -309,20 +310,20 @@ function ensureErrorBanner() {
   if (isAlive(errorBannerView)) return errorBannerView;
   // 悬空的旧横幅：先从窗口摘掉，再重建。否则旧对象会一直占着 z 序位置。
   if (errorBannerView) {
-    try { mainWindow.removeBrowserView(errorBannerView); } catch {}
+    try { detach(mainWindow, errorBannerView); } catch {}
     errorBannerView = null;
   }
   if (!mainWindow || mainWindow.isDestroyed()) return null;
   // 与标签栏同样的配置（nodeIntegration + 非隔离）：横幅是我们自己的本地页面，
   // 需要 ipcRenderer 才能把「×」传回主进程。页面里没有任何远程内容。
-  errorBannerView = new BrowserView({
+  errorBannerView = createView({
     webPreferences: { contextIsolation: false, nodeIntegration: true },
   });
   try { errorBannerView.setBackgroundColor('#7f1d1d'); } catch {}
-  mainWindow.addBrowserView(errorBannerView);
+  attach(mainWindow, errorBannerView);
   // 新开 tab 会往窗口里再加一个视图；显式置顶一次，避免"横幅被后来的页面盖住"
   // 这种只在特定时序下出现的 bug。
-  try { mainWindow.setTopBrowserView(errorBannerView); } catch {}
+  try { raise(mainWindow, errorBannerView); } catch {}
   errorBannerView.webContents.loadFile(path.join(__dirname, '../renderer/error_banner.html'));
   return errorBannerView;
 }
@@ -347,9 +348,9 @@ function hideErrorBanner() {
   const view = errorBannerView;
   errorBannerView = null;
   try {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.removeBrowserView(view);
+    if (mainWindow && !mainWindow.isDestroyed()) detach(mainWindow, view);
   } catch {}
-  try { view.webContents.destroy(); } catch {}
+  try { view.webContents.close(); } catch {}
   layoutWithBanner();
 }
 
@@ -791,7 +792,7 @@ function createWindow() {
   });
   ipcMain.handle('tab:list', () => pageManager.listTabs());
 
-  // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立的 BrowserView，
+  // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，
   // 它没有别的通道能告诉主进程"把我收起来"。
   // setImmediate：不要在渲染进程自己派发的事件里销毁它所属的 frame（先让这条
   // IPC 走完，再拆视图）。
@@ -956,7 +957,7 @@ function createWindow() {
   mainWindow.on('browser-window-focus', repaintActive);
 
   // === Renderer crash handling — log only, don't kill the app ===
-  // The main BrowserWindow has no real content (it hosts BrowserViews), so a
+  // The main BrowserWindow has no real content (it hosts WebContentsViews), so a
   // renderer-gone event here is usually a transient GPU/sandbox hiccup.
   // Quitting on it makes the whole app flash-exit on startup. Just log.
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
@@ -1421,7 +1422,7 @@ app.whenReady().then(() => {
   // AI_BROWSER_ERROR_DIALOG=1（它阻塞主进程，只用于人工盯着看）。
   //
   // `crash-close` 存在的原因：收起横幅那条路（销毁视图 + 把让出去的 34px 还回去）
-  // 没法从外面点 —— 它是个独立的 BrowserView，没有 WS 入口，而 macOS 上模拟点击
+  // 没法从外面点 —— 它是个独立视图，没有 WS 入口，而 macOS 上模拟点击
   // 需要辅助功能权限（实测被拒，-10004）。不测就等于把"横幅关不掉 / 关了以后
   // 底部一直空一条"这类问题留给用户。
   const _selftest = String(process.env.AI_BROWSER_SELFTEST || '');
@@ -1461,7 +1462,7 @@ app.whenReady().then(() => {
   // 权限同理：不装 setPermissionRequestHandler 时每个请求被静默拒绝，站点要
   // pointerLock / clipboard 写入才能继续时，agent 完全看不出是被权限挡住。
   //
-  // ⚠️ 必须是 tab 的 BrowserView 实际所在的那个 session。它们用的是
+  // ⚠️ 必须是 tab 视图实际所在的那个 session。它们用的是
   // `partition: config.viewPartition`，不是 defaultSession —— 第一版传了
   // defaultSession，钩子装到了另一个 session 上，表现是"页面确实发出了下载请求
   // （服务端收到了 GET），但 will-download 从不触发、文件不落盘"。
@@ -1584,7 +1585,7 @@ function _finishCleanup() {
     networkWatchdog = null;
   }
   // Close PageManager first — it rejects pending IPC requests and tears down
-  // BrowserViews cleanly. Otherwise pending requests hang the WS server close.
+  // views cleanly. Otherwise pending requests hang the WS server close.
   if (pageManager) {
     try { pageManager.close(); } catch (e) { console.error('[index] pageManager.close error:', e.message); }
     pageManager = null;

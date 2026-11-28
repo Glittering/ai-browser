@@ -68,11 +68,18 @@ function actionsFor(role) {
   }
 }
 
+// CDP 的布尔属性有两种类型名：`boolean`（disabled / required 这类）和
+// `booleanOrUndefined`（focusable 这类"可能没定义"的）。只认前者会把 focusable
+// 整个丢掉 —— 而它正是"这东西能不能聚焦/是不是控件"的唯一 AX 信号。
+// 2026-11-29 实测 Chromium 156：tabindex=0 的 generic 容器 focusable 是
+// booleanOrUndefined；按旧判据整层 states 为空，agg 也连着失效。
+const BOOL_TYPES = { boolean: 1, booleanOrUndefined: 1 };
+
 function statesFor(node) {
   const states = [];
   for (const p of node.properties || []) {
     const v = p.value;
-    if (!v || v.type !== 'boolean' || v.value !== true) continue;
+    if (!v || !BOOL_TYPES[v.type] || v.value !== true) continue;
     if (p.name === 'read-only') { states.push('readonly'); continue; }
     if (p.name === 'hidden') continue;
     // required 在下面单独处理（要给出与 DOM 路径同一份语义）。这里跳过，
@@ -311,6 +318,35 @@ const AGG_CONTAINER_ROLES = {
   table: 1, rowgroup: 1, toolbar: 1, tablist: 1, menu: 1, tabpanel: 1, document: 1,
 };
 
+// ARIA 1.2 起，`generic` 角色的 "name from contents" 是 **prohibited**；Chromium
+// 已经按规范执行（实测 156，见 2026-11-29 wrapper 套件）。于是同一个行容器：
+//   Chromium ≤155 : generic，label = 整段预览文字的拼接（所以能打 agg:1）
+//   Chromium 156  : generic，label = 空；文字只剩在子 StaticText 上
+// DOM 读层（preload/extractor.cjs）不受影响——它按 ownText 为空 + 有子元素自己拼。
+// 两层不一致的后果很具体：`ax:true` 读同一页时，按文字找链接会命中不可点的
+// StaticText，容器自己没有 label 也就没有 agg——又回到"树里有、点不动"且没信号。
+//
+// 这里只把**控件形状**的容器补回来（focusable / 带 click 动作），不碰纯布局容器：
+// 后者本来就不该有名字，补了会让每棵树都膨胀。合成出来的 label 显式带
+// `label_synthesized:1`——读树的人必须知道这段不是内核给的，而是我们按子节点拼的。
+const CONTROL_STATES = { focusable: 1, focused: 1, clickable: 1 };
+
+function synthesizedLabel(n, descendantLabels) {
+  const isControl = (n.actions || []).indexOf('click') >= 0
+    || (n.states || []).some((s) => CONTROL_STATES[s]);
+  if (!isControl) return '';
+  const parts = [];
+  for (const raw of descendantLabels) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    // 超长子块不参与：那多半是整段正文，不是"这个控件叫什么"。
+    if (t.length > 200) continue;
+    parts.push(t);
+    if (parts.join('\n').length > 220) break;
+  }
+  return parts.join('\n');
+}
+
 export function markAggregatedLabels(tree) {
   const visit = (n) => {
     if (!n) return { labels: [] };
@@ -320,12 +356,22 @@ export function markAggregatedLabels(tree) {
       if (k.self) descendantLabels.push(k.self);
       for (const l of k.labels) descendantLabels.push(l);
     }
-    const label = String(n.label || '');
+    let label = String(n.label || '');
+    if (!label && AGG_CONTAINER_ROLES[n.role] && descendantLabels.length) {
+      const syn = synthesizedLabel(n, descendantLabels);
+      if (syn) {
+        n.label = syn;
+        n.label_synthesized = 1;
+        label = syn;
+      }
+    }
     if (AGG_CONTAINER_ROLES[n.role] && label.length >= 8 && descendantLabels.length) {
       const aggregated = descendantLabels.some((l) => l.length >= 4 && l.length < label.length && label.indexOf(l) >= 0);
       if (aggregated) n.agg = 1;
     }
-    return { self: label.length >= 4 ? label : '', labels: descendantLabels };
+    // self 收 1 字以上的 label：合成拼接串时要连短标签一起算（"10-21" 这种就是
+    // 行容器名字的一部分），而 agg 判据自己仍然只认 ≥4 字的子串，不会因此变松。
+    return { self: label.length >= 1 ? label : '', labels: descendantLabels };
   };
   visit(tree);
   return tree;

@@ -143,6 +143,30 @@ function topColor(st) {
   return st.dominant[0].color;
 }
 
+// 颜色判据不能比精确 Hex（2026-11-29，Electron 45 / Chromium 156）。
+//
+// capturePage 的 PNG 现在带 iCCP 块（本机是宽色域 profile）：同一块 CSS 的 #ff00ff
+// 裸读像素是 #ea33f7、#0000ff 读成 #0000f5 —— 但用 sips 转成 sRGB 后首像素仍是
+// (255,0,255)。也就是说**图没变色**，只是数值在另一个色空间里；任何按 profile
+// 渲染的查看器看到的都是纯品红。只有"忽略 profile 直接读 RGB"的分析器会看到偏移。
+//
+// 本套件要证明的是"取到的是这一页的帧，不是压在它上面的那一页"，所以判据看
+// **是哪一种颜色**，而不是精确值。品红 / 白在这两个色空间里的区分度完全一样。
+const rgbOf = (hex) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+};
+const isMagentaLike = (hex) => {
+  const c = rgbOf(hex);
+  return !!c && c.r > 180 && c.b > 180 && c.g < 120;
+};
+const isWhiteLike = (hex) => {
+  const c = rgbOf(hex);
+  return !!c && c.r > 230 && c.g > 230 && c.b > 230;
+};
+
 async function main() {
   const server = await startServer();
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -212,8 +236,8 @@ async function main() {
 
   const st = analyzePngAlpha(shot && shot.data);
   check('S4 截帧解得开（不是空图）', !!st.ok, JSON.stringify({ err: st.error, bytes: shot && shot.bytes }));
-  check('S4 主色调是这一页的底色 #ff00ff —— 取到的不是压在它上面的那张视图',
-    topColor(st) === '#ff00ff', `top=${topColor(st)} dominant=${JSON.stringify(st.dominant)}`);
+  check('S4 主色调是这一页的底色（品红）—— 取到的不是压在它上面的那张视图',
+    isMagentaLike(topColor(st)), `top=${topColor(st)} dominant=${JSON.stringify(st.dominant)}`);
   check('S4 表面里没有透明像素（别的标签页透不进来的那条不变量）',
     st.ok && st.transparent === 0, JSON.stringify({ colorType: st.colorType, transparent: st.transparent }));
 
@@ -281,7 +305,7 @@ async function main() {
     typeof backShot.device_pixel_ratio === 'number' && backShot.device_pixel_ratio > 0,
     JSON.stringify({ dpr: backShot.device_pixel_ratio, w: backShot.width, h: backShot.height }));
   check('S5 拿到的就是后台那一页的像素（品红，不是前台的白色）',
-    topColor(bst) === '#ff00ff', `top=${topColor(bst)} dominant=${JSON.stringify(bst.dominant)}`);
+    isMagentaLike(topColor(bst)), `top=${topColor(bst)} dominant=${JSON.stringify(bst.dominant)}`);
   // 后台那一页的 busy 真的跑过（否则又是一条空断言）：窗口结束后 title 变 busy-done。
   await sleep(Math.max(0, backMs - backShotMs + 1200));
   check('S5 反空过：后台那一页的阻塞循环确实执行了（title=busy-done）',
@@ -294,7 +318,7 @@ async function main() {
   const nowCovered = unwrap(await b.call('ui.screenshot', { tab: front, format: 'png' }, 45000));
   const ncst = analyzePngAlpha(nowCovered && nowCovered.data);
   check('S5b 换活动页后被盖住的是 front：它这一发主色调变成白（跟着视图，不跟着屏幕位置）',
-    nowCovered.ok === true && nowCovered.source === 'surface' && topColor(ncst) === '#ffffff',
+    nowCovered.ok === true && nowCovered.source === 'surface' && isWhiteLike(topColor(ncst)),
     JSON.stringify({ ok: nowCovered.ok, src: nowCovered.source, top: topColor(ncst) }));
 
   // =====================================================================
@@ -315,7 +339,7 @@ async function main() {
   check('S6 两档尺寸一致（同一块表面，只是取法不同）',
     sst.ok && cst.ok && sst.width === cst.width && sst.height === cst.height,
     JSON.stringify({ cdp: sst.width + 'x' + sst.height, surface: cst.width + 'x' + cst.height }));
-  check('S6 两档主色调一致（都是这一页的白）', topColor(sst) === topColor(cst) && topColor(sst) === '#ffffff',
+  check('S6 两档主色调一致（都是这一页的白）', topColor(sst) === topColor(cst) && isWhiteLike(topColor(sst)),
     `cdp=${topColor(sst)} surface=${topColor(cst)}`);
   check('S6 两档都给得出 dpr，调用方才能把像素坐标换算回页面坐标',
     typeof s.device_pixel_ratio === 'number' && s.device_pixel_ratio > 0

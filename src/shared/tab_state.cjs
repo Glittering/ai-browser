@@ -80,6 +80,7 @@ const NOT_PER_TAB = {
   _wsClients: '键是 sessionId，由 unregisterClient 清（连接生命周期）',
   _sessionTab: '键是 sessionId，由 unregisterClient 清（连接生命周期）',
   _groups: '键是 groupId，组空时由 _forgetTab 删；删 tab 不等于删组',
+  _sessionGroup: '键是 sessionId，由 unregisterClient 销号时清（连接生命周期，不随 tab 关闭）',
   _windowOpenTokens: '值是 {tabId}，closeTab 里手写遍历清（结构不是直接 tabId）',
   _snapshots: '值是 {tab, ...}，_cleanupTabResources 里手写遍历清（结构不是直接 tabId）',
   _networkRequestMap: '值是 {tabId, ...}，_cleanupTabResources 里手写遍历清',

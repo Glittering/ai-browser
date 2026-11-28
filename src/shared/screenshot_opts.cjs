@@ -189,7 +189,7 @@ function joinShotFailures(failures) {
 /**
  * surface 档的尺寸回执：capturePage 给的是**设备像素**，而调用方按 CSS 像素
  * 传坐标、也按 CSS 像素读回执（CDP 档的 meta 就是 CSS 像素）。视图的 bounds
- * 恰等于这一页的视口（BrowserView 的边界就是它的可视区），所以：
+ * 恰等于这一页的视口（视图边界就是它的可视区），所以：
  *   CSS 尺寸 = 视图 bounds，dpr = 位图宽 / bounds 宽。
  * 这样主线程被占死、连 devicePixelRatio 都 evaluate 不出来的页面，
  * 回执仍然带得齐 width/height/device_pixel_ratio —— 不必为了这两个数再去排队。

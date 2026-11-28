@@ -30,6 +30,9 @@ ai-browser call ui.act '{"action":"click","target":"e:a-3"}'  # 点它
 
 第一次动手给你一页**空白工作页**，归你的标签组；省略 `tab` 就打它，用户的页不会被碰。
 
+用完的页随手关掉（`browse_tabs {"op":"close","tab":N}`）。组是你这一轮任务的空间，
+页攒着不关就会一直挂在用户的标签栏上（每组上限 8，满了会挤掉最久没用的那页）。
+
 ## 点东西只认 id
 
 `act` 的 `target` 只认 `get_tree` 给的 id；传文字会报 `target_not_found`。
