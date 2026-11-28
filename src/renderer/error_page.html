@@ -75,9 +75,22 @@
   // 改网址，这正是产品承诺的"随时可以手动介入"。
   var q = new URLSearchParams(location.search);
   var failedUrl = q.get('url') || '';
+  // 主进程记下的"上一个真的打开过的页面"。有这个值，返回就**直接导航过去**，
+  // 不用依赖浏览器历史（历史里那条失败条目加载不了，goBack 会被静默吞掉 ——
+  // 表现就是"点了返回页面不动"，2026-11-29 修）。
+  var prevUrl = q.get('prev') || '';
   var errCode = q.get('code') || '';
   var errText = q.get('text') || '';
   document.getElementById('url').textContent = failedUrl || '(未知网址)';
+
+  var backBtn = document.getElementById('back');
+  if (prevUrl) {
+    var backHost = '';
+    try { backHost = new URL(prevUrl).host; } catch (e) { backHost = ''; }
+    // 告诉用户"会回到哪"，而不是一个含糊的"上一页" —— 出错时人多半已经慌了，
+    // 按钮上写着目的地，点下去才有底。
+    backBtn.textContent = backHost ? '返回 ' + backHost : '返回上一页';
+  }
 
   var REASONS = {
     '-3': '网络中断（ERR_INTERNET_DISCONNECTED）',
@@ -104,20 +117,40 @@
     r.textContent = '错误码：' + (errCode || '(未知)');
   }
 
-  // 这些按钮要能真的动：走 setWindowOpenHandler 拦不住的本地协议，
-  // 所以用 webContents 回主进程的 ipc。
-  var { ipcRenderer } = require('electron');
+  // ⚠️ 这个页面跑在标签页的 webContents 里，webPreferences 是
+  // nodeIntegration:false + contextIsolation:true —— 也就是说这里**没有 require**。
+  // 之前那几行是从 electron 取 ipcRenderer 的写法，在这里会直接抛
+  // "require is not defined"，脚本停在那一句，于是重试/返回/输入框三个按钮
+  // 全都绑不上事件：点了没反应，用户以为"浏览器卡死了"（2026-11-29 实测）。
+  // 错误页本来就不需要主进程：跳转、返回都是页面自己能做的事，用 location
+  // 和 history 就够，还少一层 IPC。
+  function toUrl(text) {
+    var t = String(text || '').trim();
+    if (!t) return '';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(t)) {
+      // 只放行这几种：file:// 页面里放行 javascript:/data: 等于给自己开一个 XSS 口子
+      return /^(https?|file|about):/i.test(t) ? t : '';
+    }
+    return 'https://' + t;   // 人输 "example.com" 时补协议，别当相对路径
+  }
+
   document.getElementById('retry').addEventListener('click', function () {
-    if (failedUrl) ipcRenderer.send('error-page:navigate', failedUrl);
+    var u = toUrl(failedUrl);
+    if (u) location.href = u;
   });
   document.getElementById('back').addEventListener('click', function () {
-    ipcRenderer.send('error-page:back');
+    // 有 prev 就直接回那一页 —— 历史里那条失败条目加载不了，history.back()
+    // 会被浏览器静默吞掉（实测：点了 URL 和 history.length 都不动）。
+    var u = toUrl(prevUrl);
+    if (u) location.href = u;
+    else history.back();
   });
   var go = document.getElementById('go');
   go.value = failedUrl;
   go.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && go.value.trim()) {
-      ipcRenderer.send('error-page:navigate', go.value.trim());
+    if (e.key === 'Enter') {
+      var u = toUrl(go.value);
+      if (u) location.href = u;
     }
   });
 </script>

@@ -808,7 +808,11 @@ function createWindow() {
     // 地址栏是最常用的一条路，缺这三样的代价就是"有时白屏、说不清在干嘛"。
     pageManager.navigate(url, pageManager.activeTab).catch(() => {});
   });
-  ipcMain.on('nav:back', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goBack(); });
+  // 返回一律走 PageManager.back()：停在错误页时它直接导航回上一个真实页面。
+  // 裸 goBack() 在这里会**静默失败** —— Chromium 历史里那条失败条目不 commit，
+  // 回退被直接 abort，页面纹丝不动（2026-11-29 用户报的就是这个：阿里活动页
+  // 连接被拒之后，点返回永远停在同一张错误页上）。
+  ipcMain.on('nav:back', () => { if (pageManager) pageManager.back(pageManager.activeTab); });
   ipcMain.on('nav:forward', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goForward(); });
   ipcMain.on('nav:reload', () => { const wc = activeWebContents(); if (wc) wc.reload(); });
   ipcMain.on('nav:stop', () => { const wc = activeWebContents(); if (wc) wc.stop(); });
@@ -865,17 +869,11 @@ function createWindow() {
     try { shell.showItemInFolder(p); } catch (_) { /* ignore */ }
   });
 
-  // 错误页里的重试 / 返回（错误页是我们自己的 renderer，同样走 ipc）
-  ipcMain.on('error-page:navigate', (_e, input) => {
-    const wc = activeWebContents();
-    const url = normalizeUrlInput(input);
-    if (!wc || !url) return;
-    try { wc.loadURL(url); } catch (e) { console.error('[index] error-page navigate failed:', e.message); }
-  });
-  ipcMain.on('error-page:back', () => {
-    const wc = activeWebContents();
-    if (wc && wc.navigationHistory) wc.navigationHistory.goBack();
-  });
+  // 错误页的重试 / 返回 / 改地址**不走 IPC**：那个页面跑在标签页自己的
+  // webContents 里（nodeIntegration:false、contextIsolation:true），
+  // 原来那几行 require('electron') 在页面里直接抛 "require is not defined"，
+  // 脚本断在那里，三个按钮从来没绑上事件 —— 点了没反应，看着像浏览器卡死。
+  // 现在它用 location / history 自己跳（见 renderer/error_page.html）。
 
   // Intercept new-window / window.open → new tab instead of new window
   ipcMain.on('tab:new-url', (_e, url) => {
@@ -1297,13 +1295,19 @@ function buildNavState() {
   const pendingUrl = pageManager.pendingNavUrl(tab);
   const committedUrl = wc.getURL();
   const url = pendingUrl || committedUrl;
+  // 停在错误页时，历史里那两条（失败条目 + 我们加载的错误页）能不能退回去
+  // 是不可信的 —— 实测 goBack 会被静默 abort。这时按钮可不可点只看"有没有
+  // 记住的上一个真实页面"（back() 会绕过历史直接导航过去）。
+  const onErrorPage = /\/renderer\/error_page\.html/.test(String(committedUrl || ''));
   let media = null;
   try { media = pageManager.mediaDocOf(tab); } catch (_) { media = null; }
   return {
     tab,
     url,
     pending_url: pendingUrl,
-    canBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
+    canBack: onErrorPage
+      ? !!pageManager.goodUrlOf(tab)
+      : (wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack()),
     canForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
     loading: wc.isLoading(),
     status: wc.isLoading() ? '加载中…' : '',
