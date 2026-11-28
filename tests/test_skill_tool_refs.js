@@ -118,7 +118,9 @@ describe('技能的形态（决定弱模型能不能用起来）', () => {
     : [];
 
   function read(name) {
-    return readFileSync(join(ROOT, 'skills', name, 'SKILL.md'), 'utf8');
+    // CRLF → LF：frontmatter 判据与字节数都按发布内容（LF）算，
+    // 否则 Windows 上 core.autocrlf=true 的检出会误报"缺 frontmatter/超预算"。
+    return readFileSync(join(ROOT, 'skills', name, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
   }
 
   it('S-1: 每个技能都至少有一个可直接照抄的字面调用（弱模型靠模仿，不靠推理）', () => {

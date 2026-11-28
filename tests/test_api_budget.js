@@ -156,7 +156,8 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
 
   it('S-3: 入口 SKILL.md 不超预算（冷启动成本闸门）', () => {
     const entry = join(skillsRoot, 'ai-browser', 'SKILL.md');
-    const bytes = readFileSync(entry).length;
+    // 按发布形态（LF）计字节：CRLF 检出的 \r 不是内容，不该吃掉预算。
+    const bytes = Buffer.byteLength(readFileSync(entry, 'utf8').replace(/\r\n/g, '\n'));
     console.log(`\n  入口 SKILL.md ${bytes} B ≈ ${Math.round(bytes / 1.9)} token（预算 ${ENTRY_BUDGET_BYTES} B）`);
     expect(bytes, `入口 SKILL.md ${bytes}B 超过预算 ${ENTRY_BUDGET_BYTES}B`).toBeLessThanOrEqual(
       ENTRY_BUDGET_BYTES
@@ -177,7 +178,7 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
 
   it('S-5: 兜底说明书必须够小（它是应急卡片，不是教程）', () => {
     const p = join(ROOT, 'examples', 'AGENT_INSTRUCTIONS.md');
-    const bytes = readFileSync(p).length;
+    const bytes = Buffer.byteLength(readFileSync(p, 'utf8').replace(/\r\n/g, '\n'));
     console.log(`  兜底 AGENT_INSTRUCTIONS.md ${bytes} B ≈ ${Math.round(bytes / 1.9)} token`);
     expect(bytes, `兜底说明书 ${bytes}B 又长回去了（曾经 12,168B）`).toBeLessThanOrEqual(3_200);
   });

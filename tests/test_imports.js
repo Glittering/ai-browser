@@ -110,14 +110,17 @@ describe('.cjs 模块可加载', () => {
   // bridge.cjs 在模块顶层就要 `require('electron').contextBridge`，而 vitest 里
   // 没有 Electron —— 它的加载方式由 tests/test_bridge_surface.js 用 vm + fake
   // require 承担。这里**显式**跳过并钉住名单，防止以后有人顺手把别的文件也加进来。
+  // 名单用 `/` 规范化后比较：Windows 的 path.relative 返回 `preload\bridge.cjs`，
+  // 直接比字符串会在 Windows 上跳过失效、把 bridge.cjs 拉进来 require。
+  const relOf = (f) => path.relative(SRC_ROOT, f).split(path.sep).join('/');
   const SKIP = new Set(['preload/bridge.cjs']);
-  const loadable = cjs.filter((f) => !SKIP.has(path.relative(SRC_ROOT, f)));
+  const loadable = cjs.filter((f) => !SKIP.has(relOf(f)));
 
   it('C-1 跳过名单只允许这一个文件（新增必须写理由）', () => {
     expect([...SKIP]).toEqual(['preload/bridge.cjs']);
   });
 
-  it.each(loadable.map((f) => [path.relative(SRC_ROOT, f), f]))('%s 能被 require 且有导出', (_rel, file) => {
+  it.each(loadable.map((f) => [relOf(f), f]))('%s 能被 require 且有导出', (_rel, file) => {
     const mod = require(file);
     const keys = mod && typeof mod === 'object' ? Object.keys(mod) : [];
     expect(

@@ -99,7 +99,13 @@ function verifyAsarDeps(target, opts = {}) {
     return { ok: false, asar: null, checked: 0, typesOnly: 0, violations: [{ pkg: '(app.asar)', entry: '找不到 app.asar', why: '' }] };
   }
 
-  const entries = new Set(asarMod.listPackage(asarPath).map((p) => p.replace(/^\//, '')));
+  // listPackage 返回的是**宿主平台**的路径（Windows 是 `\a\b`，POSIX 是 `/a/b`）。
+  // 内部统一成 `/` 形式做比较；需要回传给 @electron/asar 时再按 path.sep 还原，
+  // 因为它的 Filesystem 用 path.sep 拆目录，两边都得说得通。
+  const toNative = (rel) => rel.split('/').join(path.sep);
+  const entries = new Set(
+    asarMod.listPackage(asarPath).map((p) => p.replace(/[\\/]+/g, '/').replace(/^\/+/, ''))
+  );
 
   // 与 Node 的解析规则一致：无扩展名要试 .js/.json/.node，目录要退到 index.*
   const SUFFIX = ['', '.js', '.json', '.node', '/index.js', '/index.json', '/index.node'];
@@ -155,7 +161,7 @@ function verifyAsarDeps(target, opts = {}) {
     checked++;
     let meta = null;
     try {
-      meta = JSON.parse(asarMod.extractFile(asarPath, pj).toString('utf8'));
+      meta = JSON.parse(asarMod.extractFile(asarPath, toNative(pj)).toString('utf8'));
     } catch (_) {
       violations.push({ pkg: pkgName, entry: '(package.json 无法解析)', why: '' });
       continue;

@@ -76,14 +76,26 @@ describe('checkUploadPath：什么能传、什么不能传', () => {
     expect(r.sensitive_override).toBe(true);
   });
 
-  it('U10 符号链接指向敏感文件同样被拒（一条 ln -s 不能绕过）', () => {
+  it('U10 符号链接指向敏感文件同样被拒（一条 ln -s 不能绕过）', (ctx) => {
     const dir = path.join(tmp, '.ssh');
     fs.mkdirSync(dir, { recursive: true });
     const secret = path.join(dir, 'id_rsa');
     fs.writeFileSync(secret, 'PRIVATE');
     const link = path.join(tmp, 'innocent.png');
     try { fs.unlinkSync(link); } catch (_) {}
-    fs.symlinkSync(secret, link);
+    try {
+      fs.symlinkSync(secret, link);
+    } catch (e) {
+      // Windows 默认策略下非管理员不能创建符号链接（需开发者模式/SeCreateSymbolicLink）。
+      // 这是宿主能力限制，不是被测逻辑的缺陷：能建就测，建不了就显式跳过，
+      // 不要按平台一刀切（开了开发者模式的 Windows 照样应该跑到这条断言）。
+      if (e && ['EPERM', 'EACCES', 'ENOSYS', 'UNKNOWN'].includes(e.code)) {
+        console.log(`  (跳过 U10：当前环境不允许创建符号链接，${e.code})`);
+        ctx.skip();
+        return;
+      }
+      throw e;
+    }
 
     const r = checkUploadPath(link, { fs, env: {} });
     expect(r.ok, '符号链接必须被 realpath 后的判据拦住').toBe(false);

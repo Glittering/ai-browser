@@ -17,7 +17,9 @@ import { join } from 'node:path';
 import tabState from '../src/shared/tab_state.cjs';
 
 const ROOT = process.cwd();
-const pmSrc = readFileSync(join(ROOT, 'src/main/page_manager.js'), 'utf8');
+// 统一成 LF 再按行定位：Windows 默认 core.autocrlf=true 时工作区是 CRLF，
+// 下面的 '\n  }\n' 边界会找不到，报出与代码无关的失败。
+const pmSrc = readFileSync(join(ROOT, 'src/main/page_manager.js'), 'utf8').replace(/\r\n/g, '\n');
 
 function bodyOf(sig) {
   const start = pmSrc.indexOf(sig);

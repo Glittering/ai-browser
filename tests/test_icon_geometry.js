@@ -101,13 +101,13 @@ describe('图标几何：build/ 里的真实产物（ICON-04..05）', () => {
   const dockPath = path.join(ROOT, 'build', 'icon-dock.png');
 
   it('ICON-04 icon.png 是满出血母版（icns 与窗口图标的源）', () => {
-    expect(fs.existsSync(pngPath), '先跑 npm run icon').toBe(true);
+    expect(fs.existsSync(pngPath), '先跑 npm run icons 生成 build/icon.png').toBe(true);
     const ratio = contentBox(fs.readFileSync(pngPath)).ratio;
     expect(ratio).toBeGreaterThan(0.99);
   });
 
   it('ICON-05 icon-dock.png 落在 macOS 图标网格上（这正是不再"一会大一会小"的判据）', () => {
-    expect(fs.existsSync(dockPath), '先跑 npm run icon').toBe(true);
+    expect(fs.existsSync(dockPath), '先跑 npm run icons 生成 build/icon-dock.png').toBe(true);
     const ratio = contentBox(fs.readFileSync(dockPath)).ratio;
     // 只有这一条还不够 —— 见 ICON-05b 的阳性对照
     expect(Math.abs(ratio - GRID_CONTENT)).toBeLessThanOrEqual(GRID_TOL);
