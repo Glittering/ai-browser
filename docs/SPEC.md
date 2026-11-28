@@ -17,8 +17,8 @@ CDP / 应用自己的数据模型。
 
 | 组件 | 选择 | 说明 |
 |---|---|---|
-| 浏览器内核 | Electron 33（Chromium 130+） | BrowserView 承载每个标签页 |
-| 运行时 | Node.js 22+（Electron 自带） | 主进程为 ESM，preload 为 CommonJS |
+| 浏览器内核 | Electron 45（Chromium 156） | WebContentsView 承载每个标签页 |
+| 运行时 | Node.js 24（Electron 45 自带） | 主进程为 ESM，preload 为 CommonJS |
 | 传输 | `ws` — JSON-RPC 2.0 子集，`ws://localhost:9223` | 见 `src/shared/protocol.js` |
 | agent 接入 | `@modelcontextprotocol/sdk`（stdio） | `src/main/mcp_server.js` |
 | 测试 | Vitest（单测）+ 自建 Electron e2e 套件 | jsdom 用于无头 DOM 断言 |
@@ -343,6 +343,27 @@ blank-with-dom / view-dead / no-frame`；`blank-*` 与 `view-dead` 算缺陷（�
 
 自救阶梯**有上限**：`repaint`（soft：只 `invalidate()`）→ `reload`（丢页面临时状态，
 所以排第二）→ `give-up`（落 `error.jsonl` 的 `paint_blank` + 广播，不再折腾）。
+
+### Electron 45 迁移补记（2026-11-29）
+
+视图层从 `BrowserView` + `window.addBrowserView/setTopBrowserView` 换成了
+`WebContentsView` + `window.contentView.addChildView/removeChildView`
+（适配层见 `src/main/view_layer.js`）。三件与截图/读树有关的行为差异，都是实测的：
+
+1. **"从没被顶上来的"视图可能还没有合成表面**：第一次 `capturePage()` 拿到空图，
+   而这次调用本身会把它踢着画一帧 —— 同一个视图 55ms 那发返回空、50ms 后再发就有图。
+   所以 surface 档改成有界重试（每次 1.5s 上界、隔 120ms、总计仍受
+   `AI_BROWSER_SURFACE_SHOT_MS` 约束），而不是一发定生死。
+2. **截图 PNG 带 iCCP（宽色域 profile）**：同一块 CSS `#ff00ff`，裸读像素是 `#ea33f7`；
+   用 `sips` 转成 sRGB 后首像素仍是 `(255,0,255)`。**图没变色**，只是数值在另一个色空间里，
+   按 profile 渲染的查看器（浏览器 / 预览）看到的是纯品红。像素级分析要按 profile 解释，
+   不要拿 CSS 值直接比 Hex（`e2e/shot_ws.cjs` 的 `isMagentaLike/isWhiteLike` 就是这么判的）。
+3. **AX 层两处内核变化**：`generic` 角色按 ARIA 1.2 不再从子内容算 accessible name
+   （容器 label 变空，文字只剩在子 `StaticText` 上）；`focusable` 的属性类型从 `boolean`
+   变成 `booleanOrUndefined`。前者若不补，`ax:true` 读同一页就退回到"树里有、点不动"且没有
+   `agg` 信号；后者若不认，整层 `states` 会静默丢掉 `focusable`。
+   修法：只对**控件形状**的容器（focusable / 带 click）用子节点文字合成 label 并标
+   `label_synthesized:1`，同时让布尔判定认两种类型名（`src/main/axExtractor.js`）。
 到了最后一步才允许 `hard` 重绘（1px 微调，见「三条重绘铁律」）。
 上限是硬要求：CSS 把文字刷成白的页面 reload 一万次也还是白，无上限重试会变成一个
 看不见的死循环。自己发起的 reload 不清零步数（否则又是无限重载）。
@@ -810,7 +831,7 @@ fixture：6 个标签页 —— 1 个前台静态 + 1 个后台静态 + 4 个后
 
 三条结论，按"为什么"记：
 
-1. **不吸收冻结**：Electron 33 里这条 CDP 命令只改生命周期状态字符串，定时器照跑、
+1. **不吸收冻结**：Electron 33 时代实测（45 未复核）这条 CDP 命令只改生命周期状态字符串，定时器照跑、
    内存照占，页面自己看不见 `freeze` 事件；它唯一的实际效果是把文档翻成 visible，
    反而开始生产帧。省不到东西，还引入一个新状态要处理。
 2. **不吸收降频**：它省的是 CPU（每页 0.05 核），而这一格本来就不痛；痛的是每页
@@ -1019,7 +1040,7 @@ sheet**，因此它既不在语义树里，也不受页面点击控制；**而�
 |---|---|---|---|
 | UA 字符串 + UA-CH 元数据 | CDP `Network.setUserAgentOverride`（带 `userAgentMetadata`） | `navigator.userAgent`、`navigator.userAgentData.*`、XHR/fetch 的 `sec-ch-ua*` | 生效（`override_applied_tabs`）。元数据必须**给全**：`brandVersion/fullVersion/fullVersionList/architecture/bitness/platform/platformVersion/mobile/model/wow64/formFactors` 一项不缺，缺项的内核会把相应高熵头**整个不发**（`ERR:undefined` 不是"空值"，是"少一个头"） |
 | Accept-Language | 同一条 CDP 命令的 `acceptLanguage` | 请求头**和** `navigator.languages`（同一个字符串喂两处） | ⚠️ 不许带 `;q=0.9`：带了会产出 `zh;q=0.9` 这种假 BCP47 标签，且 header 叠成 `…;q=0.9;q=0.9`。首选列表只写 `zh-CN,zh`，q 值由内核补 |
-| 文档导航的 critical hints | `session.webRequest.onBeforeSendHeaders`（只在缺失时补，只挂 https/wss） | 导航请求的 `sec-ch-ua` / `-mobile` / `-platform` | **必须**在这一层补：Electron 33 的导航请求根本不发这三个头，而同页 fetch 会发。CDP 覆盖、`Emulation.setUserAgentOverride`、先 `Network.enable` 三条路都试过都无效；同机 Chrome 156 无头访问同一 echo 服务三个头齐全 |
+| 文档导航的 critical hints | `session.webRequest.onBeforeSendHeaders`（只在缺失时补，只挂 https/wss） | 导航请求的 `sec-ch-ua` / `-mobile` / `-platform` | **必须**在这一层补：Electron 33 时代实测导航请求根本不发这三个头（45 未复核），而同页 fetch 会发。只在缺失时补，所以内核将来开始发也不会重复。CDP 覆盖、`Emulation.setUserAgentOverride`、先 `Network.enable` 三条路都试过都无效；同机 Chrome 156 无头访问同一 echo 服务三个头齐全 |
 | 高熵 hints（按服务端授权补） | 同一出口钩子 + `onResponseStarted` 记授权（`src/shared/accept_ch.cjs`） | 被 `Accept-CH` / `Link: rel="accept-ch"` 授权过的 origin，其后续请求补 `-arch -bitness -full-version -full-version-list -model -platform-version -wow64`（**不含 `-form-factors`**：元数据给了它会发头，而页面 `getHighEntropyValues(['formFactors'])` 读回 `[]` —— 内核不把它供给 JS，头与 JS 打架比少一个头响，所以这一项宁缺） | 同机同内核（Chromium 156）对照：真 Chrome 拿到授权后带 **11** 个 `sec-ch-ua*`，Electron 45 无论 CDP 下发多完整的元数据都只带 **3** 个 —— 发高熵头的那段代码在 Chrome 的浏览器层（`components/embedder_support` 的 UA-CH 管理器 + Accept-CH 缓存），Electron 不带它，所以只能在请求出口自己实现授权语义 |
 
 补高熵头的三条硬规矩（写在这个模块里，改它之前先读）：

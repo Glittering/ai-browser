@@ -1,7 +1,8 @@
 // main/page_manager.js — Multi-tab page lifecycle manager v2
 // One Electron process, one WS server, multiple tabs.
 // Agent routes via tab ID. Tab 0 is default.
-import { ipcMain, BrowserView, nativeImage, webContents, app } from 'electron';
+import { ipcMain, nativeImage, webContents, app } from 'electron';
+import { createView, attach, detach, raise, isAttached } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +35,7 @@ import { newTracker, noteTree, diagnoseMissingRef } from '../shared/ref_epoch.js
 // "这一页到底画出来没有"的判定口径（纯函数）。此前没有任何检测覆盖"加载成功但
 // 屏幕纯白"这一类 —— 见 shared/blank_page.cjs 顶部（2026-10-25 用户报百度白屏）。
 import blankPage from '../shared/blank_page.cjs';
-// "这个 BrowserView 还能不能碰"的唯一判定口径（纯函数）。webContents 在
+// "这个视图还能不能碰"的唯一判定口径（纯函数）。webContents 在
 // close/destroy 后会变 undefined，裸写 .isDestroyed() 会击穿主进程 ——
 // 见 shared/view_liveness.cjs 顶部（2026-10-30 白屏事故的 22 次崩溃）。
 // .cjs 用默认导入（全项目约定，且 tests/test_imports.js 的静态分析只认 ESM export）。
@@ -227,7 +228,7 @@ class PageManager {
     // 但此前只有它赋值 —— 换个入口（单测、脚本、未来的新窗口）就 `undefined`，
     // 而 `preload: undefined` 不报任何错，只表现为"页面读不到树、全超时"。
     this._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
-    this.tabs = new Map();       // tabId -> BrowserView
+    this.tabs = new Map();       // tabId -> WebContentsView
     this.activeTab = null;
     // 启动时那一个标签页。它存在的唯一用途是判断"人眼前这一页是不是还没人动过"：
     // 是的话，agent 开的第一个标签页可以直接顶上去（否则用户会盯着百度首页，
@@ -1906,21 +1907,43 @@ class PageManager {
   async _shotFromSurface(view, o) {
     const wc = view && view.webContents;
     if (!wc || wc.isDestroyed()) return null;
-    let img = null;
     // 黑匣子：capturePage 是主进程里最"原生"的一条路（拿视图合成表面 → NSImage）。
     // 2026-11-28 那两次 objc_retain 段错误都在 JS 回调里，capturePage 与
-    // addBrowserView 是两个头号嫌疑，谁都不标就永远只能猜。
+    // addChildView 是两个头号嫌疑，谁都不标就永远只能猜。
     const flight = flightBegin('native:capturePage', {
       tab: (() => { try { return this._tabIdOfWebContents(wc); } catch { return null; } })(),
     });
+    // 为什么要重试（2026-11-29，Electron 45 / WebContentsView）：
+    //
+    // 一个**从没被顶上来的**标签页，合成表面可能还不存在，第一次 capturePage 拿到
+    // 的是空图（`no-surface-frame`）。而这一次调用本身会把它踢着画一帧 ——
+    // 实测同一个视图：55ms 那发返回空，50ms 后再发就有图了。
+    //
+    // 所以这里不是"等它画"而是"踢一脚再拿"：每次尝试给 1.5s 上界（真挂住时不能
+    // 一口气吃掉全部预算），空图就隔 120ms 再试，总时长仍受 _surfaceShotBudgetMs 约束。
+    // 主线程被占死的页面不会因此变快 —— 那种情况本来就该落回 CDP 档。
+    const budget = this._surfaceShotBudgetMs();
+    const hardStop = Date.now() + budget;
+    let img = null;
     try {
-      img = await withDeadline(wc.capturePage(), this._surfaceShotBudgetMs(), 'capturePage');
-    } catch (_) {
-      return null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const left = hardStop - Date.now();
+        if (left <= 0) break;
+        const slice = Math.min(1500, left);
+        try {
+          img = await withDeadline(wc.capturePage(), slice, 'capturePage');
+        } catch (_) {
+          img = null;
+        }
+        if (img && typeof img.isEmpty === 'function' && !img.isEmpty()) break;
+        img = null;
+        if (Date.now() >= hardStop) break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
     } finally {
       flightEnd(flight);
     }
-    if (!img || typeof img.isEmpty !== 'function' || img.isEmpty()) return null;
+    if (!img) return null;
     let buf = null;
     try {
       buf = o.format === 'jpeg'
@@ -2517,8 +2540,8 @@ class PageManager {
    * 复用 _focusWebContents —— 它就是 AI_BROWSER_FOCUS=auto 的本体（"只伪造页面内焦点态，
    * 不抢真实窗口焦点"），产品每个活动页都在用它。这里不是新招，是把同一招给到那一页，
    * 让投得进模拟输入。实测（tools 探针，逐杠杆）：
-   *   置顶 setTopBrowserView → document 照旧 hidden、事件照旧没
-   *   webContents.focus() / remove+addBrowserView / setBounds / setBackgroundThrottling
+   *   置顶（再 addChildView）→ document 照旧 hidden、事件照旧没
+   *   webContents.focus() / remove+addChildView / setBounds / setBackgroundThrottling
    *     / invalidate / Page.setWebLifecycleState{active} → 全部无效
    *   Emulation.setFocusEmulationEnabled{enabled:true} → 一次就翻转，点击与键入都落到位
    *
@@ -4512,7 +4535,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     }
     const tabId = ++this.tabCounter;
     const self = this;
-    const view = new BrowserView({
+    const view = createView({
       webPreferences: {
         preload: this._preloadPath,
         contextIsolation: true,
@@ -4537,8 +4560,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     //
     // 所有标签页的视图都常驻窗口、叠在**同一块 bounds** 上（为什么不"不显示就不挂"
     // 见下面 2026-10-28 那段：没挂进窗口的视图没有合成表面，ui.screenshot 直接
-    // 0 字节），可见与否只由 `_raiseView` 的 setTopBrowserView 决定。但 z 序只决定
-    // **谁在上面**，不保证**上面那张不透**：BrowserView 的默认背景是透明的，于是
+    // 0 字节），可见与否只由 `_raiseView` 的置顶决定。但 z 序只决定
+    // **谁在上面**，不保证**上面那张不透**：视图的默认背景是透明的，于是
     // 一个根背景透明的页面作为顶层文档打开时，透明像素会把**下面那张视图**照出来 ——
     // 也就是另一个标签页的内容。实测现场（auth.smartedu.cn/uias/login，按 iframe
     // 浮层设计、html/body 都是 rgba(0,0,0,0)）：活动标签页自己截出来的帧是
@@ -4652,7 +4675,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
 
     // 可见与否由调用方决定，但**所有**标签页都挂进窗口、用 z 序决定谁在上面。
     //
-    // 为什么不"不显示就不挂"（2026-10-28 实测）：没挂进窗口的 BrowserView 根本
+    // 为什么不"不显示就不挂"（2026-10-28 实测）：没挂进窗口的视图根本
     // 没有合成表面 —— 读树/点击/输入/导航全都正常（那走的是渲染进程和 CDP 输入），
     // 但 ui.screenshot 拿到 0 字节、ui.paint_check 直接 no-frame。也就是说
     // "后台标签页"会变成一个**看不见也拍不到**的黑盒，而 agent 恰恰靠截图判断
@@ -4680,7 +4703,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     }
 
     // canvas 绘制记录必须在**首个真实导航之前**装好，否则页面早画完了什么都录不到。
-    // 但它又必须在 setActive 之后：BrowserView 还没被加进窗口时，debugger 通道
+    // 但它又必须在 setActive 之后：视图还没被加进窗口时，debugger 通道
     // 不响应（实测 Runtime.enable 直接挂死）。
     // newTab 仍同步返回 tabId（调用方依赖），导航推迟到 hook 装完；安装失败或超时
     // 也照常导航 —— 绝不能因为要录 canvas 就把 tab 卡死。
@@ -4784,7 +4807,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // ⚠️ 导航事件**不挂任何重绘**（2026-10-25 修）。
     //
     // 历史：这条钩子是为了对付"页面已导航但窗口还显示旧画面"，手段是
-    // removeBrowserView + addBrowserView（后来换成 invalidate）。但两者都有代价：
+    // removeChildView + addChildView（后来换成 invalidate）。但两者都有代价：
     // remove/add 会闪一帧白；invalidate() 更麻烦 —— 它强制整页重新栅格化，
     // 而在导航刚开始的那一刻，图层的尺寸还是初始值，于是合成器会先把新页面画进
     // 一个小尺寸 surface 再缩放显示：用户看到的就是"先缩成左上角一小块，闪一下，
@@ -4884,7 +4907,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   /**
-   * Remove + re-add the BrowserView to force the compositor to paint it.
+   * Remove + re-add the view to force the compositor to paint it.
    * Safe for a non-active tab too: the view is re-added in the same position
    * (only the active view is normally attached, so re-adding an inactive one
    * would show it — guard by re-asserting the active view afterwards).
@@ -4934,8 +4957,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *       重新栅格化**（尺寸不变时 setBounds 被 Chromium 直接忽略）。
    *
    * 为什么要分档（2026-10-25 用户报"一闪一闪、大一下小一下"）：
-   * 1px 微调必然触发两次重排，文字会肉眼可见地跳一下；再叠 removeBrowserView /
-   * addBrowserView 还会闪一帧白。把这套放在"每次导航完成 / 每次窗口焦点变化"
+   * 1px 微调必然触发两次重排，文字会肉眼可见地跳一下；再叠 removeChildView /
+   * addChildView 还会闪一帧白。把这套放在"每次导航完成 / 每次窗口焦点变化"
    * 这种高频路径上，就变成了用户看到的抽搐。
    * 所以高频路径一律 soft；只有"确认 surface 尺寸脱节"（scale-mismatch、白屏阶梯）
    * 才付 hard 的代价。
@@ -5542,7 +5565,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 黑匣子：摘视图 + 销毁 webContents 是另一处"主进程动原生对象"的地方。
     const flight = flightBegin('native:closeTab', { tab: tabId });
     try {
-      this.window.removeBrowserView(view);
+      detach(this.window, view);
       if (view.webContents && !view.webContents.isDestroyed()) {
         try { view.webContents.debugger.detach(); } catch(e) {}
         view.webContents.close();
@@ -5564,7 +5587,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     this._cleanupTabResources(tabId);
 
     if (this.activeTab === tabId || this.activeTab === null) {
-      // switch to first remaining tab — must re-addBrowserView
+      // switch to first remaining tab — must re-attach the view
       const first = this.tabs.keys().next();
       this.activeTab = first.done ? null : first.value;
       // 上面是直接改 activeTab（没走 setActive），monitor 不会自己知道；
@@ -5572,7 +5595,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       this.networkMonitor.setActiveTab(this.activeTab);
       if (!first.done) {
         const nextView = this._getView(this.activeTab);
-        // 走 _attachView 而不是裸 this.window.addBrowserView：窗口正在销毁时后者会抛，
+        // 走 _attachView 而不是裸 contentView.addChildView：窗口正在销毁时后者会抛，
         // 而这一抛会把后面的重排、_syncMute 全跳过 —— 结果 activeTab 已经换了，
         // 视图和声音却还停在刚关掉的那一页上。
         this._attachView(nextView);
@@ -5702,31 +5725,25 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   _attachView(view) {
     if (!view || !this.window) return;
     try {
-      const attached = this.window.getBrowserViews ? this.window.getBrowserViews() : [];
-      if (attached.indexOf(view) < 0) {
-        // 黑匣子：addBrowserView 是"把一个 NSView 挂进窗口"，AppKit 这边一旦拿到
+      if (!isAttached(this.window, view)) {
+        // 黑匣子：addChildView 是"把一个 NSView 挂进窗口"，AppKit 这边一旦拿到
         // 失效对象就是 native 段错误，JS 侧什么都记不到。
-        const flight = flightBegin('native:addBrowserView');
-        try { this.window.addBrowserView(view); } finally { flightEnd(flight); }
+        const flight = flightBegin('native:addChildView');
+        try { attach(this.window, view); } finally { flightEnd(flight); }
       }
     } catch (_) { /* 窗口正在销毁 */ }
   }
 
-  /** 把某个视图提到最上层（= 人看到它）。老版本没有 setTopBrowserView 时退回 remove+add。 */
+  /**
+   * 把某个视图提到最上层（= 人看到它）。
+   *
+   * 实测（Electron 45）：对已在 contentView.children 里的 view 再调
+   * addChildView，它会移到末尾 = 最上层，且**不重建合成表面**。
+   * 所以这里一次调用就够，不要 remove+add —— 那会闪一帧白。
+   */
   _raiseView(view) {
     if (!view || !this.window) return;
-    // 优先 setTopBrowserView（不改 surface，只改 z 序）。
-    // 如果不可用，退回 remove+add（强制重建 surface，代价是闪一帧白）。
-    try {
-      if (typeof this.window.setTopBrowserView === 'function') {
-        this.window.setTopBrowserView(view);
-        return;
-      }
-    } catch (_) { /* 落到下面的兼容路径 */ }
-    try {
-      this.window.removeBrowserView(view);
-      this.window.addBrowserView(view);
-    } catch (_) { /* 已销毁 */ }
+    try { raise(this.window, view); } catch (_) { /* 已销毁 */ }
   }
 
   /** 「人眼前还是启动页」这个判断只对**没被动过**的启动页成立（见 shouldShowNewTab）。 */
@@ -6128,7 +6145,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         mode: 'semantic',
       });
 
-      // ⚠️ 实测结论：在**刚创建的 BrowserView** 上，await dbg.sendCommand('Runtime.enable')
+      // ⚠️ 实测结论：在**刚创建的视图**上，await dbg.sendCommand('Runtime.enable')
       // 永远不返回（试过 20 秒、8 次重试，全部挂死），而同样"发了不等"的
       // Network.enable 却是生效的。也就是说：命令能送达，但响应在这个阶段回不来。
       // 因此这里一律 **fire-and-forget**，改用 Runtime.evaluate 去**验证**是否真的装上。

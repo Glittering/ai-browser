@@ -440,7 +440,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             break;
           }
           case 'ui.repaint': {
-            // Force the compositor to redraw a tab's BrowserView. Needed because
+            // Force the compositor to redraw a tab's view. Needed because
             // "the window shows a stale page" has NO observable state to detect:
             // the DOM tree / evaluate already report the NEW page while the
             // screen shows the OLD one. So the agent's only handle on it is an

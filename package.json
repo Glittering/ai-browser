@@ -104,7 +104,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "electron": "^33.4.11",
+    "electron": "^45.5.0",
     "ws": "^8.0.0"
   },
   "devDependencies": {

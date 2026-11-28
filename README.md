@@ -385,7 +385,7 @@ Three things used to make "run it in the background" impossible, and all three a
   now driven only by you (Dock icon) or by an explicit `ui.window` call.
 - A tab that was never attached to the window had **no compositor surface**: reading, clicking and
   typing worked, but `screenshot` returned 0 bytes and `paint_check` reported `no-frame` — a black box.
-  All tabs are now attached and z-ordered (`setTopBrowserView`), so a background tab renders and can be
+  All tabs are now attached and z-ordered (re-adding a view moves it to the top), so a background tab renders and can be
   screenshotted.
 
 ```bash
@@ -504,7 +504,7 @@ and nothing is restored afterwards (the emulation is sticky; toggling it would p
 visible→hidden→visible on every action). If a tab still can't receive input, the action is **not
 dispatched** and the receipt says so: `success:false` + `input_blocked:true` + the page's visibility,
 with the escape hatches named (JS path via `ui.evaluate`, or show the window once). Measured 2026-11-03:
-raising the tab (`setTopBrowserView`), `webContents.focus()`, detach+reattach, `setBounds`,
+raising the tab (re-adding it on top), `webContents.focus()`, detach+reattach, `setBounds`,
 `setBackgroundThrottling(false)` and `Page.setWebLifecycleState{active}` do **not** deliver input;
 `Emulation.setPageVisibilityOverride` does not exist in Chromium 130. "The active tab is always visible"
 turned out to be false too — under `AI_BROWSER_FOCUS=never` even it reports hidden and input is dropped,
@@ -729,7 +729,7 @@ node examples/read-page.mjs
 
 ## Troubleshooting
 
-**The page updated but the window still shows the old one.** A `BrowserView`'s surface is only
+**The page updated but the window still shows the old one.** A tab view's surface is only
 re-rasterized when something forces it, so the app asks for a repaint on window `show` / `restore` /
 `focus` — that matters because this window is designed never to steal your focus, so it can sit behind
 your editor for minutes while the agent works. `ui.repaint` forces it on demand and reports
@@ -1009,7 +1009,7 @@ to launch with *"another AI Browser instance is already running"*.
 
 **`npm run view`** — the suite for the two things that quietly produce false confidence.
 
-*Viewport.* A `BrowserView` can be fully loaded and still show stale pixels, and the only thing
+*Viewport.* A tab view can be fully loaded and still show stale pixels, and the only thing
 that forced a repaint was switching tabs — which is exactly why "click the tabs a few times" used to
 fix it. It now fires on every navigation signal and on window `show`/`restore`/`focus`. The suite
 proves it from the **cumulative repaint counter**, not from a screenshot: a screenshot needs eyes, a

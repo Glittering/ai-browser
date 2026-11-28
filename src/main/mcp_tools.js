@@ -349,7 +349,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_repaint',
     title: 'Force repaint',
-    description: "Force the compositor to redraw a tab's BrowserView when the window shows a stale page; returns repaint_count.",
+    description: "Force the compositor to redraw a tab's view when the window shows a stale page; returns repaint_count.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',

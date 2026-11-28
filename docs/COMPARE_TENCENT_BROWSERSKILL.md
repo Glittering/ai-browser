@@ -59,7 +59,7 @@
 
 | 维度 | ai-browser | BrowserSkill |
 |---|---|---|
-| 内核 | 自带 Electron 33 / Chromium 130+，每 tab 一个 BrowserView | 复用用户的 Chrome/Edge（扩展要求 Chromium 125+） |
+| 内核 | 自带 Electron 45 / Chromium 156，每 tab 一个 WebContentsView | 复用用户的 Chrome/Edge（扩展要求 Chromium 125+） |
 | 进程 | main + renderer + preload + 各 tab CDP | CLI(Rust) + daemon + MV3 扩展(service worker) + 页面 CDP |
 | 内部传输 | 进程内 IPC（`ai:*`） | CLI ↔ daemon：UDS 上的 JSON Lines；daemon ↔ 扩展：loopback WebSocket（默认 52800） |
 | Agent 接入 | MCP stdio（17 个 `browse_*`）+ WS JSON-RPC（`ui.*`） | **`bsk` 命令行**（21 个 tool handler）+ 可选 MCP/DSH 插件 |

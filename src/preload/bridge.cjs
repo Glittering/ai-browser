@@ -1,7 +1,7 @@
 // preload/bridge.cjs — AI Browser entry (CommonJS, loaded by Electron preload)
 // v6.9, split into modules: extractor.cjs / actions.cjs / watcher.cjs
 // Responsible only for: IPC wiring + module orchestration.
-// Requires local .cjs modules — the tab BrowserView MUST set sandbox:false
+// Requires local .cjs modules — the tab view MUST set sandbox:false
 // (see page_manager.newTab) since a sandboxed preload can only require
 // Electron's whitelist, not arbitrary local files.
 const { contextBridge, ipcRenderer } = require("electron");

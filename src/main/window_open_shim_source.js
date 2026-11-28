@@ -17,7 +17,7 @@
 // about:blank。现在的实现用 Object.defineProperty 装一个带 setter 的
 // 访问器来复刻 PutForwards 语义。
 //
-// 为什么必须走 CDP 注入而不是 preload：tab 的 BrowserView 是
+// 为什么必须走 CDP 注入而不是 preload：tab 的视图是
 // contextIsolation:true，preload 里写的 window.open 只作用于 isolated
 // world 的 window，页面脚本看到的仍是原生 window.open（第一版就是这么
 // 失败的——隔离测试里 window.open() 返回 falsy）。Page.addScriptToEvaluate

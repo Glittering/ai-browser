@@ -11,7 +11,7 @@
 //
 // # 做法
 //
-// 用 `vi.mock('electron')` 提供 BrowserView / ipcMain / nativeImage / webContents
+// 用 `vi.mock('electron')` 提供 WebContentsView / ipcMain / nativeImage / webContents
 // 的最小可用实现，真构造、真调方法、真收 IPC。判据只看**可观察结果**：
 // 状态表里还剩什么、pending 有没有被认领、Promise 有没有按预期 reject。
 //
@@ -102,7 +102,7 @@ vi.mock('electron', async () => {
     get session() { return { setPermissionRequestHandler: () => {}, cookies: {} }; }
   }
 
-  class FakeBrowserView {
+  class FakeView {
     constructor(opts) {
       this.opts = opts || {};
       this.webContents = new FakeWebContents();
@@ -121,7 +121,10 @@ vi.mock('electron', async () => {
 
   return {
     ipcMain,
-    BrowserView: FakeBrowserView,
+    // 45 起视图层是 WebContentsView；BrowserView 只作别名，给"造一个 webContents"
+    // 的用例用（它们不关心视图类型，只需要一个带 webContents 的壳）。
+    WebContentsView: FakeView,
+    BrowserView: FakeView,
     app,
     nativeImage: {
       createFromBuffer: () => ({ isEmpty: () => false, toPNG: () => Buffer.from(''), getSize: () => ({ width: 1, height: 1 }) }),
@@ -143,7 +146,22 @@ vi.mock('electron', async () => {
 function freshWindow() {
   const win = new EventEmitter();
   win.getContentBounds = () => ({ x: 0, y: 0, width: 1280, height: 800 });
-  win.contentView = { addChildView: () => {}, removeChildView: () => {} };
+  // contentView 按真实语义模拟：children 是子视图数组，重复 addChildView 会把
+  // 视图移到末尾（= 最上层）。_raiseView 的"置顶"就靠这条，mock 不照做的话
+  // 测试会以为置顶没生效。
+  const children = [];
+  win.contentView = {
+    children,
+    addChildView: (v) => {
+      const i = children.indexOf(v);
+      if (i >= 0) children.splice(i, 1);
+      children.push(v);
+    },
+    removeChildView: (v) => {
+      const i = children.indexOf(v);
+      if (i >= 0) children.splice(i, 1);
+    },
+  };
   win.setBrowserView = () => {};
   win.removeBrowserView = () => {};
   win.isDestroyed = () => false;
@@ -904,7 +922,14 @@ describe('截图取帧：窗口不在屏幕上时 surface 先答，两档的理�
 
     const r = await pm.screenshot(back, {});
     expect(r.ok).toBe(false);
-    expect(order).toEqual(['surface', 'cdp']);
+    // surface 会**重试**几次（Electron 45：从没顶上来的视图第一次 capturePage 常拿到
+    // 空图，而那次调用本身会把首帧踢出来，所以要踢完再拿）。断言因此关心的是
+    // "都在 CDP 之前"和"CDP 只发一次"，而不是精确次数。
+    const firstCdp = order.indexOf('cdp');
+    expect(firstCdp, 'surface 必须先试过').toBeGreaterThan(0);
+    expect(order.slice(0, firstCdp).every((x) => x === 'surface'), 'CDP 之前不许混进别的档').toBe(true);
+    expect(order.filter((x) => x === 'cdp')).toHaveLength(1);
+    expect(firstCdp, '重试要有上界（4 次）').toBeLessThanOrEqual(4);
     expect(r.tiers_tried).toEqual(['surface', 'cdp']);
     expect(r.error).toContain('no-surface-frame');
     expect(r.error, '白等的那 20 秒要在回执里说清楚，不然调用方只会去查"页面为什么没画"')
@@ -1414,9 +1439,9 @@ describe('动作之前先确认这一页收得到输入（hidden 文档会吞掉
     const other = observeCdp(human, ['visible']);
     const win = pm.window;
     const hits = [];
-    win.setTopBrowserView = () => hits.push('setTopBrowserView');
-    win.addBrowserView = () => hits.push('addBrowserView');
-    win.getBrowserViews = () => [pm.tabs.get(human), pm.tabs.get(tid)];
+    expect(win.contentView.children.length, '前置：两页都挂着').toBeGreaterThan(0);
+    win.contentView.addChildView = () => hits.push('addChildView');
+    win.contentView.removeChildView = () => hits.push('removeChildView');
     win.show = () => hits.push('show');
     win.focus = () => hits.push('focus');
     const origSetBounds = win.setBounds || (() => {});

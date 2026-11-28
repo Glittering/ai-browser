@@ -92,4 +92,50 @@ describe('markAggregatedLabels — 容器 label 是拼接的就要标出来', ()
     expect(out.role).toBe('generic');
     expect(out.actions).toEqual(['click']);
   });
+
+  // ── Chromium 156：generic 的 name-from-contents 变成 prohibited ──────────────
+  // 容器 label 直接是空。若不补，ax:true 读同一页就没有 agg 信号（两层不一致）。
+  it('控件形状的容器 label 为空 → 按子节点合成，并标明是合成的', () => {
+    const tree = node({
+      id: 'row',
+      role: 'generic',
+      label: '',
+      states: ['focusable'],
+      children: [
+        node({ id: 'n1', role: 'StaticText', label: '创作者小助手' }),
+        node({ id: 'n2', role: 'StaticText', label: '10-21' }),
+        node({ id: 'n3', role: 'StaticText', label: '最新一期活动来喽' }),
+      ],
+    });
+    markAggregatedLabels(tree);
+    expect(tree.label).toBe('创作者小助手\n10-21\n最新一期活动来喽');
+    expect(tree.label_synthesized, '必须能分辨"内核给的"和"我们拼的"').toBe(1);
+    expect(tree.agg).toBe(1);
+  });
+
+  it('纯布局容器（不 focusable、无 click）→ 不合成、不标 agg', () => {
+    const tree = node({
+      id: 'layout',
+      role: 'generic',
+      label: '',
+      children: [node({ id: 'x', role: 'StaticText', label: '一段正文文字' })],
+    });
+    markAggregatedLabels(tree);
+    expect(tree.label).toBe('');
+    expect(tree.label_synthesized).toBeUndefined();
+    expect(tree.agg).toBeUndefined();
+  });
+
+  it('控件容器但子节点文字太短 → 合成也不够 8 字，不打 agg（不制造噪音）', () => {
+    const tree = node({
+      id: 'small',
+      role: 'generic',
+      label: '',
+      actions: ['click'],
+      children: [node({ id: 'a', role: 'StaticText', label: '更多' })],
+    });
+    markAggregatedLabels(tree);
+    expect(tree.label).toBe('更多');
+    expect(tree.agg).toBeUndefined();
+  });
 });

@@ -1,4 +1,4 @@
-// shared/view_liveness.cjs — "这个 BrowserView 现在还能不能碰"的唯一判定口径。
+// shared/view_liveness.cjs — "这个视图现在还能不能碰"的唯一判定口径。
 //
 // 事故（2026-10-30，用户报"又白屏了"，截图：标题栏正常、内容全白、底部一条深红横幅、
 // 左侧露一小块橙棕）：主进程在 22 次 uncaught_exception 里反复抛
@@ -6,7 +6,7 @@
 //     at pushNavState (index.js) ← setInterval(pushNavState, 1500)
 //
 // 根因是 Electron 的一个反直觉行为（用真 Electron 探针实测，见 git 提交说明）：
-//   - webContents.close() / destroy() 之后，BrowserView 对象**还在**，但
+//   - webContents.close() / destroy() 之后，视图对象**还在**，但
 //     view.webContents 变成 undefined —— 此时 `view.webContents.isDestroyed()`
 //     直接抛 TypeError。
 //   - 渲染进程崩溃（render-process-gone）之后，view.webContents**还在**，
@@ -18,7 +18,7 @@
 // 崩溃 → uncaughtException → reportFatal → showErrorBanner → layoutWithBanner
 // → 又碰到悬空视图 → 二次崩溃 → 进程半死（端口还在 listen 但 WS 握手完不成）。
 //
-// 这份模块只做一件事：给一个"可能是 BrowserView"的对象，回答
+// 这份模块只做一件事：给一个"可能是视图"的对象，回答
 //   "它现在有没有一个活着、可安全调用的 webContents？"
 // 判定与"怎么救"分开 —— 救（重建/reload/收横幅）有副作用，属于调用方职责，
 // 且必须有上限，不能在纯函数里做。
@@ -38,7 +38,7 @@
  *   3. webContents.isDestroyed() === true    → false
  *   4. 读取 webContents / 调 isDestroyed 抛异常 → false（宁可判死，绝不让异常冒出去）
  *
- * @param {object} view 可能是 BrowserView 的东西
+ * @param {object} view 可能是视图的东西
  * @returns {boolean}
  */
 function isAlive(view) {
@@ -55,7 +55,7 @@ function isAlive(view) {
 
 /**
  * 失效的"原因"，供日志/回执区分"悬空"与"已销毁"，避免把两种形态混为一谈
- * （它们的救法不同：悬空必须重建 BrowserView，已销毁可考虑 reload）。
+ * （它们的救法不同：悬空必须重建视图，已销毁可考虑 reload）。
  *
  * @param {object} view
  * @returns {'ok'|'no-view'|'no-webcontents'|'destroyed'|'unknown'}
@@ -85,7 +85,7 @@ function liveness(view) {
  * （refreshTabBar 2s / pushNavState 1.5s）一直往一个死框架里撞，而
  * `ensureTabBarAlive` 因为 isAlive 为真，从来没有重建过标签栏。
  *
- * @param {object} view 可能是 BrowserView 的东西
+ * @param {object} view 可能是视图的东西
  * @returns {boolean} 主框架是否还能接收脚本
  */
 function frameAlive(view) {

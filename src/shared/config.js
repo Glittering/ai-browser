@@ -39,7 +39,7 @@ export const config = {
   // Height of the in-app tab strip below the window title bar.
   // 36px = tab row, 38px = toolbar row (address bar + back/forward/reload/stop).
   tabBarHeight: 36 + 38,
-  // The session every tab's BrowserView uses. **Must stay a single source of
+  // The session every tab view uses. **Must stay a single source of
   // truth**: session-level hooks (will-download, permission requests) are
   // installed on `session.fromPartition(viewPartition)`. Hooking
   // `session.defaultSession` instead silently does nothing — the views are not

@@ -19,9 +19,9 @@
 // 补上产品已经在用的那招，再问一次；还是收不到就**不发事件**、如实报错。
 //
 // 排除掉的几根（都是当场量出来的，不是猜的）：
-//   setTopBrowserView（置顶）            → visibility 照旧 hidden，事件照旧没
+//   置顶（当时是 setTopBrowserView）      → visibility 照旧 hidden，事件照旧没
 //   webContents.focus()（原生焦点）      → 同上
-//   removeBrowserView + addBrowserView   → 同上
+//   摘掉再挂回（当时是 remove+addBrowserView）→ 同上
 //   setBounds（重排）/ setBackgroundThrottling(false) / invalidate → 同上
 //   Page.setWebLifecycleState{active}    → 命令存在，但 visibility 不变
 //   Emulation.setPageVisibilityOverride  → Chromium 130 没有这条命令（'wasn't found'）
