@@ -750,6 +750,37 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             });
             break;
           }
+          // === 只读诊断：这一页的导航历史长什么样 ===
+          //
+          // 存在的理由：错误页、失败导航会不会在历史栈里留垃圾条目，**只能在主进程
+          // 看** —— 页面侧只读得到 history.length 一个数字，读不到每个条目是什么。
+          // 没有这条通道，"点返回没反应"就只能靠猜（2026-11-29 修阿里活动页那次，
+          // 正是卡在这里）。
+          //
+          // 只读，不改任何状态：不动 index、不导航，问完就走。
+          case 'ui.history': {
+            const wantTab = (params.tab === undefined || params.tab === null) ? tabId : params.tab;
+            const view = typeof pageManager._getView === 'function' ? pageManager._getView(wantTab) : null;
+            const wc = view && view.webContents;
+            if (!wc || wc.isDestroyed()) {
+              send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'no such tab', data: { tab: wantTab } } });
+              break;
+            }
+            const nh = wc.navigationHistory;
+            const entries = nh && typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                tab: wantTab,
+                current: wc.getURL(),
+                index: nh && typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : null,
+                can_back: nh ? nh.canGoBack() : null,
+                can_forward: nh ? nh.canGoForward() : null,
+                entries: entries.map((e) => ({ url: e.url || '', title: e.title || '' })),
+              },
+            });
+            break;
+          }
           // === Subscribe/unsubscribe (with response) ===
           case 'ui.subscribe': {
             const events = params.events || [];

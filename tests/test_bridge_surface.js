@@ -84,7 +84,7 @@ describe('preload 暴露面白名单', () => {
 
   it('B3 暴露面只有白名单里的键（新增暴露必须显式改这条测试）', () => {
     const { exposed } = loadBridge();
-    expect(Object.keys(exposed.__ai_browser__ || {}).sort()).toEqual(['dl', 'windowOpenBridge']);
+    expect(Object.keys(exposed.__ai_browser__ || {}).sort()).toEqual(['dl', 'navBack', 'windowOpenBridge']);
   });
 
   it('B4 dl 三件套仍然是函数（自己的下载页要用）', () => {

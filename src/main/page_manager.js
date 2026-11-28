@@ -144,6 +144,9 @@ const WINDOW_OPEN_NAV_WAIT_MS = 2000;
 // （深链 4 发、表单键入 3 发、空 profile、真实 profile 各 1 发，全 0）。没有那一发
 // 就没法谈判据 —— 那就让它自己把现场留下，别再猜。
 const CAPTCHA_WALL_RE = /wappass\.baidu\.com|antispider|\/captcha|captcha\.|verify\.baidu\.com|\/sorry\/|challenge-platform/i;
+// 我们自己加载的错误页（file://…/renderer/error_page.html?url=…&code=…）。
+// 它只是展示层的临时文档，不该被当成"一个可返回的页面"。
+const ERROR_PAGE_RE = /\/renderer\/error_page\.html/;
 
 // 具名按键 → CDP Input.dispatchKeyEvent 参数。agent 用自然名字（'Delete'、
 // 'Escape'、'ArrowRight'、'a'）而不是让人去查 Windows 虚拟键码。
@@ -341,6 +344,9 @@ class PageManager {
     // tabId -> 上一次主框架导航的 URL。只为"撞上验证码墙时把上一页记下来"存在：
     // 判据必须拿这一发对差（从哪来的、前面发了什么），只记一个验证页 URL 等于没记。
     this._lastMainUrl = new Map();
+    // tabId -> Set<url>：这个 tab 上"刚加载失败过"的地址。返回时要跳过它们，
+    // 否则会落回那条打不开的条目 → 重新请求 → 又失败（见 did-fail-load 与 back()）。
+    this._failedNav = new Map();
     this.networkMonitor = new NetworkMonitor({}, { captureEnabled: NETWORK_CAPTURE_DEFAULT });
     this.canvasMonitor = new CanvasMonitor();
     this._canvasBindings = new Map(); // bindingName -> tabId（hook 回传时据此归 tab）
@@ -893,12 +899,59 @@ class PageManager {
     } catch (_) { /* 同上 */ }
   }
 
+  /**
+   * "返回"的唯一入口（工具条按钮 / 错误页上的按钮 / 快捷键都走这里）。
+   *
+   * **只用历史栈，不另记"上一个页面"**。记住单值只能退一层，用户再点一次就
+   * 落到那张错误页上，等于换个死循环（2026-11-29 用户当场指出）。
+   *
+   * 做法：从当前条目往前逐个看，**跳过两类垃圾条目**，落到第一个真实页面上；
+   * 再点一次就从那个位置继续往前找 —— 所以"继续返回"是一路能退的。
+   *
+   *   ① 我们自己加载的错误页（file://…/error_page.html）—— 展示层临时文档，
+   *      不该成为落点；
+   *   ② 刚加载失败过的地址（_failedNav）—— 点回去只会重新失败一次，
+   *      然后又被错误页接住，看效果就是"点了没反应"。
+   *
+   * 为什么不是"删掉这些条目"：Chromium 不提供删除单条历史的 API，
+   * `loadURL(url,{replace:true})` 对失败条目也不生效（实测过）。跳过是唯一
+   * 能既保持"一步一层"、又不让用户撞墙的做法。
+   *
+   * 返回 true 表示动作已发出，false 表示前面没有可退的真实页面（按钮该是灰的）。
+   */
+  back(tabId) {
+    const id = tabId === undefined ? this.activeTab : tabId;
+    const view = this._getView(id);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return false;
+    const nh = wc.navigationHistory;
+    if (!nh) return false;
+    const entries = typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
+    const idx = typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
+    if (entries.length && idx >= 0) {
+      const failed = this._failedNav.get(id);
+      const isJunk = (u) => ERROR_PAGE_RE.test(u) || (!!failed && failed.has(u));
+      let target = -1;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (!isJunk(String((entries[i] && entries[i].url) || ''))) { target = i; break; }
+      }
+      if (target < 0) return false;           // 前面全是垃圾条目，没有真实页面
+      if (typeof nh.goToIndex === 'function') nh.goToIndex(target);
+      else nh.goBack();
+      return true;
+    }
+    // 拿不到条目（老内核 / 异常状态）就退回原生回退，至少不会假装什么都没发生
+    if (nh.canGoBack()) { nh.goBack(); return true; }
+    return false;
+  }
+
   _forgetTab(tabId) {
     const gid = this._tabGroup.get(tabId);
     this._tabGroup.delete(tabId);
     this._tabUsedAt.delete(tabId);
     this._pendingNavUrl.delete(tabId);
     this._lastMainUrl.delete(tabId);
+    this._failedNav.delete(tabId);
     if (!gid || gid === tabGroup.HUMAN_GROUP) return;
     // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组，下次同名 agent
     // 重连还会复用那个组的编号/颜色，看起来像"上一轮的残留"。
@@ -4593,7 +4646,15 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 主框架换了一份文档 = 页面上那份草稿已经不存在了（提交走了，或者人重新加载）。
     // 只认这一条，不认页内导航：SPA 发私信、发评论走的是 pushState，那时候草稿
     // 还在（或者刚变成"提交出去的内容"），跟着清等于保护从来没生效过。
-    view.webContents.on('did-navigate', () => this._setDraft(tabId, false));
+    view.webContents.on('did-navigate', (_e, navUrl) => {
+      this._setDraft(tabId, false);
+      // 这一页现在真的打开了 → 从"失败名单"里划掉，下次返回可以落在它上面
+      // （比如站点恢复了、用户点重试成功了）。
+      try {
+        const failed = this._failedNav.get(tabId);
+        if (failed && navUrl) failed.delete(String(navUrl));
+      } catch (_) { /* 记账失败不许影响导航 */ }
+    });
     // 风控墙的导航侧记录 + "上一页"追踪（判据要拿这一发对差，见 _recordCaptchaWall）。
     // 用 did-frame-navigate 而不是只挂 did-navigate：百度的验证经常藏在**子帧**里，
     // 主框架 URL 一个字都不变。
@@ -4852,6 +4913,25 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         code: String(errorCode),
         text: String(errorDescription || ''),
       });
+
+      // 记下"这个地址刚失败过"。
+      //
+      // 为什么必须单独记（2026-11-29，用 ui.history 读真栈得出的结论）：
+      // Chromium 会把失败的那一发留在历史里，条目 url 就是**原始地址**；
+      // 我们再把错误页 loadURL 进去，一次失败就让栈多出两条：
+      //   3  http://127.0.0.1:59999/        ← 失败导航自己占的
+      //   4  file:///…/error_page.html?…    ← 我们追加的
+      // 而 Electron 既没有"删除某条历史"的 API，`loadURL(url,{replace:true})`
+      // 对失败条目也**不生效**（实测：fail_snapshot 里 replace=true，栈里照样
+      // 多一条）。所以只能在返回时把这两条跳过 —— 见 back()。
+      try {
+        let failed = this._failedNav.get(tabId);
+        if (!failed) { failed = new Set(); this._failedNav.set(tabId, failed); }
+        if (validatedURL) failed.add(String(validatedURL));
+        // 上限 50：一张页反复失败会往里灌，但"跳过"这件事只需要最近的一批
+        if (failed.size > 50) failed.delete(failed.values().next().value);
+      } catch (_) { /* 记账失败不许影响错误页 */ }
+
       try {
         if (!target) throw new Error('bad page path');
         view.webContents.loadURL(target);

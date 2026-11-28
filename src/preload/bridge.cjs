@@ -71,7 +71,17 @@ const BRIDGE_SURFACE = {
     record: function() { return ipcRenderer.invoke('dl:record'); },
     open: function(p) { ipcRenderer.send('dl:open', p); },
     reveal: function(p) { ipcRenderer.send('dl:reveal', p); }
-  }
+  },
+  // 错误页的「返回」。
+  //
+  // 为什么不能让它自己 history.back()：历史里躺在"失败的那一发"（url 就是
+  // 打不开的地址）和错误页本身，回退正好落在前者上 → 重新请求 → 又失败
+  // （2026-11-29 实测）。主进程的 back() 会跳过这些垃圾条目。
+  //
+  // 安全性：这个桥只对 file:// 页面暴露（shouldExposeBridge），站点页面根本
+  // 拿不到；主进程侧还会再校验 sender 是不是 error_page.html ——
+  // 就算哪天暴露面改了，站点也调不动浏览器的返回。
+  navBack: function() { ipcRenderer.send('ai:nav_back'); }
 };
 
 if (shouldExposeBridge()) {

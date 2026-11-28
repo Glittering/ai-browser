@@ -807,7 +807,10 @@ function createWindow() {
     // 地址栏是最常用的一条路，缺这三样的代价就是"有时白屏、说不清在干嘛"。
     pageManager.navigate(url, pageManager.activeTab).catch(() => {});
   });
-  ipcMain.on('nav:back', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goBack(); });
+  // 返回走 PageManager.back()：它按历史条目逐个退，只跳过我们自己加载的
+  // 错误页（那是展示层临时文档，不该成为"返回目标"）。
+  // 裸 goBack() 会落到错误页或那条打不开的失败条目上，看起来"点了没反应"。
+  ipcMain.on('nav:back', () => { if (pageManager) pageManager.back(pageManager.activeTab); });
   ipcMain.on('nav:forward', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goForward(); });
   ipcMain.on('nav:reload', () => { const wc = activeWebContents(); if (wc) wc.reload(); });
   ipcMain.on('nav:stop', () => { const wc = activeWebContents(); if (wc) wc.stop(); });
@@ -864,16 +867,16 @@ function createWindow() {
     try { shell.showItemInFolder(p); } catch (_) { /* ignore */ }
   });
 
-  // 错误页里的重试 / 返回（错误页是我们自己的 renderer，同样走 ipc）
-  ipcMain.on('error-page:navigate', (_e, input) => {
-    const wc = activeWebContents();
-    const url = normalizeUrlInput(input);
-    if (!wc || !url) return;
-    try { wc.loadURL(url); } catch (e) { console.error('[index] error-page navigate failed:', e.message); }
-  });
-  ipcMain.on('error-page:back', () => {
-    const wc = activeWebContents();
-    if (wc && wc.navigationHistory) wc.navigationHistory.goBack();
+  // 错误页的「返回」：页面自己 history.back() 会正好落回那条打不开的失败条目
+  // （url 就是打不开的地址）→ 重新请求 → 又失败。所以交给 PageManager.back()，
+  // 它按历史条目退、跳过垃圾条目。
+  // 两道门：桥只对 file:// 页面暴露（preload 的 shouldExposeBridge）；这里再校验
+  // sender 是不是我们自己的错误页 —— 站点页面调不动浏览器的返回。
+  ipcMain.on('ai:nav_back', (event) => {
+    let from = '';
+    try { from = String(event.sender.getURL() || ''); } catch (_) { from = ''; }
+    if (!/\/renderer\/error_page\.html/.test(from)) return;
+    if (pageManager) pageManager.back(pageManager.activeTab);
   });
 
   // Intercept new-window / window.open → new tab instead of new window
