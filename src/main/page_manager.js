@@ -264,7 +264,10 @@ class PageManager {
     // 开页面的数量，一个跑长任务的 agent 能悄悄开二十个，内存被无声吃掉。
     // 归属同时承担三件事：标签栏怎么归拢、上限算谁的、人点开 agent 的页只是"看"。
     this._tabGroup = new Map();     // tabId -> groupId
-    this._groups = new Map();       // groupId -> { id, kind, label, color, limit, createdAt }
+    this._groups = new Map();       // groupId -> { id, kind, label, color, limit, createdAt, sessions }
+    // sessionId -> groupId。连接断开时要回它所属的组里销号（见 unregisterClient）。
+    // 组是**可以被多条连接共用**的：同一个 agent 进程重连、或同时开了两个通道。
+    this._sessionGroup = new Map();
     this._tabUsedAt = new Map();    // tabId -> 最后一次被导航/动作的时间（LRU 淘汰用）
     this._groupSeq = 0;             // 组编号（Agent 1 / Agent 2 …）
     this.evictions = [];            // 被上限挤掉的标签页（最多 20 条，ui.list_tabs 回采后清空）
@@ -738,8 +741,8 @@ class PageManager {
   // 一个组没有标签页了就删掉 —— 否则标签栏会积一堆空的分组。
 
   /** 建（或取）一个 agent 的组。label 是给人看的（"Agent 2" / 客户端名）。 */
-  ensureGroup(sessionId, label, opts) {
-    const id = tabGroup.groupIdForSession(sessionId);
+  ensureGroup(groupKey, label, opts) {
+    const id = tabGroup.groupIdForSession(groupKey);
     let g = this._groups.get(id);
     if (!g) {
       this._groupSeq += 1;
@@ -755,6 +758,9 @@ class PageManager {
         // （ui.hello）；裸 WS（e2e / 脚本 / 调试）拿到组只是为了让标签页有归属，
         // 不受限 —— 否则一次性开二十个标签的回归套件会突然报 group-full。
         capped: false,
+        // 这个组现在被哪几个连接用着。最后一个连接走了、组里又没页 → 整组回收。
+        // 不看这个的话，CLI 每条命令、每次断线重连都会在 _groups 里留一个空组。
+        sessions: new Set(),
         createdAt: Date.now(),
       };
       this._groups.set(id, g);
@@ -762,6 +768,14 @@ class PageManager {
       g.label = String(label).trim().slice(0, 24) || g.label;
     }
     if (opts && opts.capped === true) g.capped = true;
+    // 连接 → 组的反查：unregisterClient 收这条连接时要知道去哪个组里销号。
+    // 同一个组可以被多条连接共用（同一个 agent 重连、或同时开了两个通道），
+    // 所以这里记的是"引用"，不是"所有权"。
+    if (opts && opts.sessionId) {
+      if (!(g.sessions instanceof Set)) g.sessions = new Set();
+      g.sessions.add(String(opts.sessionId));
+      this._sessionGroup.set(String(opts.sessionId), id);
+    }
     return g;
   }
 
@@ -857,7 +871,9 @@ class PageManager {
     for (const [gid, meta] of this._groups) {
       const tabs = this.tabsInGroup(gid);
       if (!tabs.length) continue;
-      out.push({ ...meta, count: tabs.length });
+      // sessions 是内部引用计数（Set），不进回执：既不给人看，序列化出来也只是 {}。
+      const { sessions, ...pub } = meta;
+      out.push({ ...pub, count: tabs.length });
     }
     out.sort((a, b) => a.createdAt - b.createdAt);
     return out;
@@ -1045,6 +1061,19 @@ class PageManager {
     this._wsClients.delete(sessionId);
     this.subscriptions.delete(sessionId);
     this._sessionTab.delete(sessionId);
+    // 组的引用计数：这条连接走了，从它所属的组里销号。
+    //   · 组里没别的连接、也没有页 → 整组回收（CLI 每条命令、纯探测连接都走这条，
+    //     否则 _groups 会随连接数无限累积，_groupSeq 一直涨、新组颜色跟着漂）
+    //   · 组里还有页 → **保留**。人可能还要看 agent 干到哪一步；agent 自己的进程
+    //     重连后也会拿同一个 key 找回这一组继续干（2026-11-29 用户要的行为）。
+    const gid = this._sessionGroup.get(sessionId);
+    if (!gid) return;
+    this._sessionGroup.delete(sessionId);
+    const g = this._groups.get(gid);
+    if (!g) return;
+    if (g.sessions instanceof Set) g.sessions.delete(String(sessionId));
+    const noClients = !(g.sessions instanceof Set) || g.sessions.size === 0;
+    if (noClients && !this.tabsInGroup(gid).length) this._groups.delete(gid);
   }
 
   /**

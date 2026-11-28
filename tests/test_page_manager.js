@@ -1642,3 +1642,69 @@ describe('错误页的返回：历史栈要干净，不是另记一个"上一页
     expect(html, 'error_page.html 里出现 require( = 按钮会在第一行脚本就死掉').not.toMatch(/\brequire\s*\(/);
   });
 });
+
+// 2026-11-29 用户反馈：agent 普遍开了一堆标签组，背离"一个 agent 一组"。
+//
+// 根因是组的归属键用了**连接 id**（每次 WS 连接都是新 sessionId），而 MCP 会自动
+// 重连 —— 浏览器重启、网络抖动都换来一个新组，旧组的页留在标签栏上。
+// 修法：MCP 进程自报一个稳定 key（一次会话一个），组按 key 归并；
+// 连接断开时销号，组里没人也没页就回收。
+//
+// 用户明确要的两条边界：
+//   · 同一框架里开多个 agent（各自一个进程）→ 可以各自一组（它们干的事不一样）
+//   · 同一个 agent 跨重连 → 必须还是同一组（页还在，能接着干）
+describe('标签组的归属与回收（一个 agent 一组，不是一次连接一组）', () => {
+  it('PM-80 同一个 agent 进程重连（同 key、不同连接）复用同一组', () => {
+    const g1 = pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's1' });
+    const g2 = pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's2' });
+
+    expect(g2.id, '重连不该换组 —— 换了就是标签栏里又多一个同名组').toBe(g1.id);
+    expect(pm._groups.size).toBe(1);
+  });
+
+  it('PM-81 同一框架里两个 agent（不同进程 = 不同 key）各自一组', () => {
+    const a = pm.ensureGroup('mcp-aaa', 'Trae', { capped: true, sessionId: 's1' });
+    const b = pm.ensureGroup('mcp-bbb', 'Trae', { capped: true, sessionId: 's2' });
+
+    expect(a.id).not.toBe(b.id);
+    expect(pm._groups.size, '两个任务互不干扰，各占一组').toBe(2);
+  });
+
+  it('PM-82 连接走了且组里没有页 → 整组回收（CLI 每条命令不该留空组）', () => {
+    pm.ensureGroup('cli-1', 'Terminal', { sessionId: 's1' });
+    expect(pm._groups.size).toBe(1);
+
+    pm.unregisterClient('s1');
+    expect(pm._groups.size, '空组不收，_groupSeq 会一直涨、新组颜色跟着漂').toBe(0);
+  });
+
+  it('PM-83 组里还有页 → 组留着（人能看，agent 回来也能接着干）', () => {
+    const g = pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's1' });
+    pm.newTab('https://a.example/', { group: g.id });
+
+    pm.unregisterClient('s1');
+    expect(pm._groups.has(g.id), '有页的组不许自动删 —— 用户要能手动关，也能让 agent 自己关').toBe(true);
+    expect(pm.tabsInGroup(g.id).length).toBe(1);
+  });
+
+  it('PM-84 组被两条连接共用时，走掉一条不能把组收掉', () => {
+    const g = pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's1' });
+    pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's2' });
+
+    pm.unregisterClient('s1');
+    expect(pm._groups.has(g.id), '还有一条连接在用它').toBe(true);
+
+    pm.unregisterClient('s2');
+    expect(pm._groups.has(g.id), '最后一条也走了、组里又没页，这时才收').toBe(false);
+  });
+
+  it('PM-85 groups 回执里不许带内部引用计数', () => {
+    const g = pm.ensureGroup('mcp-abc', 'Trae', { capped: true, sessionId: 's1' });
+    pm.newTab('https://a.example/', { group: g.id });
+
+    const row = pm.listGroups()[0];
+    expect(row).toBeTruthy();
+    expect(row.sessions, 'sessions 是内部 Set，序列化出来只是个 {}').toBeUndefined();
+    expect(row.count).toBe(1);
+  });
+});

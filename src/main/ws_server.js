@@ -155,6 +155,9 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     // 连接的身份与工作区。isAgentConn 只有 ui.hello 才会置真 —— 裸 WS（e2e、
     // 脚本、调试）保持老行为：不传 tab 就打当前页。
     let clientName = null;
+    // 组的归属键（agent 进程自报，重连不变）。没发 ui.hello 的连接为 null，
+    // 各处退回 sessionId —— 等价于老行为。
+    let groupKey = null;
     let isAgentConn = false;
     // 声明自己是 agent 的连接默认获得自动工作区；CLI 这类"人就坐在终端前"的
     // 入口显式关掉（auto_workspace:false），它想打当前页就是打当前页。
@@ -169,9 +172,16 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       isAgentConn = true;
       if (params.auto_workspace === false) autoWorkspace = false;
       if (process.env.AI_BROWSER_AUTO_WORKSPACE === '0') autoWorkspace = false;
+      // 组的归属键：优先用客户端自报的稳定 key（MCP 进程级，重连不变），
+      // 没有就退回连接 id —— 裸 WS / CLI 等价于老行为（一次连接一组）。
+      //
+      // 为什么不能用连接 id 当归属（2026-11-29）：mcp_ws 会自动重连，浏览器
+      // 重启一次、网络抖一下就是一个新连接、一个新组，旧组的页留在标签栏上，
+      // 于是"一个 agent 一组"变成了"一次重连一组"。
+      groupKey = String(params.key || '').trim().slice(0, 48) || sessionId;
       // capped:true —— 声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
       if (typeof pageManager.ensureGroup === 'function') {
-        pageManager.ensureGroup(sessionId, clientName, { capped: true });
+        pageManager.ensureGroup(groupKey, clientName, { capped: true, sessionId });
       }
       return { ok: true, agent: clientName || true, auto_workspace: autoWorkspace };
     };
@@ -295,7 +305,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           pageManager.sessionTabOf(sessionId) === null) {
         try {
           const g = typeof pageManager.ensureGroup === 'function'
-            ? pageManager.ensureGroup(sessionId, clientName) : null;
+            ? pageManager.ensureGroup(groupKey || sessionId, clientName) : null;
           const wid = pageManager.newTab(null, { show: false, group: g ? g.id : undefined });
           pageManager.bindSessionTab(sessionId, wid);
           tabId = wid;
@@ -569,7 +579,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
             const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(sessionId, clientName) : null;
+              ? pageManager.ensureGroup(groupKey || sessionId, clientName) : null;
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
