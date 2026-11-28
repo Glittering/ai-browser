@@ -34,6 +34,8 @@ const FIELD_MAX = 4000;
 
 let logFile = null;
 let logDir = null;
+let flightFile = null;
+let flightSeq = 0;
 let wroteBytes = 0;
 let dropped = 0;
 // 写不进去的**原因**。以前只 dropped += 1，事后只知道"少了 30 条"，不知道
@@ -147,6 +149,93 @@ function readLastEntry(file) {
   } catch { return null; }
 }
 
+// ── 黑匣子：native 崩溃瞬间"正在做什么" ───────────────────────────────────
+//
+// 2026-11-28 的两次崩溃（objc_retain / SIGSEGV，都在主线程的 JS 回调里，相隔
+// 一小时多，栈一模一样）暴露了一个空白：**native 段错误不给 JS 任何机会**。
+// 没有 uncaughtException、没有 finally、error.jsonl 里最后一行是崩溃前 2 秒的
+// 一张心跳 —— 能证明"崩在 Electron 的视图代码里"，但查不到"是哪个调用触发的"，
+// 于是每次只能在"哪个 API 最可疑"上猜。
+//
+// 做法：把"当前正在做什么"写进一个**固定大小、每次覆盖**的小文件。崩溃后它停在
+// phase:'run'，下一次启动读到就知道崩在哪个调用上。
+//
+// 为什么不是往 error.jsonl 追加一行：那样每次点击都要写盘，2MB 的滚动日志几分钟
+// 就被冲干净，真正的现场反而没了。覆盖写一行既不会长大，也不挤掉别的日志。
+//
+// 开销：一次 writeFileSync（约 40µs，只进 page cache）。只挂在 WS 调用和两个
+// 1.5s/2s 的定时器上，属于噪声级别。
+const FLIGHT_NAME = 'inflight.txt';
+
+function writeFlight(obj) {
+  if (!flightFile) return;
+  try {
+    fs.writeFileSync(flightFile, JSON.stringify(obj) + '\n');
+  } catch {
+    /* 黑匣子写不进去绝不影响主流程 */
+  }
+}
+
+function clipVal(v, n = 120) {
+  if (v === null || v === undefined) return v;
+  // 数字/布尔原样留着：tab 号变成 "7" 之后，人读日志还得自己换算，
+  // 而这类字段本来就不可能超长。
+  if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
+  if (typeof v === 'boolean') return v;
+  let s;
+  try {
+    s = typeof v === 'string' ? v : JSON.stringify(v);
+  } catch {
+    s = String(v);
+  }
+  return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+/**
+ * 记下"开始做某事"。返回的 seq 交给 flightEnd 收尾。
+ * @param {string} label 例如 'rpc:ui.act' / 'timer:refreshTabBar'
+ * @param {object} [detail] 少量可定位的字段（方法名、tab、url、op…）
+ */
+export function flightBegin(label, detail) {
+  flightSeq += 1;
+  const seq = flightSeq;
+  const d = {};
+  if (detail && typeof detail === 'object') {
+    for (const k of Object.keys(detail).slice(0, 8)) d[k] = clipVal(detail[k]);
+  }
+  writeFlight({
+    phase: 'run',
+    seq,
+    ts: nowIso(),
+    pid: process.pid,
+    uptime_ms: Math.round(process.uptime() * 1000),
+    label: String(label || ''),
+    detail: d,
+  });
+  return seq;
+}
+
+/** 记下"做完了"。正常退出/正常完成都应该是 idle —— 停在 run 就是崩在那一句。 */
+export function flightEnd(seq) {
+  writeFlight({
+    phase: 'idle',
+    seq: seq === undefined ? null : seq,
+    ts: nowIso(),
+    pid: process.pid,
+  });
+}
+
+/** 读黑匣子（启动时用：上一轮停在 run 就说明它是崩在那一句上）。 */
+export function readFlight() {
+  if (!flightFile) return null;
+  try {
+    const t = fs.readFileSync(flightFile, 'utf8').trim();
+    return t ? JSON.parse(t) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 初始化日志目录。**必须在 app ready 之前调用**，否则早期崩溃（最常见的那类）
  * 落不了盘。
@@ -160,12 +249,15 @@ export function initErrorLog(opts) {
   if (opts && Number(opts.maxBytes) > 0) maxBytes = Number(opts.maxBytes);
   if (opts && Number(opts.keep) > 0) keepFiles = Math.max(1, Number(opts.keep));
   logFile = path.join(dir, 'error.jsonl');
+  flightFile = path.join(dir, FLIGHT_NAME);
   try {
     fs.mkdirSync(dir, { recursive: true });
     try { wroteBytes = fs.statSync(logFile).size; } catch { wroteBytes = 0; }
     // 先看上一行：不是 shutdown 就说明上一个进程是硬退（崩溃/被 kill）。这条
     // 判断必须在写 boot 之前做，否则读到的是自己刚写的 boot。
     const prev = readLastEntry(logFile);
+    // 黑匣子也要在覆盖前读：上一轮停在 phase:'run' 就是"崩在这一句上"。
+    const prevFlight = readFlight();
     // 进程边界的标记行：读日志时能一眼看出"这是哪一次启动"，以及上一次
     // 是不是异常结束（没有 shutdown 行就说明是硬退）
     appendLine({
@@ -179,6 +271,8 @@ export function initErrorLog(opts) {
     });
     // 把"上次没正常退出"显式记一笔：比让读日志的人自己去比 boot/shutdown 更省事，
     // 而且带上了上一个 pid / 最后一条的时间与类别，能直接对上崩溃报告。
+    // prev_inflight 是 native 崩溃唯一的指认证据 —— 有它就不用在"哪个 API 可疑"
+    // 上猜了（见上面黑匣子那段注释）。
     if (prev && prev.kind !== 'shutdown') {
       const prevT = Date.parse(prev.ts);
       appendLine({
@@ -189,8 +283,12 @@ export function initErrorLog(opts) {
         prev_ts: prev.ts || null,
         prev_kind: prev.kind || null,
         gap_ms: Number.isFinite(prevT) ? (Date.now() - prevT) : null,
+        prev_inflight: prevFlight && prevFlight.phase === 'run' ? prevFlight : null,
       });
     }
+    // 覆盖掉上一轮的黑匣子，别让它一直谎报"还在忙"。
+    flightBegin('boot');
+    flightEnd();
   } catch {
     logFile = null;
   }
@@ -315,6 +413,8 @@ export function recentErrors(limit = 50, kind = null) {
 
 /** 正常退出时补一行收尾 —— 日志里没有 shutdown 行 = 上次是硬退。 */
 export function markShutdown(reason) {
+  // 先把黑匣子置 idle：正常退出的进程不该在下一次启动时被当成"崩在某句上"。
+  flightEnd(null);
   recordError('shutdown', { reason: reason || 'normal' });
 }
 
@@ -322,6 +422,8 @@ export function markShutdown(reason) {
 export function __resetForTests() {
   logFile = null;
   logDir = null;
+  flightFile = null;
+  flightSeq = 0;
   wroteBytes = 0;
   dropped = 0;
   writeError = null;

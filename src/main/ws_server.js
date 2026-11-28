@@ -10,7 +10,7 @@ import actParams from '../shared/act_params.cjs';
 import findRefUtil from '../shared/find_ref.cjs';
 // 错误日志：RPC 层异常必须落盘（此前只回一句 JSON-RPC error，现场永久丢失），
 // 每次调用的摘要进环形缓冲，作为崩溃时的上下文。
-import { recordError, noteCall, recentErrors } from './error_log.js';
+import { recordError, noteCall, recentErrors, flightBegin, flightEnd } from './error_log.js';
 // 默认目标标签页的判据（explicit > session > active > first），理由与两条不可
 // 退让的约束见 shared/tab_route.cjs 顶部（多 agent 并用时"目标被别人改掉"）。
 import tabRoute from '../shared/tab_route.cjs';
@@ -265,6 +265,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       };
 
       const t0 = Date.now();
+      // 黑匣子：native 崩溃（段错误）不给 JS 任何收尾机会，只有这个"当前在忙什么"
+      // 的小文件能留下指认证据。收尾在 finally 里，早退分支也覆盖到。
+      const flight = flightBegin('rpc:' + method, {
+        method,
+        tab: params.tab,
+        url: params.url,
+        target: params.target,
+        op: params.operation,
+      });
       // ---- 自动工作区 ----------------------------------------------------
       //
       // agent 第一次要动页面、而它还没指定过任何目标时，给它一页**自己的**空标签，
@@ -1106,6 +1115,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           stack: String((e && e.stack) || '').slice(0, 8000),
         });
         send({ jsonrpc: '2.0', id, error: { code: -32603, message: errMsg } });
+      } finally {
+        // 正常返回 / 异常返回 / 早退都算"这一句做完了"；只有进程在这中间被
+        // native 段错误打掉时，黑匣子才会停在 run 上。
+        flightEnd(flight);
       }
     });
 

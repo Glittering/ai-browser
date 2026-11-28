@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   initErrorLog, recordError, recordDiag, noteCall, recentErrors, getLogPath,
-  markShutdown, __resetForTests,
+  markShutdown, __resetForTests, flightBegin, flightEnd, readFlight,
 } from '../src/main/error_log.js';
 
 let dir;
@@ -244,5 +244,90 @@ describe('error_log — 写不进去时把原因留下来', () => {
     expect(r.dropped_writes).toBe(0);
     expect(r.write_error).toBe(null);
     try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+  });
+});
+
+// ── 黑匣子：native 崩溃时"崩在哪一句" ──────────────────────────────────────
+//
+// 2026-11-28 的两次 objc_retain / SIGSEGV：主线程的 JS 回调里被 native 段错误打掉，
+// JS 侧没有任何收尾机会，error.jsonl 最后一行是崩溃前 2 秒的心跳 —— 能证明
+// "崩在 Electron 视图代码里"，查不到"哪个调用触发的"。flight 那句覆盖写就是为了
+// 补上这一格：下次启动读到 phase:'run' 就知道它死在谁身上。
+describe('flight — 崩溃瞬间的正在做什么（覆盖写，不长大）', () => {
+  it('FL-1 begin 后文件是 run，end 后是 idle', () => {
+    fresh();
+    try {
+      const seq = flightBegin('rpc:ui.act', { method: 'ui.act', tab: 3, target: 'e:a-1' });
+      const during = readFlight();
+      expect(during.phase).toBe('run');
+      expect(during.label).toBe('rpc:ui.act');
+      expect(during.seq).toBe(seq);
+      expect(during.detail.tab).toBe(3);
+      expect(during.detail.target).toBe('e:a-1');
+      expect(during.pid).toBe(process.pid);
+
+      flightEnd(seq);
+      expect(readFlight().phase).toBe('idle');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('FL-2 上一轮停在 run → 本次启动的 previous_run_no_shutdown 带上它', () => {
+    fresh();
+    try {
+      // 模拟"崩在 ui.get_tree 里"：begin 之后进程没了，没有 end
+      flightBegin('rpc:ui.get_tree', { method: 'ui.get_tree', tab: 7 });
+      recordError('heartbeat', { tabs: 6 });   // 崩溃前最后一条正常日志
+
+      // 重新启动（同一个目录）：不清 __resetForTests 的磁盘状态，只重新 init
+      initErrorLog({ dir });
+
+      const l = lines(getLogPath());
+      const prev = l.filter((e) => e.kind === 'previous_run_no_shutdown').pop();
+      expect(prev, '硬退必须留一条').toBeTruthy();
+      expect(prev.prev_inflight, 'native 崩溃唯一的指认证据').toBeTruthy();
+      expect(prev.prev_inflight.label).toBe('rpc:ui.get_tree');
+      expect(prev.prev_inflight.detail.tab).toBe(7);
+      // 启动之后黑匣子必须被覆盖成 idle，否则会一直谎报"还在忙"
+      expect(readFlight().phase).toBe('idle');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('FL-3 正常退出（markShutdown）→ 下一次启动不带 prev_inflight', () => {
+    fresh();
+    try {
+      flightBegin('rpc:ui.navigate', { method: 'ui.navigate' });
+      markShutdown('quit');
+      expect(readFlight().phase, '正常退出要把黑匣子置 idle').toBe('idle');
+
+      initErrorLog({ dir });
+      const l = lines(getLogPath());
+      const prev = l.filter((e) => e.kind === 'previous_run_no_shutdown').pop();
+      // shutdown 行 → 这一轮不该判成硬退，更不该把上一句调用算成崩溃点
+      expect(prev).toBeFalsy();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('FL-4 init 之前调用 begin/end 不抛（早期崩溃路径也要安全）', () => {
+    __resetForTests();
+    expect(() => { flightEnd(flightBegin('boot')); }).not.toThrow();
+    expect(readFlight()).toBe(null);
+  });
+
+  it('FL-5 detail 只留可定位的短字段，超长值被截断（别把正文灌进去）', () => {
+    fresh();
+    try {
+      flightBegin('rpc:ui.evaluate', { js: 'x'.repeat(5000), tab: 1 });
+      const d = readFlight();
+      expect(d.detail.js.length).toBeLessThan(200);
+      expect(d.detail.js.endsWith('…')).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

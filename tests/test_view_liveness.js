@@ -10,7 +10,7 @@
 // 后者 isAlive 仍返回 true（对象能用），由调用方决定是否 reload —— 判定与救治分开。
 import { describe, it, expect } from 'vitest';
 import viewLiveness from '../src/shared/view_liveness.cjs';
-const { isAlive, liveness } = viewLiveness;
+const { isAlive, liveness, frameAlive } = viewLiveness;
 
 describe('isAlive — 绝不抛异常，覆盖全部失效形态', () => {
   it('VL-01 null/undefined → false', () => {
@@ -84,5 +84,46 @@ describe('liveness — 区分失效原因（救治方式不同）', () => {
     for (const c of cases) {
       expect(isAlive(c)).toBe(liveness(c) === 'ok');
     }
+  });
+});
+
+// ── frameAlive：isAlive 管不了的那一半 ──────────────────────────────────────
+//
+// 现场（2026-11-28）：stderr.log 里 "Render frame was disposed before WebFrameMain
+// could be accessed" 累积 3482 条。渲染进程崩过之后 webContents 仍在、
+// isDestroyed() 仍是 false，isAlive 说"活着"，于是标签栏永远不重建，两个定时器
+// （1.5s / 2s）一直往一个死框架里发脚本。这一组用例把"对象在 ≠ 帧能用"钉死。
+describe('frameAlive — 对象还在，但这一帧还能不能收脚本', () => {
+  const okWC = (frame) => ({ webContents: { isDestroyed: () => false, mainFrame: frame } });
+
+  it('FA-01 健康帧（detached=false）→ true', () => {
+    expect(frameAlive(okWC({ detached: false }))).toBe(true);
+  });
+
+  it('FA-02 渲染进程崩过（detached=true）→ false，尽管 isAlive 仍是 true', () => {
+    const view = okWC({ detached: true });
+    expect(isAlive(view), 'isAlive 只回答"对象在不在"').toBe(true);
+    expect(frameAlive(view), '帧已 detach 就不能再发脚本').toBe(false);
+  });
+
+  it('FA-03 mainFrame 为 null（帧树已拆）→ false', () => {
+    expect(frameAlive(okWC(null))).toBe(false);
+  });
+
+  it('FA-04 webContents 已销毁 → false', () => {
+    expect(frameAlive({ webContents: { isDestroyed: () => true, mainFrame: { detached: false } } })).toBe(false);
+  });
+
+  it('FA-05 老版本没有 detached 字段 → 按活着处理（不误杀）', () => {
+    expect(frameAlive(okWC({}))).toBe(true);
+  });
+
+  it('FA-06 任何异常形态都不冒出去', () => {
+    const evil = {};
+    Object.defineProperty(evil, 'webContents', { get() { throw new Error('torn'); } });
+    expect(() => frameAlive(evil)).not.toThrow();
+    expect(frameAlive(evil)).toBe(false);
+    expect(frameAlive(null)).toBe(false);
+    expect(frameAlive({ webContents: { isDestroyed: () => false, get mainFrame() { throw new Error('x'); } } })).toBe(false);
   });
 });

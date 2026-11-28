@@ -71,4 +71,34 @@ function liveness(view) {
   } catch (_) { return 'unknown'; }
 }
 
-module.exports = { isAlive, liveness };
+/**
+ * webContents 还活着，但它的主框架已经没了 —— 渲染进程崩溃后的第二种形态。
+ *
+ * 为什么单独一个函数：`isAlive` 只回答"对象还在不在"，而执行脚本要的是
+ * "这一帧能不能收消息"。渲染进程崩溃（render-process-gone: crashed/killed）之后
+ * `webContents.isDestroyed()` 仍是 false、`mainFrame` 仍在，但 `detached === true`，
+ * 此时 executeJavaScript 必然失败：
+ *     Error sending from webFrameMain: Render frame was disposed before
+ *     WebFrameMain could be accessed
+ *
+ * 2026-11-28 现场：stderr.log 里这条错误累积了 3482 条 —— 两个定时器
+ * （refreshTabBar 2s / pushNavState 1.5s）一直往一个死框架里撞，而
+ * `ensureTabBarAlive` 因为 isAlive 为真，从来没有重建过标签栏。
+ *
+ * @param {object} view 可能是 BrowserView 的东西
+ * @returns {boolean} 主框架是否还能接收脚本
+ */
+function frameAlive(view) {
+  try {
+    const wc = view && view.webContents;
+    if (!wc || typeof wc.isDestroyed !== 'function' || wc.isDestroyed()) return false;
+    const mf = wc.mainFrame;
+    if (!mf) return false;
+    // detached 是 WebFrameMain 的只读属性；老版本没有就按"还活着"处理。
+    return mf.detached !== true;
+  } catch (_) {
+    return false;
+  }
+}
+
+module.exports = { isAlive, liveness, frameAlive };

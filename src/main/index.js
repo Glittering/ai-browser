@@ -12,13 +12,13 @@ import { config } from '../shared/config.js';
 import mediaDoc from '../shared/media_doc.cjs';
 import { parseWatchdogTargets, isWatchdogEnabled } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
-import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag } from './error_log.js';
+import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
 // .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
 // 而 tests/test_imports.js 只认 ESM `export` 语法，会误报"没有导出它"。全项目约定
 // 用默认导入（见 blank_page.cjs / error_banner.cjs），这里保持一致。
 import viewLiveness from '../shared/view_liveness.cjs';
-const { isAlive, liveness } = viewLiveness;
+const { isAlive, liveness, frameAlive } = viewLiveness;
 import { classifyShowReason, describeShowUrl } from '../shared/window_show.js';
 // 地址栏跟随的挂载状态机（幂等 wire）。抽成模块是因为它原来写在闭包里，
 // 判据只能 grep 源码 —— 实测监听累到 3 个时测试照样全绿。
@@ -244,7 +244,11 @@ function createTabBarView() {
  * @param {boolean} force 渲染进程刚死时为 true，跳过"最小间隔"节流（但仍受上限约束）。
  */
 function ensureTabBarAlive(force = false) {
-  if (isAlive(tabBarView)) return tabBarView;
+  // isAlive 只管"对象还在"，管不了"这一帧还能不能收脚本"：渲染进程崩过之后
+  // webContents 仍在（isDestroyed=false）但 mainFrame 已 detached，此时标签栏
+  // 是一片空白却永远不会被重建 —— 两个定时器每 1.5s/2s 往里撞一次，实测刷出
+  // 3482 条 "Render frame was disposed"。两种形态都要判死才会自愈。
+  if (isAlive(tabBarView) && frameAlive(tabBarView)) return tabBarView;
   if (!mainWindow || mainWindow.isDestroyed()) return null;
   const now = Date.now();
   if (!force && now - tabBarRebuildAt < TAB_BAR_REBUILD_MIN_GAP) return null;
@@ -1216,8 +1220,20 @@ function StartNetworkWatchdog() {
 }
 
 function refreshTabBar() {
-  if (isAlive(tabBarView)) {
+  // frameAlive 而不是 isAlive：渲染进程崩过之后 webContents 还在、mainFrame 已
+  // detached，这时 executeJavaScript 必然失败（"Render frame was disposed"）。
+  // 判死的活儿交给 ensureTabBarAlive 去重建，别在这儿每 2s 撞一次。
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) {
+    ensureTabBarAlive(false);
+    return;
+  }
+  const flight = flightBegin('timer:refreshTabBar');
+  try {
     tabBarView.webContents.executeJavaScript('renderTabs && renderTabs()').catch(() => {});
+  } catch (_) {
+    /* 视图在这几毫秒内又失效：交给下一轮 ensureTabBarAlive */
+  } finally {
+    flightEnd(flight);
   }
 }
 
@@ -1358,12 +1374,16 @@ function pushNavState() {
   // stderr 刷一条没意义的错误。它加载完成后会自己 invoke('nav:state') 拉一次，
   // 所以加载中直接跳过本次推送即可，1.5s 后下一轮再推。
   try { if (view.webContents.isLoading()) return; } catch (_) { return; }
+  // 同 refreshTabBar：帧已经 detach 时不要再往里发脚本。
+  if (!frameAlive(view)) return;
   const state = buildNavState();
+  const flight = flightBegin('timer:pushNavState');
   try {
     view.webContents.executeJavaScript(
       'window.__onNavState && window.__onNavState(' + JSON.stringify(state) + ')'
     ).catch(() => {});
   } catch (_) { /* 视图在这几毫秒内又失效：交给下一轮自愈 */ }
+  finally { flightEnd(flight); }
 }
 
 /**

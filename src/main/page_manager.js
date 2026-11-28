@@ -92,7 +92,7 @@ import docCoverage from '../shared/doc_coverage.js';
 import refGuard from '../shared/ref_guard.cjs';
 // 错误日志：导航失败（界面会显示错误页）必须落盘 —— load_failed 只是内存里的
 // 一次广播，进程一退出就再也查不到"哪个 tab、哪个网址、什么错误码"。
-import { recordError } from './error_log.js';
+import { recordError, flightBegin, flightEnd } from './error_log.js';
 // navigate 的完成信号（commit | domcontentloaded | load）：默认不再是 load ——
 // SPA 永不 fire load，把它当完成信号等于把"页面可用"报成"超时"。
 import navWait from '../shared/nav_wait.cjs';
@@ -1907,10 +1907,18 @@ class PageManager {
     const wc = view && view.webContents;
     if (!wc || wc.isDestroyed()) return null;
     let img = null;
+    // 黑匣子：capturePage 是主进程里最"原生"的一条路（拿视图合成表面 → NSImage）。
+    // 2026-11-28 那两次 objc_retain 段错误都在 JS 回调里，capturePage 与
+    // addBrowserView 是两个头号嫌疑，谁都不标就永远只能猜。
+    const flight = flightBegin('native:capturePage', {
+      tab: (() => { try { return this._tabIdOfWebContents(wc); } catch { return null; } })(),
+    });
     try {
       img = await withDeadline(wc.capturePage(), this._surfaceShotBudgetMs(), 'capturePage');
     } catch (_) {
       return null;
+    } finally {
+      flightEnd(flight);
     }
     if (!img || typeof img.isEmpty !== 'function' || img.isEmpty()) return null;
     let buf = null;
@@ -5531,10 +5539,16 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   closeTab(tabId) {
     const view = this._getView(tabId);
     if (!view) return false;
-    this.window.removeBrowserView(view);
-    if (view.webContents && !view.webContents.isDestroyed()) {
-      try { view.webContents.debugger.detach(); } catch(e) {}
-      view.webContents.close();
+    // 黑匣子：摘视图 + 销毁 webContents 是另一处"主进程动原生对象"的地方。
+    const flight = flightBegin('native:closeTab', { tab: tabId });
+    try {
+      this.window.removeBrowserView(view);
+      if (view.webContents && !view.webContents.isDestroyed()) {
+        try { view.webContents.debugger.detach(); } catch(e) {}
+        view.webContents.close();
+      }
+    } finally {
+      flightEnd(flight);
     }
     this.tabs.delete(tabId);
     this._forgetTab(tabId);
@@ -5689,7 +5703,12 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     if (!view || !this.window) return;
     try {
       const attached = this.window.getBrowserViews ? this.window.getBrowserViews() : [];
-      if (attached.indexOf(view) < 0) this.window.addBrowserView(view);
+      if (attached.indexOf(view) < 0) {
+        // 黑匣子：addBrowserView 是"把一个 NSView 挂进窗口"，AppKit 这边一旦拿到
+        // 失效对象就是 native 段错误，JS 侧什么都记不到。
+        const flight = flightBegin('native:addBrowserView');
+        try { this.window.addBrowserView(view); } finally { flightEnd(flight); }
+      }
     } catch (_) { /* 窗口正在销毁 */ }
   }
 
