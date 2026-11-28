@@ -946,6 +946,52 @@ class PageManager {
     return false;
   }
 
+  /**
+   * 把"刚失败的那一发"从历史里真的删掉。
+   *
+   * `navigationHistory.removeEntryAtIndex(i)` 删不了**当前激活**的那条，所以调用
+   * 时机放在错误页加载完成之后 —— 那时激活的是错误页，失败条目在它前面一格。
+   * 删掉之后栈就是干净的：[.., b, error_page]，点返回一步到 b，再点继续往前。
+   *
+   * 删不掉（内核不提供这个 API / 索引对不上 / 返回 false）就把它留在 `_failedNav`
+   * 里，由 back() 跳过 —— 两条路都走不通时，用户也不该一脚踩回那条打不开的地址上。
+   */
+  _dropFailedEntry(tabId, failedUrl) {
+    if (!failedUrl) return;
+    const view = this._getView(tabId);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    const nh = wc.navigationHistory;
+    let removed = false;
+    try {
+      if (nh && typeof nh.removeEntryAtIndex === 'function' && typeof nh.getAllEntries === 'function') {
+        const entries = nh.getAllEntries();
+        const idx = typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
+        // 从当前条目往前找最近一条"url 就是失败地址"的（栈顶是错误页自己）
+        for (let i = idx - 1; i >= 0; i--) {
+          if (String((entries[i] && entries[i].url) || '') === failedUrl) {
+            removed = nh.removeEntryAtIndex(i) === true;
+            break;
+          }
+        }
+      }
+    } catch (_) { removed = false; }
+    if (removed) {
+      // 真删掉了，"跳过名单"里那条也就不需要了
+      try {
+        const failed = this._failedNav.get(tabId);
+        if (failed) failed.delete(failedUrl);
+      } catch (_) { /* 记账失败不影响导航 */ }
+      return;
+    }
+    try {
+      let failed = this._failedNav.get(tabId);
+      if (!failed) { failed = new Set(); this._failedNav.set(tabId, failed); }
+      failed.add(failedUrl);
+      if (failed.size > 50) failed.delete(failed.values().next().value);
+    } catch (_) { /* 同上 */ }
+  }
+
   _forgetTab(tabId) {
     const gid = this._tabGroup.get(tabId);
     this._tabGroup.delete(tabId);
@@ -4979,9 +5025,16 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         error: String(errorDescription || ''),
         error_page: 'shown',
       });
-      // 错误页本身加载成功后清掉防重入标记，否则同 tab 后续失败都不显示。
+      // 错误页加载完成之后，把"失败的那一发"从历史里**真的删掉**。
+      //
+      // Chromium 会给失败的导航留一条目录（url 就是打不开的地址），加上我们这张
+      // 错误页，一次失败让栈多两条；点返回落回前者 → 重新请求 → 又失败 → 又加一条。
+      // `loadURL(url,{replace:true})` 对失败条目**不生效**（实测 fail_snapshot 里
+      // replace=true，栈照样 +2），但 navigationHistory.removeEntryAtIndex() 可以删
+      // （不能删当前激活的那条 —— 所以放在错误页加载完成之后做，那时激活的是错误页）。
       view.webContents.once('did-finish-load', () => {
         if (this._failureGuard) this._failureGuard.delete(tabId);
+        this._dropFailedEntry(tabId, String(validatedURL || ''));
       });
     });
   }
