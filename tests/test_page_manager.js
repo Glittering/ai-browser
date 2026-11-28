@@ -90,6 +90,16 @@ vi.mock('electron', async () => {
             this.url = this.historyEntries[i].url;
           }
         },
+        // 真实语义：删不掉**当前激活**那条（Electron 文档明确写了），
+        // 删除点之后的索引自动前移。
+        removeEntryAtIndex: (i) => {
+          if (i === this.historyIndex) return false;
+          if (i < 0 || i >= this.historyEntries.length) return false;
+          this.historyEntries.splice(i, 1);
+          if (i < this.historyIndex) this.historyIndex -= 1;
+          return true;
+        },
+        length: () => this.historyEntries.length,
       };
     }
     send(channel, payload) { this.sent.push([channel, payload]); }
@@ -1530,34 +1540,37 @@ describe('错误页的返回：历史栈要干净，不是另记一个"上一页
     wc.emit('did-fail-load', null, code, desc, failedUrl, true);
   }
 
-  it('PM-70 失败 → 地址进"跳过名单"，错误页追加在栈里', async () => {
+  it('PM-70 失败 → 错误页加载完成后，把失败条目从历史里真的删掉', async () => {
     const { tid, wc } = await tabOnAB();
-    const before = wc.historyEntries.length;
     failInto(wc, 'https://dead.example/');
+    expect(wc.historyEntries.some((e) => e.url === 'https://dead.example/'), '先确认它确实进了历史').toBe(true);
 
-    expect(String(wc.url)).toContain('/renderer/error_page.html');
-    // 失败条目 + 错误页，两条都在（Electron 没有删除单条历史的 API）
-    expect(wc.historyEntries.length).toBe(before + 2);
-    expect(pm._failedNav.get(tid).has('https://dead.example/'), '返回时必须跳过它').toBe(true);
+    wc.emit('did-finish-load');   // 错误页加载完成 → 触发清理
+    expect(wc.historyEntries.some((e) => e.url === 'https://dead.example/'), '失败条目该被删掉').toBe(false);
+    expect(pm._failedNav.get(tid)?.has('https://dead.example/') || false, '删干净了就不该再进跳过名单').toBe(false);
+    expect(wc.historyEntries[wc.historyIndex].url).toContain('error_page.html');
   });
 
-  it('PM-71 该地址后来真的打开了 → 从跳过名单划掉（能回去）', async () => {
+  it('PM-71 删不掉时退回"跳过名单"，back() 仍然不会踩回失败地址', async () => {
     const { tid, wc } = await tabOnAB();
     failInto(wc, 'https://dead.example/');
-    expect(pm._failedNav.get(tid).has('https://dead.example/')).toBe(true);
+    // 内核不提供 / 调用失败：删除能力不可用时，必须退化成"跳过"
+    wc.navigationHistory.removeEntryAtIndex = () => false;
+    wc.emit('did-finish-load');
 
-    // 站点恢复 / 用户点重试成功：did-navigate 说明这一页真的打开了
-    wc.emit('did-navigate', {}, 'https://dead.example/');
-    expect(pm._failedNav.get(tid).has('https://dead.example/'), '能打开了就该允许返回落上去').toBe(false);
+    expect(pm._failedNav.get(tid).has('https://dead.example/'), '删不掉就要记进名单').toBe(true);
+    expect(pm.back(tid)).toBe(true);
+    expect(wc.url, '跳过失败条目和错误页，落到真正的上一页 b').toBe('https://b.example/');
   });
 
-  it('PM-72 back() 只跳过错误页条目，一步落到上一个真实页面', async () => {
+  it('PM-72 back() 一步落到上一个真实页面（失败条目已删 / 错误页被跳过）', async () => {
     const { tid, wc } = await tabOnAB();
     failInto(wc, 'https://dead.example/');
+    wc.emit('did-finish-load');
     expect(String(wc.url)).toContain('error_page.html');
 
     expect(pm.back(tid)).toBe(true);
-    expect(wc.url, '跳过错误页，落到真正的上一页 b').toBe('https://b.example/');
+    expect(wc.url).toBe('https://b.example/');
   });
 
   // 用户当场指出的问题：记住"最后一个"只能退一层，再点就回到错误页。
@@ -1565,6 +1578,7 @@ describe('错误页的返回：历史栈要干净，不是另记一个"上一页
   it('PM-73 继续返回要能一路往回退，不许退一步又卡回错误页', async () => {
     const { tid, wc } = await tabOnAB();
     failInto(wc, 'https://dead.example/');
+    wc.emit('did-finish-load');
 
     expect(pm.back(tid)).toBe(true);
     expect(wc.url).toBe('https://b.example/');
