@@ -163,12 +163,17 @@ step(fullTests ? '全量测试' : '发版闸门测试');
 const testFiles = fullTests
   ? []
   : ['tests/test_version.js', 'tests/test_imports.js', 'tests/test_api_budget.js', 'tests/test_mcp_tools.js', 'tests/test_release_loop.js'];
+// npm / npx 在 Windows 上是 .cmd 垫片，spawnSync 不带 shell 会 ENOENT
+// （status 为 null，看起来像"测试失败"）。shell 只在 Windows 打开，
+// 其余平台保持直接 spawn，避免多一层引号解析。
+const shellOpt = process.platform === 'win32' ? { shell: true } : {};
 const t = spawnSync('npx', ['vitest', 'run', ...testFiles, '--no-file-parallelism'], {
-  cwd: ROOT, encoding: 'utf8',
+  cwd: ROOT, encoding: 'utf8', ...shellOpt,
 });
 if (t.status !== 0) {
   fail('测试未通过，发版中止。版本号改动已写在工作区，可用 git checkout 撤销。');
-  console.log((t.stdout || '').split('\n').slice(-25).join('\n'));
+  if (t.error) console.log(`    启动失败：${t.error.message}`);
+  console.log((t.stdout || t.stderr || '').split('\n').slice(-25).join('\n'));
   process.exit(1);
 }
 ok('测试通过');
@@ -346,7 +351,8 @@ step('打包桌面 App');
 // ---- 6. npm ---------------------------------------------------------------
 step('发布到 npm');
 const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).name;
-const npm = spawnSync('npm', ['publish'], { cwd: ROOT, encoding: 'utf8' });
+// npm 在 Windows 上是 .cmd 垫片，同样需要 shell（见发版闸门测试处的说明）。
+const npm = spawnSync('npm', ['publish'], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
 if (npm.status === 0) {
   ok(`@glittering0717/ai-browser@${to} 已发布`);
   mark('npm publish');
