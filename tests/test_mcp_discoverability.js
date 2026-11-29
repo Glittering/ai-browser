@@ -69,6 +69,17 @@ describe('MCP instructions：服务端必须能自我介绍', () => {
     expect(INSTRUCTIONS).toContain('browse_diff');
   });
 
+  it('D-11: 必须挡住"改值抄近路"（agent 会拿 evaluate 直接改 DOM）', () => {
+    // 2026-11-29 现场：agent 手里同时挂着电脑操作类 MCP，全程用 set_value / el.value=
+    // 改输入框，一次 browse_* 都没调 —— 页面显示变了，POST 出去的还是旧值。
+    // 只在技能里写不够：instructions 是每个会话都会进 system prompt 的那段，
+    // 手里有多个工具的模型是靠它选路的。
+    expect(INSTRUCTIONS, 'instructions 没提 setContent（改值的正路）').toMatch(/setContent/);
+    expect(INSTRUCTIONS, '没点名 el.value = 这个具体形态').toMatch(/el\.value\s*=/);
+    expect(INSTRUCTIONS, '没说清为什么：框架状态 + blur 才是提交点').toMatch(/framework state|blur/i);
+    expect(INSTRUCTIONS, '没说"优先于电脑操作类工具"').toMatch(/desktop-automation|computer-use/i);
+  });
+
   it('D-7: mcp_server 必须真的把它交给 Server 选项（写了不接线等于没写）', () => {
     const src = readFileSync(join(ROOT, 'src', 'main', 'mcp_server.js'), 'utf8');
     expect(src, 'mcp_server.js 没有 import MCP_INSTRUCTIONS').toMatch(

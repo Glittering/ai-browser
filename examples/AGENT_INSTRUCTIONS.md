@@ -11,12 +11,12 @@ npx -y @glittering0717/ai-browser skill install
 
 | 技能 | 干什么 |
 |---|---|
-| `ai-browser` | 最小循环、卡住时的第一反应、难搞页面的处理（抓请求/看接口在它的 `references/network.md`） |
+| `ai-browser` | 最小循环、卡住时第一反应、难搞页面（抓请求见 `references/network.md`） |
 | `content-publish` | 把文章发布到 CSDN / 知乎 / 掘金 |
 | `read-webpage` | 读一篇文章正文并总结 |
 
-不装技能也能用——17 个工具的 schema 之外，MCP 初始化时还会给客户端一段 `instructions`
-（我是谁、什么时候用我、最小循环）。技能只是把"怎么组合"讲得更细。
+不装技能也能用：MCP 初始化还会给客户端一段 `instructions`（我是谁、何时用我、最小循环）。
+技能只是把"怎么组合"讲得更细。
 
 ---
 
@@ -29,19 +29,21 @@ npx -y @glittering0717/ai-browser skill install
 我可以用 ai-browser 操作一个真实可见的浏览器（MCP: browse_* 工具）。
 
 循环：browse_navigate {url} → browse_get_tree {subset:"interactive"} 取节点 id →
-      browse_act {action:"click"|"type", target:id, text?}
+      browse_act {action:"click"|"type"|"setContent", target:id, text?}
 
-success:true 只代表动作发出去了，不代表页面变了。要证明生效：browse_diff 先 snapshot、
-操作后 diff，看 verdict。unchanged 说明要么点错了、要么页面没响应，别接着瞎点。
+改值也只走 browse_act（type 追加 / setContent 覆盖）。**不要**用 browse_evaluate 里的
+el.value= / el.click() 直接改 DOM：绕过框架状态，页面看着变了、提交上去还是旧值。
+
+success:true 只代表动作发出去了。要证明生效：browse_diff 先 snapshot、操作后 diff 看 verdict；
+unchanged = 点错了或页面没响应，别接着瞎点。
 
 卡住时的顺序：节点没有 → browse_wait 再重读树；有节点但操作失败 → 动作层问题（iframe /
 canvas / 富文本），换动作不是换选择器；点了没反应 → browse_screenshot 看视觉 或
 browse_network 看请求；怀疑掉登录 → browse_auth_state；都不是 → browse_errors。
 
-需要人（登录/扫码/滑块/支付）：**在你这轮回复里直接说一句**，请用户在窗口里操作，然后结束这轮等
-回话；收到"好了"再 browse_get_tree 确认。这一步不需要任何工具——本项目没有 chat / message /
-ask_user 这类工具，也没有"发起一次性会话"，别去调宿主的临时对话能力。不要编造凭据，不要重试
-注定失败的点击。窗口是真的，人随时能抢鼠标。
+需要人（登录/扫码/滑块/支付）：在这轮回复里说一句，请用户操作，然后结束这轮等回话；
+收到"好了"再 browse_get_tree 确认。没有 chat / message / ask_user 这类工具，别去调宿主的
+临时对话能力。不要编造凭据，不要重试注定失败的点击。窗口是真的，人随时能抢鼠标。
 
 收尾：browse_quit 关掉窗口和进程（人正在操作时不要调）。
 ```

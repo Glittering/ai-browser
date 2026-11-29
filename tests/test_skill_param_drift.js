@@ -133,6 +133,24 @@ describe('技能文档里的参数名不得漂移', () => {
     expect(paramDrift(bad).map((x) => x.key)).toContain('ssr');
   });
 
+  it('P-4: browse_act 的 action 值必须落在 enum 里（动词写错，同样是静默失败）', () => {
+    // 2026-11-29 现场：技能里写了 `act` 支持 select，而 browse_act 的 enum 里根本没有 select
+    // （选下拉是 click 选项）。P-1 只管参数名，抓不到"值不存在"这一类漂移。
+    const act = MCP_TOOLS.find((t) => t.name === 'browse_act');
+    const verbs = new Set(act.inputSchema.properties.action.enum);
+    const bad = [];
+    for (const f of docFiles()) {
+      const text = readFileSync(f, 'utf8');
+      for (const m of text.matchAll(/\baction\s*:\s*"([a-zA-Z_]+)"/g)) {
+        if (!verbs.has(m[1])) bad.push(`${f.replace(ROOT + '/', '')}: action "${m[1]}" 不在 browse_act 的 enum 里`);
+      }
+    }
+    expect(
+      bad,
+      bad.length ? '文档教了一个不存在的 action，agent 只会拿到含糊的错误。\n' + bad.join('\n') : ''
+    ).toEqual([]);
+  });
+
   it('P-3: 分组参数要能下钻一级（filters/include 里的键也算数）', () => {
     expect(paramDrift('browse_network {operation:"list", filters:{url_contains:"/api"}}')).toEqual([]);
     expect(

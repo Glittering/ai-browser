@@ -174,3 +174,50 @@ describe('技能的形态（决定弱模型能不能用起来）', () => {
     }
   });
 });
+
+// ── 执行路径的优先级（2026-11-29 事故，别让 evaluate 变回默认近路）──────
+// 经过：用户让 agent 改阿里商品标题，agent 手里同时挂着电脑操作类 MCP，
+// 全程用 set_value / el.value= 直接改 DOM，一次 browse_* 都没调 —— 页面显示变了，
+// POST 出去的还是旧值。原技能只在"点东西"那节写了"只认 id"，没管"改值"，
+// 于是 evaluate 就成了默认近路。光有工具不够，入口得把顺序和禁令写死。
+describe('执行路径的优先级（别让 evaluate 变回默认近路）', () => {
+  const ROOT_DIR = join(ROOT, 'skills/ai-browser');
+  const entry = readFileSync(join(ROOT_DIR, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+  const hard = readFileSync(join(ROOT_DIR, 'references/hard-pages.md'), 'utf8').replace(/\r\n/g, '\n');
+  const fallback = readFileSync(join(ROOT, 'examples/AGENT_INSTRUCTIONS.md'), 'utf8').replace(/\r\n/g, '\n');
+
+  it('E-1: 入口第一个示例就是 navigate → get_tree({subset:"interactive"}) → act', () => {
+    const iNav = entry.indexOf('browse_navigate {');
+    const iTree = entry.indexOf('browse_get_tree {"subset":"interactive"}');
+    const iAct = entry.indexOf('browse_act {');
+    expect(iNav, '入口没有 browse_navigate 的字面示例').toBeGreaterThan(-1);
+    expect(iTree, '入口的 get_tree 示例不是 {"subset":"interactive"} 首发形态（全量树烧 token）').toBeGreaterThan(-1);
+    expect(iAct, '入口没有 browse_act 的字面示例').toBeGreaterThan(-1);
+    expect(iNav < iTree && iTree < iAct, '三个示例的顺序不是 navigate → get_tree → act').toBe(true);
+  });
+
+  it('E-2: 入口点名禁止用 evaluate 里的 DOM 赋值代替 act（并写出后果）', () => {
+    expect(/别用[\s\S]{0,30}evaluate/.test(entry), '入口没有"别用 evaluate"的判据').toBe(true);
+    expect(/el\.value\s*=/.test(entry), '入口没点名 el.value= 这个具体形态 —— 只说"别乱用 js"等于没说').toBe(true);
+    expect(/旧值|没提交/.test(entry), '入口没写后果：页面看着变了、提交的还是旧值').toBe(true);
+  });
+
+  it('E-3: 理由放 references，别搬回入口（入口有 S-3 字节闸门）', () => {
+    expect(entry, '入口已经开始讲实现细节了，挪到 references/hard-pages.md').not.toMatch(/_valueTracker/);
+    expect(hard, 'hard-pages.md 没有"表单与输入"那节的原理（_valueTracker）').toMatch(/_valueTracker/);
+    expect(hard, 'hard-pages.md 没说清 blur 才是提交点').toMatch(/blur/);
+    expect(hard, 'hard-pages.md 没提回执里的 committed_by_blur').toMatch(/committed_by_blur/);
+  });
+
+  it('E-4: 验收口径必须是「保存 → 刷新 → 再读」', () => {
+    expect(hard, 'hard-pages.md 没写"刷新后重读"的验收口径').toMatch(/刷新/);
+    expect(/服务端才是真相/.test(hard), 'hard-pages.md 没写"页面显示变了不算数"').toBe(true);
+  });
+
+  it('E-5: 兜底说明书（AGENT_INSTRUCTIONS）也带同样的禁令', () => {
+    // 它是不装技能的客户端唯一的说明书，同一条路不能只在 SKILL.md 里堵
+    expect(fallback, '兜底说明书没提 setContent').toMatch(/setContent/);
+    expect(/不要[\s\S]{0,20}evaluate|browse_evaluate[\s\S]{0,40}el\.value/.test(fallback), '兜底说明书没有"别用 el.value=" 的禁令').toBe(true);
+    expect(/旧值/.test(fallback), '兜底说明书没写后果').toBe(true);
+  });
+});

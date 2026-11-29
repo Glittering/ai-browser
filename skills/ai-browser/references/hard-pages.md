@@ -1,5 +1,32 @@
 # 难搞的页面
 
+## 表单与输入（改完点保存，提交的还是旧值）
+
+**不要用 `browse_evaluate` 里的 `el.value = "…"` / `el.click()` 代替 `browse_act`。**
+三个坑叠在一起，任何一个都足以让你"改成功了、保存不上去"：
+
+1. **值没进框架状态。** React 受控输入把值放在 `_valueTracker` 里。直接赋 `el.value` 只改 DOM 表象，
+   下一次渲染就被改回去；即便补一个 `input` 事件，追踪器也可能认为"值没变"而吞掉 change。
+2. **键形缺失。** CDP 派发的事件若没有 `code` / `windowsVirtualKeyCode`，页面照样收到 input，
+   但依赖 `keydown`/`keypress` 的组件（联想下拉、金额格式化、输入法组合）不认。
+3. **没有失焦 = 没有提交。** 不少表单层（如阿里的 `SellOInput`）只在 **blur** 时把内层草稿
+   提交给数据源。实测：type 完内层 Input 已是新值、外层还是旧的，手动 blur 一下整条链立刻刷新。
+   不 blur 就点保存 = POST 出去旧值，页面还把输入框回滚。
+
+所以走这条：
+
+```
+browse_act { action:"setContent", target:"<id>", text:"新标题" }   // 覆盖整段
+browse_act { action:"type", target:"<id>", text:"追加" }           // 光标处追加
+browse_act { action:"click", target:"<保存按钮 id>" }
+```
+
+`act` 派发完整键形，且输入成功后自动 blur（回执里 `committed_by_blur`）—— 这就是它比
+`evaluate` 可靠的地方。改完先看 `effect_state`，`committed` 才算落地。
+
+**验收口径**：页面显示变了不算数，必须 **保存 → 刷新 → 再读**，服务端才是真相。
+这类页面点保存**可能不发 XHR**，抓不到包 ≠ 没保存。
+
 ## canvas（纯绘制，没有 DOM 节点）
 
 **先找应用模型，再退到绘制层。**「图是 canvas」不等于「没有结构」：

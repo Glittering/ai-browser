@@ -7,45 +7,46 @@ description: >-
 
 # ai-browser
 
-> 任务根本不碰网页？直接回用户「这个不需要浏览器」，别硬用。
+不碰网页？回「不需要浏览器」，别硬用。
 
-## 兄弟技能（并列，不在本文件里）
+## 兄弟技能（并列）
 
-- 发文章（CSDN / 知乎 / 掘金 / 公众号）→ `content-publish` 技能
-- 提取文章正文 → `read-webpage` 技能
-- 抓请求 / 看登录后的接口 → `references/network.md`
+- 发文章（CSDN/知乎/掘金/公众号）→ `content-publish` 技能
+- 读文章正文 → `read-webpage` 技能
 
-## 两条路
-
-工具在就 `browse_navigate {"url":"https://example.com"}`；不在走 CLI（没这命令就加 `npx -y @glittering0717/ai-browser`）：
+## 顺序：读树 → 点 id
 
 ```
-ai-browser call ui.get_tree '{"subset":"interactive"}'        # 读页面
-ai-browser call ui.act '{"action":"click","target":"e:a-3"}'  # 点它
+browse_navigate {"url":"https://example.com"}
+browse_get_tree {"subset":"interactive"}  // 先这个形态，不够再 full
+browse_act {"action":"click","target":"e:a-3"} // target 只认树里的 id，传文字报 target_not_found
 ```
 
-方法名 = 工具名把 `browse_` 换成 `ui.`（tabs 等例外）。
+改内容也走 `act`（type/setContent）。**别用** `evaluate` 里的 `el.value=`、`el.click()`
+抄近路：绕过合成事件，页面看着变了、提交的仍是旧值（见 `references/hard-pages.md`）。
+挂着别的浏览器/电脑工具时，网页操作也走这三个。
+
+工具不在就 CLI（没这命令加 `npx -y @glittering0717/ai-browser`），方法名 = 工具名把 `browse_` 换成 `ui.`：
+
+```
+ai-browser call ui.get_tree '{"subset":"interactive"}'
+ai-browser call ui.act '{"action":"click","target":"e:a-3"}'
+```
 
 ## 你的标签组
 
-第一次动手给你一页**空白工作页**，归你的标签组；省略 `tab` 就打它，用户的页不会被碰。
+第一次动手给你一页**空白工作页**（归你的组）；省略 `tab` 就打它，不碰用户的页。
+用完的页随手关掉（`browse_tabs {"op":"close","tab":N}`）：上限 8，攒着不关就一直挂在用户标签栏上。
 
-用完的页随手关掉（`browse_tabs {"op":"close","tab":N}`）。组是你这一轮任务的空间，
-页攒着不关就会一直挂在用户的标签栏上（每组上限 8，满了会挤掉最久没用的那页）。
+## 操作后看 effect_state
 
-## 点东西只认 id
-
-`act` 的 `target` 只认 `get_tree` 给的 id；传文字会报 `target_not_found`。
-
-## 操作后先看 effect_state
-
-`committed` 继续｜`none` 换 target 或重读树｜`unknown` **先重读树**再决定，盲目重试会提交两次。
+`committed` 继续｜`none` 换 target 或重读树｜`unknown` **先重读树**再决定，盲试会提交两次。
 
 ## 卡住时
 
 | 现象 | 先做什么 |
 |---|---|
-| 树里没有要点的东西 | 等 `{"condition":"text_contains","text":"关键词"}` 再重读 |
+| 树里没有要点 | 等 `{"condition":"text_contains","text":"关键词"}` 再重读 |
 | `target_not_found` + `stale_ref` | 页面变了 → 重读树拿新 id |
 | `target_not_found` + `never_seen` | id 本身错 → 别重读，改参数 |
 | 点了没反应 | `screenshot` 看画面；`network_list` 看请求 |
@@ -58,9 +59,6 @@ ai-browser call ui.act '{"action":"click","target":"e:a-3"}'  # 点它
 
 ## 按需深挖
 
-- `references/tabs.md` — 标签组 / 人接管
-- `references/cli.md` — CLI 全量
-- `references/troubleshooting.md` — 排查
-- `references/hard-pages.md` — 难搞页面
-- `references/network.md` — 抓请求 / 接口
-- `references/tasks.md` — 发文章 / 读正文
+- `references/tabs.md` 标签组/人接管 · `references/cli.md` CLI 全量
+- `references/hard-pages.md` 难搞页面/表单 · `references/network.md` 抓请求
+- `references/tasks.md` 发文章/读正文 · `references/troubleshooting.md` 排查
