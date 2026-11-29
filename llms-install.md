@@ -13,7 +13,7 @@ window's mouse and keyboard at any time (login, QR scan, CAPTCHA, payment).
 
 Two equivalent interfaces: **MCP stdio** (18 `browse_*` tools) and a raw WebSocket
 JSON-RPC API at `ws://localhost:9223` (`ui.*` methods). A CLI (`ai-browser call ui.xxx`) speaks
-the same JSON-RPC and needs **no registration at all** — see "Fastest path" below.
+the same JSON-RPC; it is an emergency fallback, **not** a substitute for MCP registration — see "Register as an MCP server" below.
 
 ## Requirements
 
@@ -69,11 +69,14 @@ ls node_modules/electron/dist   # must contain Electron.app (macOS)
 Optional end-to-end check: `npx -y @glittering0717/ai-browser start` (or `npm start` from source) opens
 a 1280×800 window and logs `AI Browser WS server listening on ws://localhost:9223`.
 
-## Fastest path — works with zero registration
+## Fastest path — after MCP is registered
 
-If you just need to drive the browser now, skip the MCP section entirely. The CLI reaches the
-same engine, and **starts the browser itself if it is not running** (idempotent; no separate
-`start` step):
+**Register the MCP server first (next section) and start a new session.** Without it the
+agent has no `browse_*` tools and will fall back to generic computer-use, which changes values
+through the OS accessibility layer and makes saves post the OLD value. The CLI below reaches the
+same engine and is useful as an emergency path, but it is not a substitute for registration:
+it still requires you to configure MCP for the agent to run normally. It also starts the browser
+itself if needed (idempotent; no separate `start` step):
 
 ```bash
 npm i -g @glittering0717/ai-browser     # or: npm link  (from a source checkout)
@@ -128,10 +131,11 @@ From-source alternative: `"command": "node"` with the absolute path to
 > is not mounted", correctly diagnosing a missing config entry while the real trap was that
 > nothing had been registered at all — see the `ai-browser` entry in the client's `mcp.json`.
 >
-> **No MCP at all?** The CLI speaks the same JSON-RPC and needs no registration:
+> **Emergency only (MCP still must be registered):** the CLI speaks the same JSON-RPC without registration:
 > `ai-browser status`, `ai-browser call ui.navigate '{"url":"..."}'`. Installing the package
 > globally (`npm i -g @glittering0717/ai-browser`) puts that binary on PATH; from a source
-> checkout, `npm link` does the same.
+> checkout, `npm link` does the same. But the agent still needs MCP registered —
+> the CLI is only a bridge for a session that has not picked up the new config yet.
 
 Do **not** launch the browser yourself first: on the first `browse_*` call the MCP server probes
 port 9223, spawns Electron detached if nothing is listening, and waits up to 30 s (the very first
@@ -179,10 +183,9 @@ focuses the existing window (single instance lock).
   `switch` = default; add `show:true`; `new` never steals the view unless `show:true`.
 - `browse_quit` — shut the whole browser down and release the process.
 
-**Which door should you use?** Prefer the **CLI** unless the tool list already contains
-`browse_*`. MCP is a nicer interface (schemas are self-describing) but it is not under your
-control; the CLI is. Both hit one implementation (`page_manager`) — there is no capability that
-only exists over MCP.
+**Which door should you use?** Register MCP first and use the `browse_*` tools — that is the
+supported path for every agent. The CLI hits the same `page_manager` and is an emergency
+fallback when the MCP tools are genuinely unavailable, not a reason to skip registration.
 
 ```bash
 ai-browser status                                   # is it running? pid / port / tabs

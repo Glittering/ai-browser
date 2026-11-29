@@ -25,11 +25,10 @@ browse_fill {"field":"商品标题","value":"新标题"}  // 改字段首选：�
 **别用** `evaluate` 的 `el.value=`/`el.click()` 或外部电脑工具改 DOM：
 绕过合成事件，看着变了、提交的仍是旧值（见 `references/hard-pages.md`）。
 
-工具不在就 CLI（没这命令加 `npx -y @glittering0717/ai-browser`），方法名 = 工具名把 `browse_` 换成 `ui.`：
+工具不在 = MCP 没配：要求用户注册 MCP（见 llms-install.md），**别用电脑操作工具凑合**。CLI 同引擎可应急（`browse_`→`ui.`）：
 
 ```
 ai-browser call ui.get_tree '{"subset":"interactive"}'
-ai-browser call ui.act '{"action":"click","target":"e:a-3"}'
 ```
 
 ## 你的标签组

@@ -126,3 +126,42 @@ describe('安装文档必须声明 MCP 是必配项（2026-11-29）', () => {
     expect(read('README-CN.md'), '中文 README 工具数没同步').toContain('18 个 MCP 工具');
   });
 });
+
+// 2026-11-29：MCP 注册决定 agent 的工具清单。MCP 没配 → 没有 browse_* →
+// agent 退回 computer-use，走系统辅助功能改 DOM，保存旧值。
+// 关键是 agent 自己读到的文档也要讲这条 —— MCP 没配时 MCP instructions
+// 根本到不了 agent，只能靠技能副本和兜底指令。四份 agent-facing 文档都钉住。
+describe('所有 agent 文档必须声明 MCP 是必配项（不分客户端）', () => {
+  it('DOC-MCP-5: SKILL.md（所有客户端共享的技能副本）要有"没工具 = MCP 没配"的判据', () => {
+    const skill = read('skills/ai-browser/SKILL.md');
+    expect(skill, '技能没说清"工具不在 = MCP 没配"').toMatch(/工具不在 = MCP 没配/);
+    expect(skill, '技能没要求用户注册 MCP').toMatch(/要求用户注册 MCP/);
+    expect(skill, '技能没禁止退回电脑操作工具').toMatch(/别用电脑操作工具凑合/);
+  });
+
+  it('DOC-MCP-6: AGENT_INSTRUCTIONS（贴进系统提示的兜底）同样要有', () => {
+    const ai = read('examples/AGENT_INSTRUCTIONS.md');
+    expect(ai, '兜底指令没要求先确认 browse_*').toMatch(/先确认 browse_\* 在工具清单里/);
+    expect(ai, '兜底指令没说 MCP 没配').toMatch(/MCP 没配/);
+    expect(ai, '兜底指令没禁止电脑操作凑合').toMatch(/别用电脑操作凑合/);
+  });
+
+  it('DOC-MCP-7: llms-install 不许再说"skip MCP / CLI 优先"', () => {
+    const llms = read('llms-install.md');
+    expect(llms, '还在说零注册最快路径').not.toMatch(/works with zero registration|skip the MCP section entirely/i);
+    expect(llms, '还在说 CLI 优于 MCP').not.toMatch(/Prefer the \*\*CLI\*\* unless/i);
+    expect(llms, '没说注册 MCP 后才用 browse_*').toMatch(/Register MCP first and use the `browse_\*` tools/);
+    expect(llms, '没把 CLI 定位成应急').toMatch(/emergency fallback/);
+  });
+
+  it('DOC-MCP-8: README 双语都要写"任何 MCP agent 都要配，非某客户端专属"', () => {
+    expect(read('README.md'), '英文 README 没说通用').toMatch(/Every MCP-capable agent needs this/i);
+    expect(read('README-CN.md'), '中文 README 没说通用').toMatch(/任何支持 MCP 的 agent 都要配/);
+    for (const c of ['Windsurf', 'Gemini CLI', 'Zed', 'Any other MCP client']) {
+      expect(read('README.md'), `英文 README 客户端表缺 ${c}`).toContain(c);
+    }
+    for (const c of ['Windsurf', 'Gemini CLI', 'Zed', '其它 MCP 客户端']) {
+      expect(read('README-CN.md'), `中文 README 客户端表缺 ${c}`).toContain(c);
+    }
+  });
+});

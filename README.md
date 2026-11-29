@@ -217,7 +217,8 @@ Add this to your MCP client's config:
 A ready-made copy sits in [`examples/mcp-config.json`](examples/mcp-config.json). From-source users
 can instead point `command: "node"` at `/absolute/path/to/ai-browser/src/main/mcp_server.js`.
 
-Where the config lives (same JSON in every case):
+Where the config lives (same JSON in every case). **Every MCP-capable agent needs this** —
+this is not a Trae-specific step, and installing the app or the skill does not do it for you:
 
 | Client | Config location |
 |---|---|
@@ -227,7 +228,12 @@ Where the config lives (same JSON in every case):
 | Codex | `~/.codex/config.toml` `[mcp_servers]` table |
 | Cline / Roo | Extension settings → MCP Servers → Add (paste the JSON above) |
 | Trae CN | Settings → MCP → + Add MCP Server → Manual config |
-| WorkBuddy | Connector/MCP settings → add the same stdio server |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| Gemini CLI | `~/.gemini/settings.json` `mcpServers` |
+| Roo Code / Kilo Code | Extension settings → MCP Servers → Add |
+| OpenCode | `opencode.json` `mcp` section |
+| Zed | `.zed/settings.json` `context_servers` |
+| Any other MCP client | Its config file's `mcpServers` section; the JSON above is portable |
 
 Two gotchas that account for most "I configured it but the agent ignores it" reports:
 

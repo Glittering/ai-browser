@@ -29,7 +29,8 @@ npx -y @glittering0717/ai-browser mcp
 } } }
 ```
 
-各客户端的配置位置（内容都是上面那段 JSON）：
+各客户端的配置位置（内容都是上面那段 JSON）。**任何支持 MCP 的 agent 都要配，不是 Trae 专属，
+装了 App / 装了技能都不算数**：
 
 | 客户端 | 配置位置 |
 |---|---|
@@ -39,7 +40,12 @@ npx -y @glittering0717/ai-browser mcp
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers]` 段 |
 | Cline / Roo | 扩展设置 → MCP Servers → Add，粘贴上面的 JSON |
 | Trae 中文版 | 设置 → MCP → + 添加 MCP Servers → 手动配置 |
-| WorkBuddy | 连接器 / MCP 设置 → 添加同一个 stdio server |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| Gemini CLI | `~/.gemini/settings.json` 的 `mcpServers` |
+| Roo Code / Kilo Code | 扩展设置 → MCP Servers → Add |
+| OpenCode | `opencode.json` 的 `mcp` 段 |
+| Zed | `.zed/settings.json` 的 `context_servers` |
+| 其它 MCP 客户端 | 配置文件里找 `mcpServers` 段，上面那段 JSON 通用 |
 
 两个最常见的"配了没反应"：
 
