@@ -117,7 +117,8 @@ press / drag / wheel / paste / setContent / clear）投递之前，浏览器会�
 
 ⚠️ 两次都问不到（`AI_BROWSER_INPUT_FOCUS=0`、或 `AI_BROWSER_FOCUS=never` 那种组合）时，
 动作**不会执行**，回执是 `success:false` + `input_blocked:true` —— 这是"什么都没发生"，
-不是"点了没反应"。别重试：换 `ui.evaluate` 走 JS 路径，或先 `ui.window {visible:true}`
+不是"点了没反应"。别重试：**最后**才换 `ui.evaluate` 走 JS 路径（受控组件可能不认），
+首选先 `ui.window {visible:true}`
 把窗口显示出来一次（此后每一页都一路收得到）。看到 `input_blocked` 还照着 success 的
 经验再点一次，就会把一次点击变成两次。
 
