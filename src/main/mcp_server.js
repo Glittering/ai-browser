@@ -195,6 +195,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
 
+    case 'browse_fill': {
+      // 语义级写操作：字段名 → 定位 → 受信输入 → 回读。转发 field/value，
+      // tab 交给 WS 层的 session 默认（schema 不暴露，省字节）。
+      const result = await wsClient.call('ui.fill', {
+        field: args.field,
+        value: args.value,
+      }, { timeoutMs: timeoutForTool('browse_fill', args) });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    }
+
     case 'browse_evaluate': {
       const js = String(args.js || '');
       // Defense-in-depth via the shared single-source guard: contextIsolation

@@ -619,6 +619,30 @@ function extractTree() {
     }
     var title = el.getAttribute("title");
     if (title) return setKind("title", title);
+    // 表单字段的可访问名：aria-labelledby 指向的元素 / 包住它的 <label> /
+    // <label for=id>。此前一个都不读，于是最常见写法 <label for=x>商品标题</label>
+    // + <input id=x> 在树里 label 是空串 —— agent 看不出这是什么字段，
+    // browse_fill 也按名字定位不到（2026-11-29 实测）。
+    // 优先级按 HTML-AAM：aria-labelledby > 包裹 label > label[for]。
+    var labelledBy = el.getAttribute && el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      var names = [];
+      var ids = String(labelledBy).split(/\s+/);
+      for (var li = 0; li < ids.length; li++) {
+        if (!ids[li]) continue;
+        var le = el.ownerDocument && el.ownerDocument.getElementById(ids[li]);
+        if (le) { var lt = (le.innerText || le.textContent || "").trim(); if (lt) names.push(lt); }
+      }
+      if (names.length) return setKind("label", names.join(" ").slice(0, 60));
+    }
+    try {
+      if (el.labels && el.labels.length) {
+        for (var j = 0; j < el.labels.length; j++) {
+          var ltxt = (el.labels[j].innerText || el.labels[j].textContent || "").trim();
+          if (ltxt) return setKind("label", ltxt.slice(0, 60));
+        }
+      }
+    } catch (e) {}
     var text = renderedText(el).trim();
     // 截断必须**留痕**。原来这里是裸 `text.slice(0, 60)`：一段 500 字的正文在树里
     // 变成 60 字，而且看不出被砍过 —— agent 会把它当成"这一段就这么点字"。

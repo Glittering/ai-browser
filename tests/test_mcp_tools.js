@@ -46,7 +46,13 @@ describe('MCP tool list (token-cost guard)', () => {
     //   参数只剩 op / tab / url 三个。
     //   没有顺手删 browse_repaint：它 400B，但删掉并不修掉渲染 bug，只会拿掉
     //   agent 唯一的恢复手段 —— 用稳定性换 token 是笔不划算的买卖。
-    expect(MCP_TOOLS).toHaveLength(17);
+    // 17 → 18（2026-11-29，有意变更）：
+    //   + browse_fill：语义级"按字段名填写并回读"。事故起因是 agent 拿外部
+    //     工具的 set_value 直接改 DOM，页面看着变了、保存的还是旧值。
+    //     它必须独立成工具（而非 act 的新 action）：act 的回执契约是
+    //     effect_state，fill 的契约是 matched —— 混在一起就丢掉"回读即真相"。
+    //     同类工具描述已压缩，单工具/总字节闸门都没动。
+    expect(MCP_TOOLS).toHaveLength(18);
   });
 
   it('新增的两个工具都保持精简描述（护栏：描述长度是每轮都要付的成本）', () => {

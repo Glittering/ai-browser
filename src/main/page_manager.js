@@ -18,6 +18,8 @@ import { WINDOW_OPEN_SHIM_SOURCE } from './window_open_shim_source.js';
 import { pickOpenedTab, openedTabGraceMs } from '../shared/opened_tab.js';
 // 动作回执自带的"页面到底动没动"三态，以及 ref 过期诊断（两个纯函数模块）。
 import { withEffectState, isTargetMiss as isTargetMissError } from '../shared/effect_state.js';
+// 语义级 fill：按字段名定位 + 三步编排（纯逻辑，依赖注入，可真执行单测）。
+import fillEngine from '../shared/fill.cjs';
 // 前后快照探针：动作返回 success 只证明"命令发出去了"，不证明"页面接住了"。
 // 后者必须由掌握渲染进程的一侧给出（见 shared/page_probe.js 顶部事故说明）。
 import pageProbe from '../shared/page_probe.js';
@@ -2900,6 +2902,34 @@ class PageManager {
       input_blocked: true,
       action,
     }, action, target, tid);
+  }
+
+  /**
+   * 语义级写操作：按「人看得见的字段名」填一个输入框，回执自带回读真相。
+   *
+   * 为什么不是 act 的一个新 action（2026-11-29）：act 是**动作原语**，契约是
+   * "对一个 id 做一件事"；fill 是**任务意图**，契约是"这个字段真的等于这个值"。
+   * 两者回执的语义不同 —— act 报 effect_state（动作发出去了没），fill 必须报
+   * matched（回读值等不等于期望）。混进 act 会逼它带 expect/ read / by_label
+   * 一堆参数，而 act 的 schema 已经逼近单工具预算上限。
+   *
+   * 三步都复用既有实现，不新写输入链路：
+   *   1. getTree({subset:'interactive'}) → findField 按 label 找唯一可编辑节点；
+   *   2. executeAction('setContent', id, {text}) —— 走 _inputViaCdp 的受信键形
+   *      + 输入后 blur（阿里 SellOInput 那种 blur 才提交的表单层靠它）；
+   *   3. executeAction('get_value', id) 回读，与期望值比对 → matched。
+   *
+   * 不点保存：fill 不知道哪个按钮是保存，也不该替调用方做业务决策。
+   */
+  async fill(field, value, tabId) {
+    return fillEngine.runFill({
+      getTree: async (tid) => {
+        const r = await this.getTree(false, tid, { subset: 'interactive' });
+        return r && r.tree;
+      },
+      setContent: (id, text) => this.executeAction('setContent', id, { text }, tabId),
+      getValue: (id) => this.executeAction('get_value', id, {}, tabId),
+    }, field, value, tabId);
   }
 
   async executeAction(action, target, params = {}, tabId) {

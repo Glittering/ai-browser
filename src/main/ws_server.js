@@ -396,6 +396,17 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             send({ jsonrpc: '2.0', id, result });
             break;
           }
+          case 'ui.fill': {
+            // 语义级写操作：field(字段名) + value(文本) → 内部按 label 定位 →
+            // 复用 act(setContent) 的受信输入 → get_value 回读 → 回执带 matched。
+            // 不点保存：业务决策留给调用方。
+            const result = await withDeadline(
+              pageManager.fill(params.field, params.value, tabId),
+              actionDeadlineMs('setContent', params), 'action:fill'
+            );
+            send({ jsonrpc: '2.0', id, result });
+            break;
+          }
           case 'ui.act': {
             // RPC 边界上的保底：这一层也套 deadline，与 page_manager 内部那一层
             // 同源（都用 actionDeadlineMs 算预算）。为什么两层都要：

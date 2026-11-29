@@ -13,7 +13,11 @@
    提交给数据源。实测：type 完内层 Input 已是新值、外层还是旧的，手动 blur 一下整条链立刻刷新。
    不 blur 就点保存 = POST 出去旧值，页面还把输入框回滚。
 
-所以走这条：
+所以优先走 `browse_fill {field:"商品标题", value:"新标题"}` —— 它按字段名定位，
+复用同一套键形输入 + blur，还**回读比对**：回执 `matched:false` 就是"填进去了但读回来
+不是期望值"，这时候先别保存。它没有 target 参数，不用先读树找 id。
+
+需要更多控制才退回 act：
 
 ```
 browse_act { action:"setContent", target:"<id>", text:"新标题" }   // 覆盖整段

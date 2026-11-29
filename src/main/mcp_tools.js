@@ -18,7 +18,7 @@ export const MCP_TOOLS = [
       properties: {
         url: { type: 'string', description: 'URL to navigate to.' },
         tab: { type: 'integer', description: 'Tab id; omit → session default.' },
-        wait_until: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'How far to wait. commit = navigation committed (fastest, content may not be painted); domcontentloaded = DOM ready (default, safe for SPAs); load = also subresources (can hang forever on pages that never fire load).' }
+        wait_until: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'commit=fastest, unpainted; domcontentloaded=default; load=may hang on SPAs.', }
       },
       required: ['url']
     }
@@ -123,6 +123,20 @@ export const MCP_TOOLS = [
     }
   },
   {
+    name: 'browse_fill',
+    title: 'Fill a field by name',
+    description: 'Use to fill a form field by name — real keys, blur, readback. Prefer over DOM assignment; does not save.',
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        field: { type: 'string', description: 'Field label from browse_get_tree.' },
+        value: { type: 'string', description: 'Replacement text.' }
+      },
+      required: ['field', 'value']
+    }
+  },
+  {
     name: 'browse_evaluate',
     title: 'Run page JavaScript',
     description: 'Run a JS expression in the page context and return its value. Promises are awaited (async IIFEs return their resolved value, not {}).',
@@ -155,7 +169,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_wait',
     title: 'Wait for condition',
-    description: 'Poll the page until a condition holds or timeout. Conditions: button_enabled, modal_appeared, text_contains, url_contains.',
+    description: 'Poll until a condition holds or timeout.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -172,7 +186,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_auth_state',
     title: 'Check login / auth-wall state',
-    description: 'Is this tab still logged in, or bounced to a wall? auth_wall.detected=true means stop debugging and re-authenticate first. logged_in is heuristic; auth_wall is the signal.',
+    description: 'Still logged in, or bounced to a wall? auth_wall.detected=true → re-authenticate, stop debugging.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -195,7 +209,7 @@ export const MCP_TOOLS = [
         fullPage: { type: 'boolean', description: 'Capture the full scrollable page, not just the viewport. Cannot be combined with clip.' },
         clip: {
           type: 'object',
-          description: 'Capture a rectangle in CSS pixels: {x, y, width, height, scale?}. Use to zoom into one element when the viewport shot is too small to read.',
+          description: 'CSS-pixel rectangle {x,y,width,height,scale?}; zoom into one element.',
           properties: {
             x: { type: 'number' },
             y: { type: 'number' },
@@ -215,7 +229,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_tabs',
     title: 'Tabs',
-    description: 'Tabs: list/new/close/switch/window. Yours are grouped and capped. switch = default; add show:true. new never steals the view unless show:true. window = hide/show.',
+    description: 'Tabs: list/new/close/switch/window. Yours are grouped and capped; new never steals the view unless show:true.',
     // 合并前是 4 个工具（list / new / close / set_active），每个只承载一个动词。
     // 合并后 destructiveHint 只能是 false —— 否则 op=list 也会被标成破坏性操作；
     // close 的破坏性写在 description 里。这是合并的唯一语义代价，接受。
@@ -223,7 +237,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list = every tab; new = open; close = close; switch = default; window = hide/show.' },
+        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list/new/close/switch/window; switch = default.' },
         tab: { type: 'integer', description: 'close / switch: the target tab id; omit → session default.' },
         url: { type: 'string', description: 'new: open at this URL (default about:blank).' },
         show: { type: 'boolean', description: 'new: bring it to the front (default: background); switch: same (default: false).' },

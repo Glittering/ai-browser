@@ -221,3 +221,26 @@ describe('执行路径的优先级（别让 evaluate 变回默认近路）', () 
     expect(/旧值/.test(fallback), '兜底说明书没写后果').toBe(true);
   });
 });
+
+describe('语义级 fill：改字段的首选入口（2026-11-29）', () => {
+  const ROOT_DIR = join(ROOT, 'skills/ai-browser');
+  const entry = readFileSync(join(ROOT_DIR, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+  const hard = readFileSync(join(ROOT_DIR, 'references/hard-pages.md'), 'utf8').replace(/\r\n/g, '\n');
+  const fallback = readFileSync(join(ROOT, 'examples/AGENT_INSTRUCTIONS.md'), 'utf8').replace(/\r\n/g, '\n');
+
+  it('F-1: 入口必须把 browse_fill 写成改字段的首选', () => {
+    expect(entry).toMatch(/browse_fill\s*\{"field":"[^"]+","value":"[^"]+"\}/);
+    expect(/改字段\*\*首选 `fill`/.test(entry), '入口没说"首选 fill"').toBe(true);
+    expect(/matched/.test(entry), '入口没提 matched 回执').toBe(true);
+  });
+
+  it('F-2: 深层文档要讲清 fill 的契约（字段名定位 / 回读 / 不点保存）', () => {
+    expect(hard).toMatch(/browse_fill \{field:/);
+    expect(/回读/.test(hard)).toBe(true);
+    expect(/没有 target 参数/.test(hard), '没说清 fill 不用先读树找 id').toBe(true);
+  });
+
+  it('F-3: 兜底说明书（不装技能的客户端）也要有 fill', () => {
+    expect(fallback).toMatch(/browse_fill \{field,value\}/);
+  });
+});

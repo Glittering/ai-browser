@@ -7,9 +7,7 @@ description: >-
 
 # ai-browser
 
-不碰网页？回「不需要浏览器」，别硬用。
-
-## 兄弟技能（并列）
+## 兄弟技能
 
 - 发文章（CSDN/知乎/掘金/公众号）→ `content-publish` 技能
 - 读文章正文 → `read-webpage` 技能
@@ -20,11 +18,12 @@ description: >-
 browse_navigate {"url":"https://example.com"}
 browse_get_tree {"subset":"interactive"}  // 先这个形态，不够再 full
 browse_act {"action":"click","target":"e:a-3"} // target 只认树里的 id，传文字报 target_not_found
+browse_fill {"field":"商品标题","value":"新标题"}  // 改字段首选：按名字填，回读 matched
 ```
 
-改内容也走 `act`（type/setContent）。**别用** `evaluate` 里的 `el.value=`、`el.click()`
-抄近路：绕过合成事件，页面看着变了、提交的仍是旧值（见 `references/hard-pages.md`）。
-挂着别的浏览器/电脑工具时，网页操作也走这三个。
+改字段**首选 `fill`**：键形输入+blur+回读，`matched:false` 即没存上。
+**别用** `evaluate` 的 `el.value=`/`el.click()` 或外部电脑工具改 DOM：
+绕过合成事件，看着变了、提交的仍是旧值（见 `references/hard-pages.md`）。
 
 工具不在就 CLI（没这命令加 `npx -y @glittering0717/ai-browser`），方法名 = 工具名把 `browse_` 换成 `ui.`：
 

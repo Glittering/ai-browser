@@ -31,8 +31,9 @@ npx -y @glittering0717/ai-browser skill install
 循环：browse_navigate {url} → browse_get_tree {subset:"interactive"} 取节点 id →
       browse_act {action:"click"|"type"|"setContent", target:id, text?}
 
-改值也只走 browse_act（type 追加 / setContent 覆盖）。**不要**用 browse_evaluate 里的
-el.value= / el.click() 直接改 DOM：绕过框架状态，页面看着变了、提交上去还是旧值。
+改字段首选 browse_fill {field,value}：按字段名填、键形输入+blur、回读 matched。
+**不要**用 evaluate 的 el.value= / el.click() 或外部电脑工具改 DOM：绕过框架状态，
+看着变了、提交还是旧值。
 
 success:true 只代表动作发出去了。要证明生效：browse_diff 先 snapshot、操作后 diff 看 verdict；
 unchanged = 点错了或页面没响应，别接着瞎点。

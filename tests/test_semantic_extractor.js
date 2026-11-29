@@ -664,3 +664,36 @@ describe('重复 id 时句柄必须唯一（DUPID）', () => {
     expect(locator('email').tagName).toBe('INPUT');
   });
 });
+
+// 2026-11-29：fill 按字段名定位，而最常见的写法是 <label for=x> + <input id=x>。
+// 抽取器此前不读 label[for]，树里 label 是空串 —— fill 找不到，agent 读树也
+// 看不出那是什么字段。两条 HTML-AAM 的可访问名来源一起补上。
+describe('表单字段的可访问名（fill 按名字定位的前提）', () => {
+  it('LABEL-01: <label for=id> 关联的输入框，label 取 label 的文字', () => {
+    document.body.innerHTML = '<label for="p-title">商品标题</label><input id="p-title" type="text">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box, '树里应该能找到这个输入框').toBeTruthy();
+    expect(box.label, 'label[for] 是 HTML-AAM 的标准可访问名来源').toBe('商品标题');
+  });
+
+  it('LABEL-02: <label> 包裹的输入框同样取名', () => {
+    document.body.innerHTML = '<label>价格<input id="p-price" type="text"></label>';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('价格');
+  });
+
+  it('LABEL-03: aria-labelledby 优先于 label[for]', () => {
+    document.body.innerHTML =
+      '<span id="lbl-a">正式标题</span><label for="p-t">占位标题</label>' +
+      '<input id="p-t" type="text" aria-labelledby="lbl-a">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('正式标题');
+  });
+
+  it('LABEL-04: aria-label 仍然最高优先，不被 label[for] 覆盖', () => {
+    document.body.innerHTML =
+      '<label for="p-t">按钮文字</label><input id="p-t" type="text" aria-label="真正的字段名">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('真正的字段名');
+  });
+});

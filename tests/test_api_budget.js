@@ -29,7 +29,15 @@ const ROOT = join(HERE, '..');
 //   P2 之后 17,450 B / 单工具 4,200 / 顶层参数 14 / 20 个工具
 //   P3 之后 17,000 B / 单工具 4,200 / 顶层参数 14 / 17 个工具
 //      （标签页 4 个单动词工具合并为 browse_tabs{op}，顶层参数 101→71）
-//   2.4.2 17,131 B / 上限设 17,200 / 其余不变 / 17 个工具   ← 当前
+//   2.4.2 17,131 B / 上限设 17,200 / 其余不变 / 17 个工具
+//   2.6.5 17,150 B / 上限仍 17,200 / 18 个工具（+1）  ← 当前
+//      新增 browse_fill：语义级"按字段名填写并回读"，是 2026-11-29 那次
+//      "agent 用外部工具的 set_value 改 DOM、保存旧值"事故的产品侧解法。
+//      它不能塞进 browse_act —— act 是动作原语，回执契约是 effect_state；
+//      fill 是任务意图，回执必须报 matched。合并会让 act 多出 expect/read
+//      等参数并逼近单工具上限。工具数 +1 换掉的是一类静默数据错误。
+//      字节没涨：压了 tabs / screenshot / evaluate / navigate / wait 里
+//      与枚举或彼此重复的说明文字；没有砍任何防错判据。
 //      **这是一次有意的涨价**，理由：browse_capabilities 多了 deep。
 //      2026-10-30 实测两个站点（suxieban=fabric 5.2.1、yunser=window.DrawBoard）
 //      被这个探针报成 "no app object on window"，agent 据此降到 L3 指针手势 +
@@ -52,7 +60,7 @@ const BUDGET = {
   totalBytes: 17_200,
   maxToolBytes: 4_200,
   maxTopLevelParams: 14,
-  maxTools: 17,
+  maxTools: 18,
 };
 
 // 3.7 字节/token：本项目的 schema 全是英文标识符 + 短句，比纯英文略密。

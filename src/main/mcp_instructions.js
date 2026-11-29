@@ -31,7 +31,7 @@ export const MCP_INSTRUCTIONS = [
   '',
   'Loop: browse_navigate {url} -> browse_get_tree {subset:"interactive"} -> browse_act {action, target:<id from the tree>}. Repeat. success:true means the action was dispatched, not that anything changed - use browse_diff when the outcome matters.',
   '',
-  'To change a field use browse_act (type appends, setContent replaces), not browse_evaluate with el.value = ...: assigning the DOM directly bypasses the framework state and the blur that commits it, so the page looks updated while the save still posts the old text.',
+  'To change a field use browse_fill {field,value} — it types with real keys, blurs, reads back; check matched in the receipt. It does not click Save. Not el.value = ... via evaluate (nor raw setContent on a guessed id): direct DOM writes skip framework state and the blur that commits it, so the page looks updated but the save posts the old text.',
   '',
   'Never invent a target id or a password. For login, QR scan, captcha or payment, ask the user to do it in the window and continue once they confirm.',
   '',
