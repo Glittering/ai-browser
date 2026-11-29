@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const { findField, isEditable } = require('../src/shared/field_match.cjs');
 
@@ -161,8 +162,10 @@ describe('FILL-3: runFill 真执行编排与回执契约', () => {
   });
 
   it('page_manager 的 fill 把依赖绑齐：getTree 用 interactive、三步都走 executeAction', () => {
+    // URL.pathname 在 Windows 上带前导 `/D:/...`，再拼盘符会变成 `D:\D:\...`；
+    // fileURLToPath 才是跨平台的正解。
     const src = require('node:fs').readFileSync(
-      new URL('../src/main/page_manager.js', import.meta.url).pathname, 'utf8');
+      fileURLToPath(new URL('../src/main/page_manager.js', import.meta.url)), 'utf8');
     const at = src.indexOf('  async fill(field, value, tabId)');
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, src.indexOf('  async executeAction(', at));
