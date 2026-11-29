@@ -1707,4 +1707,96 @@ describe('标签组的归属与回收（一个 agent 一组，不是一次连接
     expect(row.sessions, 'sessions 是内部 Set，序列化出来只是个 {}').toBeUndefined();
     expect(row.count).toBe(1);
   });
+
+  // ---- 第二轮（2026-11-29 晚）：进程换了，组不该跟着换 ------------------
+  //
+  // 用户第二次报"一个 agent 还是会开多个组"。实测复现：客户端的每次新会话都会
+  // 拉起一个新的 MCP 进程，AGENT_KEY 是进程级的 → 新 key → 新组；旧组的页还留着，
+  // 于是同一件事干一天，标签栏上就有三组（Agent 37 / 41 / 45）。
+  //
+  // 修法是加第二层身份 scope（客户端名 + 工作目录，跨进程不变）：
+  // 新 key 遇到"同 scope 且没人用"的旧组就收养它；旧组被别人占着就新建。
+
+  /** 让一个刚断开的组"过了保护期"，可以被收养（见 GROUP_ADOPT_IDLE_MS）。 */
+  function expireIdle(g) {
+    g.idleSince = Date.now() - 5000;
+  }
+
+  it('PM-86 新进程（新 key）同 scope → 收养旧组，页还在、编号不变', () => {
+    const g1 = pm.ensureGroup('mcp-old', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    pm.newTab('https://a.example/', { group: g1.id });
+    pm.unregisterClient('s1');
+    expireIdle(g1);
+
+    const g2 = pm.ensureGroup('mcp-new', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-a' });
+
+    expect(g2.id, '同一个项目里的新会话 = 同一个 agent，必须接回原来那组').toBe(g1.id);
+    expect(pm.tabsInGroup(g2.id).length, '页还在，agent 回来能接着干').toBe(1);
+    expect(g2.seq).toBe(g1.seq);
+    expect(pm._groups.size, '不许再多出一组').toBe(1);
+  });
+
+  it('PM-87 同 scope 但旧组还有人用 → 不收养，各占一组（并发 agent 不许合并）', () => {
+    const a = pm.ensureGroup('mcp-a', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    const b = pm.ensureGroup('mcp-b', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-a' });
+
+    expect(b.id).not.toBe(a.id);
+    expect(pm._groups.size).toBe(2);
+  });
+
+  it('PM-88 不同 scope（不同项目 / 不同客户端）→ 各自一组', () => {
+    const a = pm.ensureGroup('mcp-a', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    const b = pm.ensureGroup('mcp-b', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-b' });
+
+    expect(a.id).not.toBe(b.id);
+  });
+
+  it('PM-89 组被回收后再回来，编号和颜色不变（不许从 Agent 37 跳到 Agent 41）', () => {
+    const g1 = pm.ensureGroup('mcp-a', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    const { seq, color, label } = g1;
+    pm.unregisterClient('s1');               // 组里没页 → 整组回收
+    expect(pm._groups.has(g1.id)).toBe(false);
+
+    const g2 = pm.ensureGroup('mcp-b', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-a' });
+    expect(g2.seq, '同一个身份，编号要复用').toBe(seq);
+    expect(g2.color, '颜色也要复用 —— 人记的是"紫色的那个"').toBe(color);
+    expect(g2.label).toBe(label);
+  });
+
+  it('PM-90 CLI 的 hello 必须自带固定 key —— 否则每条命令都会新建一个组', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'cli_call.cjs'), 'utf8');
+    const hello = src.slice(src.indexOf("'ui.hello'"));
+    expect(hello, "hello 里没有 key，服务端会退回连接 id：一次 CLI 调用 = 一个 Terminal 组")
+      .toMatch(/key:\s*'cli'/);
+    expect(hello, 'CLI 共用一组，批量脚本不能被 8 页上限拦住').toMatch(/capped:\s*false/);
+  });
+
+  it('PM-91 capped:false 的组不受上限约束（CLI 批量开页）', () => {
+    const g = pm.ensureGroup('cli', 'Terminal', { capped: false, sessionId: 's1', scope: 'cli' });
+    expect(g.capped).toBe(false);
+    expect(pm.canOpenInGroup(g.id).allowed).toBe(true);
+  });
+
+  it('PM-92 收养有保护期：刚断开的一瞬间别人抢不走（防重连被劫）', () => {
+    const g1 = pm.ensureGroup('mcp-old', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    pm.newTab('https://a.example/', { group: g1.id });
+    pm.unregisterClient('s1');
+
+    // 不推进时间：idleSince 就是刚才，还在 GROUP_ADOPT_IDLE_MS 之内
+    const g2 = pm.ensureGroup('mcp-other', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-a' });
+    expect(g2.id, 'A 可能正在重连，B 不许把它的组连页一起端走').not.toBe(g1.id);
+  });
+
+  // 实测发现的第二个坑（2026-11-29 晚，打包装好后跑并发探针）：
+  // 两个进程同 scope 同时起，第二个新建组时照着身份缓存发号，于是标签栏上
+  // 出现两个都叫 "Agent 3" 的组 —— 比多一组更让人困惑。
+  it('PM-93 同 scope 并发两组：编号和显示名都不许重复', () => {
+    const a = pm.ensureGroup('mcp-a', 'Trae', { capped: true, sessionId: 's1', scope: 'Trae:proj-a' });
+    const b = pm.ensureGroup('mcp-b', 'Trae', { capped: true, sessionId: 's2', scope: 'Trae:proj-a' });
+
+    expect(b.seq, '第二个组不能复用第一个组的编号').not.toBe(a.seq);
+    expect(b.label, '两个都叫 "Trae" 的话，人没法指着说话').not.toBe(a.label);
+    expect(b.label).toContain('Trae');
+    expect(pm.listGroups().map((g) => g.label)).toEqual([...new Set(pm.listGroups().map((g) => g.label))]);
+  });
 });

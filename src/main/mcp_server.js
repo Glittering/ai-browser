@@ -10,6 +10,8 @@ import {
   ListResourceTemplatesRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import path from 'node:path';
+import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 // 启动逻辑与 CLI 共用一份（scripts/ensure_running.cjs）。曾经这里有一份私有实现，
 // 结果 MCP 能自动拉起浏览器、CLI 不能 —— 同一件事两个行为。
@@ -52,6 +54,21 @@ const { ensureRunning, checkPort } = ensureMod;
 // 同一框架里开多个 agent（各自一个进程）仍然是各自独立的组 —— 它们干的事不一样。
 const AGENT_KEY = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+// 进程会死，身份不会 —— 这是第二个键，比 AGENT_KEY 活得久。
+//
+// 为什么还需要它（2026-11-29 第二轮，用户还是看到"一个 agent 开多个组"）：
+// AGENT_KEY 是**进程**级的。客户端每开一次新会话就拉起一个新的 MCP 进程，
+// 于是每次都是新 key、新组；上一组的页还留着，就又多一组。实测：连续起两个
+// MCP 进程各导航一次 → 标签栏两个组（Agent 37 / Agent 41）。
+//
+// scope 由"客户端名 + 工作目录"算出来，跟进程无关：同一个客户端在同一个项目里
+// 干活，不论换了多少次进程，浏览器那边都能认出是同一个人，把上一次的组接回来。
+// 同一框架里**同时**开两个 agent 不会被合并：收养只发生在"组里没人用"的时候，
+// 先到的占着组，后到的只能新建。
+//
+// AI_BROWSER_AGENT_SCOPE 可以手动指定（想让某类任务单独占一组时用）。
+const AGENT_SCOPE = agentScope();
+
 const wsClient = createWsClient({
   url: WS_URL,
   timeout: WS_TIMEOUT,
@@ -59,9 +76,32 @@ const wsClient = createWsClient({
   // 自报家门：告诉浏览器"我是一个 agent"，于是它会给我一块自己的标签组
   // （默认目标永远是组里我自己的页，绝不开在人眼前那一页上）。
   // 名字只用于标签栏上那个小圆点旁边的文字，猜不出来就留空让服务端编号。
-  // key 是**组的归属键**：同一个进程重连不变，不同进程不同。
-  hello: { label: agentLabel(), auto_workspace: true, key: AGENT_KEY },
+  // key 是**进程**的身份（重连不变），scope 是**agent** 的身份（换进程也不变）。
+  // AI_BROWSER_DEBUG_HELLO=1 时把这几个字段打到 stderr —— 排查"组怎么分的"用。
+  hello: (() => {
+    const payload = { label: agentLabel(), auto_workspace: true, key: AGENT_KEY, scope: AGENT_SCOPE };
+    if (process.env.AI_BROWSER_DEBUG_HELLO) console.error('[hello]', JSON.stringify(payload));
+    return payload;
+  })(),
 });
+
+/**
+ * 算一个跨进程稳定的 agent 身份。
+ *
+ * 工作目录是"这个 agent 在给哪个项目干活"的代理：同一个项目 → 同一个身份，
+ * 不同项目 → 各占一组。cwd 不可靠时（`/` 或家目录 —— 有些客户端不从工作区
+ * 启动子进程）退回 ppid，至少同一台机器上的不同客户端不会撞在一起。
+ */
+function agentScope() {
+  const label = agentLabel() || 'agent';
+  const explicit = String(process.env.AI_BROWSER_AGENT_SCOPE || '').trim();
+  if (explicit) return `${label}:${explicit.slice(0, 60)}`;
+  let cwd = '';
+  try { cwd = process.cwd(); } catch (_) { cwd = ''; }
+  const weak = !cwd || cwd === '/' || cwd === os.homedir();
+  const anchor = weak ? `ppid:${process.ppid}` : cwd;
+  return `${label}:${createHash('sha1').update(anchor).digest('hex').slice(0, 10)}`;
+}
 
 /** 从环境推断是哪个客户端在驱动我。猜不出来就返回空串（服务端会编 "Agent N"）。 */
 function agentLabel() {

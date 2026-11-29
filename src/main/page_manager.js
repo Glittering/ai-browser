@@ -149,6 +149,15 @@ const CAPTCHA_WALL_RE = /wappass\.baidu\.com|antispider|\/captcha|captcha\.|veri
 // 它只是展示层的临时文档，不该被当成"一个可返回的页面"。
 const ERROR_PAGE_RE = /\/renderer\/error_page\.html/;
 
+// 一个组"没人用"多久之后可以被另一个进程收养（见 ensureGroup）。
+//
+// 为什么需要这段时间：WS 断线重连是毫秒级的，但重连用的是**同一个 key**，
+// 走的是直接命中那条路，压根不需要收养。这里防的是另一种情况 ——
+// A 的进程刚死、B 的进程恰好在同一瞬间起来，别让 B 把 A 的组（连同页）抢走。
+// 200ms 足够覆盖"同一个连接断开又连上"，又短于任何进程冷启动（node 起一个
+// MCP server 要 300ms+），所以不会挡住真正的"我回来了"。
+const GROUP_ADOPT_IDLE_MS = 200;
+
 // 具名按键 → CDP Input.dispatchKeyEvent 参数。agent 用自然名字（'Delete'、
 // 'Escape'、'ArrowRight'、'a'）而不是让人去查 Windows 虚拟键码。
 // vk 用 Windows 虚拟键码（Chromium 在 macOS 上也按它解释）。
@@ -268,6 +277,13 @@ class PageManager {
     // sessionId -> groupId。连接断开时要回它所属的组里销号（见 unregisterClient）。
     // 组是**可以被多条连接共用**的：同一个 agent 进程重连、或同时开了两个通道。
     this._sessionGroup = new Map();
+    // groupKey（一个**进程**的身份）-> groupId。
+    // 有了它，同一个进程断线重连还能找回自己那一组；进程换了 key 就用下面的 scope 认亲。
+    this._keyToGroup = new Map();
+    // groupId -> { seq, color, label, at }：组的"身份证"缓存。
+    // 组因为没页被删掉之后，同一个身份再回来还是原来的编号和颜色 ——
+    // 否则过一会儿再看，同一个 agent 会变成 "Agent 37" → "Agent 41"，人以为多了两个组。
+    this._groupIdent = new Map();
     this._tabUsedAt = new Map();    // tabId -> 最后一次被导航/动作的时间（LRU 淘汰用）
     this._groupSeq = 0;             // 组编号（Agent 1 / Agent 2 …）
     this.evictions = [];            // 被上限挤掉的标签页（最多 20 条，ui.list_tabs 回采后清空）
@@ -741,18 +757,80 @@ class PageManager {
   // 一个组没有标签页了就删掉 —— 否则标签栏会积一堆空的分组。
 
   /** 建（或取）一个 agent 的组。label 是给人看的（"Agent 2" / 客户端名）。 */
+  /**
+   * 建（或取）一个 agent 的组。
+   *
+   * 归属键有两层，别混：
+   *   groupKey —— 一个**进程**的身份（MCP server 启动时生成，重连不变）
+   *   scope    —— 一个**agent 身份**（客户端名 + 工作目录），进程死了它还在
+   *
+   * 为什么必须有第二层（2026-11-29 第二轮，用户报"一个 agent 还是开多个组"）：
+   * 客户端的每次新会话都会拉起一个新的 MCP 进程 → 新 groupKey → 新组；
+   * 旧组因为还留着页不会被回收。于是同一件事干一天，标签栏上就有三个组，
+   * 编号还是 Agent 37 / 41 / 45（序号只涨不复用，看着像来了三个 agent）。
+   * 实测复现：连续起两个 MCP server 各 navigate 一次 → 两个组。
+   *
+   * 规则（按顺序命中，第一个成立就用它）：
+   *   ① 这条连接已经绑过组 → 不换（否则 new_tab 和 navigate 会分家）
+   *   ② 这个 key 认识 → 还是那一组（进程内重连走这条，最常用）
+   *   ③ key 陌生（新进程）+ 同 scope 有空闲组 → **收养**它：页还在，编号颜色不变
+   *   ④ 都没有 → 新建一组，编号/颜色按身份缓存复用（不跳号）
+   *
+   * 收养只在"组里没有任何活跃连接"时发生，所以并发是安全的：
+   * 同一框架里两个 agent 同时干活，先到的占着组，后到的只能新建 ——
+   * 这正是用户要的"多个 agent 各自一组"；而先后两次会话（人看起来是同一个
+   * agent 在接着干）会落到同一组，正是用户抱怨的那个现象的解法。
+   */
   ensureGroup(groupKey, label, opts) {
-    const id = tabGroup.groupIdForSession(groupKey);
-    let g = this._groups.get(id);
+    const key = String(groupKey || '');
+    const o = opts || {};
+    const wantLabel = String(label || '').trim().slice(0, 24);
+    const scope = String(o.scope || '').slice(0, 80);
+    const sid = o.sessionId ? String(o.sessionId) : '';
+
+    // ① 本连接已绑定且组还活着
+    if (sid) {
+      const bound = this._sessionGroup.get(sid);
+      const bg = bound ? this._groups.get(bound) : null;
+      if (bg) {
+        if (wantLabel) bg.label = wantLabel;
+        if (o.capped === true) bg.capped = true;
+        if (scope && !bg.scope) bg.scope = scope;
+        return bg;
+      }
+    }
+
+    // ② 这个进程的 key 命中
+    let gid = this._keyToGroup.get(key);
+    let g = gid ? this._groups.get(gid) : null;
+
+    // ③ 进程换了（新会话）：同 scope 的空闲组就是"我上一次那个"
+    if (!g && scope) {
+      const cand = this._adoptableGroup(scope);
+      if (cand) { g = cand; gid = cand.id; }
+    }
+
     if (!g) {
-      this._groupSeq += 1;
+      // ④ 新建。编号/颜色优先复用身份缓存 —— 组被回收过也不换号。
+      //    缓存按 **scope** 存（没有 scope 才退回组 id）：进程换了 key 也就换了 id，
+      //    按 id 存的话同一个 agent 每次新会话都会拿到新编号。
+      const id = tabGroup.groupIdForSession(key);
+      const identKey = scope || id;
+      let ident = this._groupIdent.get(identKey);
+      // 身份缓存只在"那个号没人用"时才复用。并发场景下同一个 scope 会有两组
+      // （先到的收养了旧组，同时又起的那个只能新建），这时候如果还照着缓存发号，
+      // 标签栏上就会出现两个都叫 "Agent 3" 的组 —— 比多一组更难理解。
+      if (ident && ident.gid && ident.gid !== id && this._groups.has(ident.gid)) ident = null;
+      const seq = ident ? ident.seq : (this._groupSeq += 1);
       g = {
         id,
         kind: 'agent',
-        label: String(label || '').trim().slice(0, 24) || ('Agent ' + this._groupSeq),
-        // 颜色按组的诞生顺序取，不按 sessionId 哈希：人记的是"紫色的那个"，
+        scope,
+        seq,
+        label: wantLabel || (ident && ident.label) || ('Agent ' + seq),
+        // 颜色按组的诞生顺序取，不按 key 哈希：人记的是"紫色的那个"，
         // 哈希出来每组都可能撞色。
-        color: tabGroup.colorFor(this._groupSeq - 1),
+        color: (ident && ident.color) || tabGroup.colorFor(seq - 1),
         limit: tabGroup.limitFromEnv(process.env),
         // capped = 这个组受限额约束。只有**声明过自己是 agent** 的连接才有
         // （ui.hello）；裸 WS（e2e / 脚本 / 调试）拿到组只是为了让标签页有归属，
@@ -762,21 +840,90 @@ class PageManager {
         // 不看这个的话，CLI 每条命令、每次断线重连都会在 _groups 里留一个空组。
         sessions: new Set(),
         createdAt: Date.now(),
+        lastUsedAt: Date.now(),
       };
-      this._groups.set(id, g);
-    } else if (label) {
-      g.label = String(label).trim().slice(0, 24) || g.label;
+      gid = id;
+      // 同一个客户端并发两个组时，光靠客户端名分不出谁是谁（两组都叫 "Trae"）。
+      // 撞名就补一个编号后缀 —— 标签栏上"Trae"和"Trae #4"至少能指着说话。
+      if (this._labelTaken(g.label, id)) {
+        g.label = `${String(g.label).replace(/ #\d+$/, '')} #${seq}`;
+      }
+      this._groups.set(gid, g);
+      this._groupIdent.set(identKey, { seq, color: g.color, label: g.label, at: Date.now(), gid });
+    } else {
+      if (wantLabel) g.label = wantLabel;
+      if (scope && !g.scope) g.scope = scope;
+      g.lastUsedAt = Date.now();
     }
-    if (opts && opts.capped === true) g.capped = true;
+
+    if (o.capped === true) g.capped = true;
+    if (key) {
+      this._keyToGroup.set(key, gid);
+      this._pruneKeyMap();
+    }
     // 连接 → 组的反查：unregisterClient 收这条连接时要知道去哪个组里销号。
     // 同一个组可以被多条连接共用（同一个 agent 重连、或同时开了两个通道），
     // 所以这里记的是"引用"，不是"所有权"。
-    if (opts && opts.sessionId) {
+    if (sid) {
       if (!(g.sessions instanceof Set)) g.sessions = new Set();
-      g.sessions.add(String(opts.sessionId));
-      this._sessionGroup.set(String(opts.sessionId), id);
+      g.sessions.add(sid);
+      delete g.idleSince;
+      this._sessionGroup.set(sid, gid);
     }
     return g;
+  }
+
+  /**
+   * 找一个可以被收养的同身份组：同 scope、**没有活跃连接**、闲置够久。
+   * 多个候选时取最近用过的 —— agent 刚用完的那一组最可能还想接着干。
+   */
+  _adoptableGroup(scope) {
+    const now = Date.now();
+    let best = null;
+    let bestAt = -1;
+    for (const g of this._groups.values()) {
+      if (g.kind !== 'agent' || g.scope !== scope) continue;
+      if (g.sessions instanceof Set && g.sessions.size) continue;  // 有人正在用，不抢
+      const idle = Number(g.idleSince) || 0;
+      if (idle && now - idle < GROUP_ADOPT_IDLE_MS) continue;      // 刚断开，可能在重连
+      const at = Number(g.lastUsedAt) || Number(g.createdAt) || 0;
+      if (at > bestAt) { best = g; bestAt = at; }
+    }
+    return best;
+  }
+
+  /** 这个显示名是不是已经有别的组在用了（撞名时新建的那个要加后缀）。 */
+  _labelTaken(label, exceptId) {
+    const want = String(label || '');
+    for (const [gid, g] of this._groups) {
+      if (gid === exceptId) continue;
+      if (g.label === want) return true;
+    }
+    return false;
+  }
+
+  /** key → 组 的反查表别无限长：顺手把指向已删组的条目清掉。 */  _pruneKeyMap() {
+    if (this._keyToGroup.size <= 128) return;
+    for (const [k, gid] of this._keyToGroup) {
+      if (!this._groups.has(gid)) this._keyToGroup.delete(k);
+    }
+  }
+
+  /** 组要被删之前留个身份证，下次同一个身份回来还叫这个名字、还是这个颜色。 */
+  _rememberGroupIdentity(g) {
+    if (!g || !g.id) return;
+    this._groupIdent.set(g.scope || g.id, {
+      seq: Number(g.seq) || 0,
+      color: g.color,
+      label: g.label,
+      at: Date.now(),
+      gid: g.id,
+    });
+    if (this._groupIdent.size > 64) {
+      // 只保留最近 64 个身份：这是给人看的编号，不是审计记录。
+      const entries = [...this._groupIdent.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+      for (let i = 0; i < entries.length - 64; i++) this._groupIdent.delete(entries[i][0]);
+    }
   }
 
   groupOfTab(tabId) {
@@ -871,8 +1018,9 @@ class PageManager {
     for (const [gid, meta] of this._groups) {
       const tabs = this.tabsInGroup(gid);
       if (!tabs.length) continue;
-      // sessions 是内部引用计数（Set），不进回执：既不给人看，序列化出来也只是 {}。
-      const { sessions, ...pub } = meta;
+      // sessions 是内部引用计数（Set），seq 是内部编号：都不进回执 ——
+      // 既不给人看，序列化出来也只是 {} 或者一个没人用的数字。
+      const { sessions, seq, ...pub } = meta;
       out.push({ ...pub, count: tabs.length });
     }
     out.sort((a, b) => a.createdAt - b.createdAt);
@@ -1016,9 +1164,15 @@ class PageManager {
     this._lastMainUrl.delete(tabId);
     this._failedNav.delete(tabId);
     if (!gid || gid === tabGroup.HUMAN_GROUP) return;
-    // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组，下次同名 agent
-    // 重连还会复用那个组的编号/颜色，看起来像"上一轮的残留"。
-    if (!this.tabsInGroup(gid).length) this._groups.delete(gid);
+    // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组。
+    // 删之前先把"身份证"存下来 —— 同一个身份下次回来还是原来的编号和颜色，
+    // 不会从 "Agent 37" 变成 "Agent 41"（那会让人以为又多了一个 agent）。
+    if (!this.tabsInGroup(gid).length) {
+      const g = this._groups.get(gid);
+      if (g) this._rememberGroupIdentity(g);
+      this._groups.delete(gid);
+      this._pruneKeyMap();
+    }
   }
 
   /** 把一页挪进某个组（人"接手" agent 的页 / 反向都走这条）。 */
@@ -1041,6 +1195,19 @@ class PageManager {
     if (!sessionId) return null;
     const t = this._sessionTab.get(sessionId);
     return t === undefined ? null : t;
+  }
+
+  /**
+   * 这条连接归属哪个组。
+   *
+   * 不能假设它等于 `agent:<sessionId>` —— 进程换了身份（scope 相同）时组会被
+   * **收养**，id 还是上一个进程那个。list_tabs 回执的 `mine` 标记靠它，
+   * 猜错的话 agent 会看到一个"没有自己的组"。
+   */
+  groupOfSession(sessionId) {
+    if (!sessionId) return null;
+    const gid = this._sessionGroup.get(sessionId);
+    return gid && this._groups.has(gid) ? gid : null;
   }
 
   /**
@@ -1073,7 +1240,12 @@ class PageManager {
     if (!g) return;
     if (g.sessions instanceof Set) g.sessions.delete(String(sessionId));
     const noClients = !(g.sessions instanceof Set) || g.sessions.size === 0;
-    if (noClients && !this.tabsInGroup(gid).length) this._groups.delete(gid);
+    if (!noClients) return;
+    // 记下"没人用了"的时刻：另一个进程想收养这个组，得等过 GROUP_ADOPT_IDLE_MS，
+    // 免得 A 刚断线重连的那一瞬间被 B 抢走（见 ensureGroup ③）。
+    g.idleSince = Date.now();
+    this._rememberGroupIdentity(g);
+    if (!this.tabsInGroup(gid).length) this._groups.delete(gid);
   }
 
   /**
@@ -4704,6 +4876,11 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 后清理空组）都读这一条，晚设一步就会出现"页已经在了、但没人认领"的窗口期。
     this._tabGroup.set(tabId, opts.group || tabGroup.HUMAN_GROUP);
     this._tabUsedAt.set(tabId, Date.now());
+    // 组最近什么时候被用过：收养（ensureGroup ③）靠它挑"最可能还想接着干"的那一组。
+    {
+      const g = opts.group ? this._groups.get(opts.group) : null;
+      if (g) g.lastUsedAt = Date.now();
+    }
     // 每个标签页、从出生起就关掉后台节流。以前只在 setActive 里设，于是"从没
     // 被显示过"的标签页永远带着节流：定时器被拉长到 1s、rAF 停摆，站点的轮询/
     // 动画/自动保存全部变慢，而 agent 看起来只是"这一页有点慢"。

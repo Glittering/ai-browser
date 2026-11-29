@@ -55,13 +55,14 @@ const serverStartedAt = Math.floor(Date.now() / 1000);
 const TABLESS_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.server_info', 'ui.errors',
   'ui.window', 'ui.window_bounds', 'ui.window_shown', 'ui.quit',
-  'ui.subscribe', 'ui.unsubscribe',
+  'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug',
 ]);
 // 这些方法本来就在"管理标签页"，不能先替调用方开一个工作页再执行。
 const TAB_OWN_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.set_active_tab',
   'ui.server_info', 'ui.errors', 'ui.window', 'ui.window_bounds',
   'ui.window_shown', 'ui.quit', 'ui.subscribe', 'ui.unsubscribe', 'ui.hello',
+  'ui.groups_debug',
 ]);
 
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
@@ -158,6 +159,9 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     // 组的归属键（agent 进程自报，重连不变）。没发 ui.hello 的连接为 null，
     // 各处退回 sessionId —— 等价于老行为。
     let groupKey = null;
+    // 组的**身份**（agent 会话级：客户端名 + 工作目录）。进程换了但身份没换，
+    // 就靠它把上一次的组（连同页）接回来。见 page_manager.ensureGroup。
+    let groupScope = null;
     let isAgentConn = false;
     // 声明自己是 agent 的连接默认获得自动工作区；CLI 这类"人就坐在终端前"的
     // 入口显式关掉（auto_workspace:false），它想打当前页就是打当前页。
@@ -179,9 +183,18 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // 重启一次、网络抖一下就是一个新连接、一个新组，旧组的页留在标签栏上，
       // 于是"一个 agent 一组"变成了"一次重连一组"。
       groupKey = String(params.key || '').trim().slice(0, 48) || sessionId;
-      // capped:true —— 声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
+      // 身份：进程死了它也还在（客户端名 + 工作目录的哈希，MCP 侧算好带过来）。
+      // 没有它就是老行为 —— 一个 key 一组，不会串组。
+      groupScope = String(params.scope || '').trim().slice(0, 80) || null;
+      // capped：声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
+      // CLI 显式发 capped:false —— 它所有命令共用一组（"Terminal"），
+      // 要是也受 8 页上限，一个脚本批量开页就会被上限拦住。
       if (typeof pageManager.ensureGroup === 'function') {
-        pageManager.ensureGroup(groupKey, clientName, { capped: true, sessionId });
+        pageManager.ensureGroup(groupKey, clientName, {
+          capped: params.capped !== false,
+          sessionId,
+          scope: groupScope,
+        });
       }
       return { ok: true, agent: clientName || true, auto_workspace: autoWorkspace };
     };
@@ -305,7 +318,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           pageManager.sessionTabOf(sessionId) === null) {
         try {
           const g = typeof pageManager.ensureGroup === 'function'
-            ? pageManager.ensureGroup(groupKey || sessionId, clientName) : null;
+            ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
           const wid = pageManager.newTab(null, { show: false, group: g ? g.id : undefined });
           pageManager.bindSessionTab(sessionId, wid);
           tabId = wid;
@@ -579,7 +592,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
             const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(groupKey || sessionId, clientName) : null;
+              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
@@ -657,7 +670,11 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                     id: g.id, label: g.label, count: g.count,
                     // limit 只对受约束的组有意义；不限量的组别报一个假的 8
                     limit: g.capped === true ? g.limit : null,
-                    ...(g.id === tabGroup.groupIdForSession(sessionId) ? { mine: true } : {}),
+                    // mine：哪一组是**这条连接**的。不能拿 agent:<sessionId> 去比 ——
+                    // 组可能是从上一个进程那儿收养来的，id 不是本连接的 sessionId。
+                    ...(g.id === (typeof pageManager.groupOfSession === 'function'
+                      ? pageManager.groupOfSession(sessionId)
+                      : tabGroup.groupIdForSession(sessionId)) ? { mine: true } : {}),
                   })),
                 } : {}),
                 ...(evicted.length ? { evicted } : {}),
@@ -787,6 +804,42 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 can_back: nh ? nh.canGoBack() : null,
                 can_forward: nh ? nh.canGoForward() : null,
                 entries: entries.map((e) => ({ url: e.url || '', title: e.title || '' })),
+              },
+            });
+            break;
+          }
+
+          // ui.groups_debug —— 只读诊断：每个组的内部状态（scope / 有谁在用 / 多久没动）。
+          //
+          // 为什么要有它（2026-11-29）：排查"一个 agent 开了好几个组"时，光看
+          // list_tabs 的回执只能看到 id 和页数，看不出"这个组为什么没被收养"。
+          // 这几项正好决定收养能不能发生：scope 对不对得上、sessions 是不是空的、
+          // 闲置有没有超过保护期。和 ui.history 一样，是给排查用的，别在流程里依赖。
+          case 'ui.groups_debug': {
+            const rows = [];
+            for (const [gid, g] of pageManager._groups) {
+              rows.push({
+                id: gid,
+                label: g.label,
+                scope: g.scope || null,
+                seq: g.seq,
+                color: g.color,
+                capped: !!g.capped,
+                sessions: g.sessions instanceof Set ? g.sessions.size : null,
+                idle_ms: g.idleSince ? Date.now() - g.idleSince : null,
+                tabs: pageManager.tabsInGroup(gid).length,
+                created_at: g.createdAt,
+                last_used_at: g.lastUsedAt || null,
+              });
+            }
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                groups: rows,
+                key_to_group: Object.fromEntries(pageManager._keyToGroup || []),
+                idents: Object.fromEntries(
+                  [...(pageManager._groupIdent || [])].map(([k, v]) => [k, { seq: v.seq, label: v.label, gid: v.gid, at: v.at }]),
+                ),
               },
             });
             break;
