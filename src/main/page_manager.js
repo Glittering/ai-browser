@@ -4685,10 +4685,36 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     );
     const want = norm(text);
     const got = norm(after && after.text);
+    // 收尾：主动失焦。这是"人一定会做、脚本不会做"的那个动作。
+    //
+    // 实测（阿里巴巴商品发布页，SellOInput 表单层，2026-11-29）：标题这类字段
+    // 在输入过程中只更新**内层草稿**，要等 blur 才提交给表单数据源。不 blur 就
+    // 点保存 → 提交上去的是旧标题，而且页面随后把输入框回滚成旧值 —— 用户看到
+    // 的就是"agent 明明改了，保存的还是改之前的内容"。
+    // 证据：type 打进 128 字符后，内层 Input/Config 三层都是 128，外层 SellOInput
+    // 还停在 125；手动 blur 一下，整条链立刻全部变成 128。
+    //
+    // 只处理 input/textarea：contenteditable 编辑器的提交机制不同（多为实时
+    // onChange），blur 可能打断正在进行的组稿，不动它。
+    const blurAfterInput = async () => {
+      try {
+        const r = await run(
+          `var el=${findRefExpr(JSON.stringify(String(aiId)))};if(!el)return false;` +
+          `var ed=el;if(ed.querySelector){var inner=${findDescExpr('ed', JSON.stringify('input,textarea'))};if(inner)ed=inner;}` +
+          `if(ed.tagName!=='INPUT'&&ed.tagName!=='TEXTAREA')return false;` +
+          `if(document.activeElement!==ed)return false;` +
+          `ed.blur();return true;`
+        );
+        return r === true;
+      } catch (e) {
+        return false; // 收尾只是加分项，失败不改写已经核实过的结果
+      }
+    };
     // clear（空目标）：允许残留空块外壳 —— 编辑器永远乐于留下一个空 <p>。
     const ok = want ? got.includes(want) : skeletal(got) === '';
     if (ok) {
-      return { success: true, method: 'cdp-input', chars: (after && after.text) ? after.text.length : 0 };
+      const blurred = await blurAfterInput();
+      return { success: true, method: 'cdp-input', chars: (after && after.text) ? after.text.length : 0, committed_by_blur: blurred };
     }
     // 焦点复核：**焦点不等于我们写的那个编辑器**。
     //
@@ -4708,11 +4734,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const tText = norm(tgt && tgt.text);
       const okTgt = tgt && tgt.ok && (want ? tText.includes(want) : skeletal(tText) === '');
       if (okTgt) {
+        const blurred = await blurAfterInput();
         return {
           success: true,
           method: 'cdp-input',
           verified_by: 'target-element',
           chars: (tgt && tgt.text) ? tgt.text.length : 0,
+          committed_by_blur: blurred,
           note: 'verified against the target element because focus moved away after the input (common in block editors after clear).',
         };
       }
@@ -4800,7 +4828,27 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   // 编辑器（Draft/ProseMirror/Quill…）会按当前光标处的行内样式应用格式。
   async _typeChars(send, text) {
     for (const ch of Array.from(text)) {
-      const base = { key: ch, code: '', windowsVirtualKeyCode: 0, modifiers: 0 };
+      // 每个字符都要带**真实键盘的 code / virtualKeyCode**。
+      //
+      // 曾经这里硬编码 `code:'', windowsVirtualKeyCode:0` —— 事件本身能落进
+      // input（DOM 值确实变了），所以长期没被发现。但页面里凡是"判断这次输入
+      // 是不是真人敲的"逻辑都会因此走另一条分支：
+      //   实测（阿里巴巴商品发布页，SellOInput 表单层，2026-11-29）：
+      //   标题框 DOM 改成 StairsB、内层 Input 组件的 value 也跟着变了，但
+      //   SellOInput（外层表单）的 value 纹丝不动 → 点保存提交的是旧标题，
+      //   页面随后还把输入框回滚成旧值。事件序列（keydown/beforeinput/input/
+      //   keyup，全 isTrusted）与真人一致，唯一差别就是 code='' 和 keyCode=0。
+      // 用 keySpec 补齐后与真实键盘同形：KeyA/65、Digit1/49、Space/32…
+      const spec = keySpec(ch);
+      const base = spec
+        ? {
+            key: spec.key,
+            code: spec.code || '',
+            windowsVirtualKeyCode: spec.vk || 0,
+            nativeVirtualKeyCode: spec.vk || 0,
+            modifiers: spec.mod || 0,
+          }
+        : { key: ch, code: '', windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0, modifiers: 0 };
       await send('Input.dispatchKeyEvent', { ...base, type: 'rawKeyDown' });
       await send('Input.dispatchKeyEvent', { ...base, type: 'char', text: ch, unmodifiedText: ch });
       await send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });

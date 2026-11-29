@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { createRequire } from 'module';
 
 // Load test HTML
 const htmlPath = resolve(__dirname, 'test_pages/basic_controls.html');
@@ -598,5 +599,68 @@ describe('extractTree() — 审计缺陷回归', () => {
     document.getElementById('wrap').focus();
     const tree = extractTree();
     expect(tree.focused_element_id == null).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 重复 DOM id（DUPID）
+//
+// 真实场景：阿里巴巴商品发布页把「外层 row」和「里面的 input」都给了
+// id="productTitle"（2026-11-29 实测）。抽取器在没有 data-ai-id 时用元素自己的
+// id 当句柄，于是两个节点共享同一个句柄；而 findRefExpr 的兜底是 getElementById
+// —— 它返回**文档里排在前面的那个**（容器 div）。后果不是报错，是静默错打：
+//   · act click 命中 div → document.activeElement 仍是 BODY（点了没反应）
+//   · type 打进容器 → 报 Input not verified
+// 用户视角就是"agent 说改好了，其实一个字都没进去"。
+// ---------------------------------------------------------------------------
+describe('重复 id 时句柄必须唯一（DUPID）', () => {
+  const req = createRequire(import.meta.url);
+  const { findRefExpr } = req('../src/shared/find_ref.cjs');
+
+  function locator(id) {
+    // findRefExpr 返回的是自包含表达式，直接在 jsdom 全局里求值
+    return new Function('return (' + findRefExpr(JSON.stringify(id)) + ')')();
+  }
+
+  it('DUPID-01: 容器与内部 input 同 id → 两个节点句柄不同，input 没有沿用那个 id', () => {
+    // role=row 让它成为语义节点、并按 DOM 顺序先于 input 被处理 —— 真实页面里
+    // 那个外层 div 就是 role=row 的 antd/next Row 容器。
+    document.body.innerHTML =
+      '<div id="productTitle" role="row"><label>商品名称</label>'
+      + '<input id="productTitle" name="productTitle" type="text" value="hello"></div>';
+
+    const tree = extractTree();
+    const all = flattenTree(tree);
+    const ids = all.map((n) => n.id);
+    expect(new Set(ids).size, '同一个句柄只能发一次').toBe(ids.length);
+
+    const box = all.find((n) => n.role === 'textbox');
+    expect(box).toBeTruthy();
+    expect(box.id).not.toBe('productTitle');
+    expect(box.id).toMatch(/^e:/);
+  });
+
+  it('DUPID-02: 按 input 的句柄能定位到 input 本身，不会落到外层容器上', () => {
+    document.body.innerHTML =
+      '<div id="productTitle" role="row"><label>商品名称</label>'
+      + '<input id="productTitle" name="productTitle" type="text" value="hello"></div>';
+
+    const tree = extractTree();
+    const box = flattenTree(tree).find((n) => n.role === 'textbox');
+    const el = locator(box.id);
+
+    expect(el).toBeTruthy();
+    expect(el.tagName, '句柄打到容器上 = 点不动、打不进').toBe('INPUT');
+    expect(el.value).toBe('hello');
+  });
+
+  it('DUPID-03: 唯一 id 的元素行为不变（仍然用元素自己的 id 当句柄）', () => {
+    document.body.innerHTML =
+      '<div><label>邮箱</label><input id="email" name="email" type="text"></div>';
+
+    const tree = extractTree();
+    const box = flattenTree(tree).find((n) => n.role === 'textbox');
+    expect(box.id, '不重复时不该改动既有句柄，否则老调用方的 id 全失效').toBe('email');
+    expect(locator('email').tagName).toBe('INPUT');
   });
 });

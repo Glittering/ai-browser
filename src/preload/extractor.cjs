@@ -79,6 +79,14 @@ function extractTree() {
   // process() 与文末 fallback 显式扫描会各遇到一次同一个 OOPIF，用这个集合
   // 去重（不依赖 DOM 顺序，也不往页面里写任何标记）。
   var seenOpaque = new WeakSet();
+  // 本次抽取已经发出去的句柄。用元素自己的 id 当句柄的前提是它**唯一**，
+  // 而 HTML 允许重复 id —— 阿里的商品发布页就是"外层 row"和"里面的 input"
+  // 都叫 productTitle。不过滤的话两个节点拿到同一个句柄，操作时按句柄查
+  // 永远命中排在前面的那个容器：click 落在 div 上（activeElement 仍是 BODY）、
+  // type 打进容器（不是 input）→ 用户看到"点了/输了但页面没反应"。
+  // 实测（2026-11-29）：标题框 type 报 Input not verified，act click 后
+  // document.activeElement === BODY。重复的后来者改用 e:tag-N。
+  var usedIds = new Set();
 
   // 元素自己所在的 window。跨文档时必须用它：
   // `el instanceof HTMLElement` 里 HTMLElement 是**顶层 window**的构造函数，
@@ -809,6 +817,10 @@ function extractTree() {
     // 的偏好"。冷读（页面没被我们碰过）两者等价，所以这个改动对普通网页行为不变。
     var existingAiId = el.getAttribute("data-ai-id");
     var aiId = existingAiId || nativeId || "e:" + el.tagName.toLowerCase() + "-" + (AI_ID_SEQ++);
+    // 句柄必须唯一：重复的那一个改用生成式 id（见上面 usedIds 的说明）。
+    // 只处理"重复"这一种情况，唯一 id 的行为完全不变。
+    if (usedIds.has(aiId)) aiId = "e:" + el.tagName.toLowerCase() + "-" + (AI_ID_SEQ++);
+    usedIds.add(aiId);
     // ③ 只在值**真的变了**时才写。
     //
     // 实测（tools/_oneoff/mutation_microtest.cjs，真实 Chromium）：setAttribute 把属性

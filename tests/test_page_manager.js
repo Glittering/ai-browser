@@ -1800,3 +1800,27 @@ describe('标签组的归属与回收（一个 agent 一组，不是一次连接
     expect(pm.listGroups().map((g) => g.label)).toEqual([...new Set(pm.listGroups().map((g) => g.label))]);
   });
 });
+
+// 2026-11-29 阿里巴巴商品发布页：agent 改完标题点保存，提交上去的还是旧标题。
+// 两个根因都在"输入"这一层，各留一条闸门。
+describe('输入链路的两个真实站点闸门（2026-11-29）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'page_manager.js'), 'utf8');
+
+  // ① 逐字符键入曾经硬编码 code:''、windowsVirtualKeyCode:0。事件照样落进
+  //    DOM（所以从回执上看不出问题），但页面凡是"判断这次输入像不像真人敲的"
+  //    逻辑都会走另一条分支。
+  it('PM-94 逐字符键入要带真实键盘的 code / virtualKeyCode', () => {
+    const at = src.indexOf('async _typeChars');
+    expect(at, '_typeChars 不见了？改名的话这条闸门要一起改').toBeGreaterThan(-1);
+    const body = src.slice(at, at + 1200);
+    expect(body, 'keySpec 能把字符映射成 KeyA/65、Digit1/49 这种真实键形').toMatch(/keySpec\(ch\)/);
+    expect(body, 'keyCode 要跟着 keySpec 走，不能恒为 0').toMatch(/windowsVirtualKeyCode:\s*spec\.vk/);
+  });
+
+  // ② 阿里的 SellOInput 只在 blur 时把内层草稿提交给表单数据源。不 blur 就点
+  //    保存，提交的是旧值，页面随后还会把输入框回滚 —— 用户看到"改了又变回去"。
+  it('PM-95 输入成功后要主动失焦，并如实标注是否真的失焦了', () => {
+    expect(src, '要有 blurAfterInput 这个收尾').toMatch(/blurAfterInput/);
+    expect(src, '回执里要写明这次提交是不是靠 blur 触发的').toMatch(/committed_by_blur/);
+  });
+});
