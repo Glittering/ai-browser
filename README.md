@@ -32,7 +32,7 @@
 </p>
 
 **What it is.** An Electron app that exposes its tabs over two equivalent interfaces — an MCP server
-(17 `browse_*` tools) and a raw WebSocket JSON-RPC API (`ws://localhost:9223`, methods `ui.*`). Your
+(18 `browse_*` tools) and a raw WebSocket JSON-RPC API (`ws://localhost:9223`, methods `ui.*`). Your
 agent navigates, reads a structured semantic tree (`role` / `label` / `value` / `states` / `actions`),
 and clicks or types by `data-ai-id`. **Reading never goes through a screenshot and there is no OCR** —
 that's the point of the tree. `browse_screenshot` exists, but as a *diagnostic* for the cases the tree
@@ -59,6 +59,14 @@ is a conversation between the agent and the user, not a browser API.
 ---
 
 ## Install
+
+> **Installing the app (or the skill) is NOT enough — every agent that should drive this
+> browser must have the MCP server registered in its own config, then be started in a NEW
+> session.** Without that registration the agent never sees any `browse_*` tool. It will fall
+> back to whatever generic computer-use / screenshot-and-click tool it already has, which
+> drives the same window through OS accessibility calls instead of the page's JS event path.
+> The classic symptom: a field appears to change, but saving posts the OLD value. See
+> [Connect your agent](#connect-your-agent) for the config and the 30-second check.
 
 **Install the prebuilt package unless you have a reason not to.** Option A is one file you
 double-click: no Node.js, no dependency tree, no build step. Source install (Option C) pulls a
@@ -184,8 +192,16 @@ this project — is documented in
 
 ## Connect your agent
 
-Add this to your MCP client's config file — Claude Desktop's config, `~/.cursor/mcp.json`, or a
-project-level `.mcp.json`:
+**This step is mandatory for every agent, not optional setup.** The browser app and the skill
+documents explain *how* to use the tools; the MCP registration is what puts the tools in the
+agent's hands. An agent with no `browse_*` in its tool list cannot use this browser at all —
+it will either say the tools don't exist, or quietly fall back to generic desktop automation.
+That fallback is the source of the worst class of bug: it changes values through the OS
+accessibility layer, so no `input`/`change` event reaches the page framework, and a save posts
+the value from before the edit. `browse_fill` exists specifically to close that gap; it only
+helps if the agent can actually see it.
+
+Add this to your MCP client's config:
 
 ```json
 {
@@ -200,6 +216,32 @@ project-level `.mcp.json`:
 
 A ready-made copy sits in [`examples/mcp-config.json`](examples/mcp-config.json). From-source users
 can instead point `command: "node"` at `/absolute/path/to/ai-browser/src/main/mcp_server.js`.
+
+Where the config lives (same JSON in every case):
+
+| Client | Config location |
+|---|---|
+| Claude Desktop | Claude → Settings → Developer → Edit Config (`claude_desktop_config.json`) |
+| Claude Code | `claude mcp add ai-browser -- npx -y @glittering0717/ai-browser mcp` |
+| Cursor | `~/.cursor/mcp.json` (or project `.cursor/mcp.json`) |
+| Codex | `~/.codex/config.toml` `[mcp_servers]` table |
+| Cline / Roo | Extension settings → MCP Servers → Add (paste the JSON above) |
+| Trae CN | Settings → MCP → + Add MCP Server → Manual config |
+| WorkBuddy | Connector/MCP settings → add the same stdio server |
+
+Two gotchas that account for most "I configured it but the agent ignores it" reports:
+
+- **Restart / start a NEW conversation.** Tool lists are fixed at session start. An existing
+  chat will not discover a server you just added, even though the MCP page shows it connected.
+- **Use an absolute `command` path when the client does not inherit your shell's `PATH`.** GUI
+  apps often launch with a minimal PATH and cannot find bare `npx`. On macOS with Homebrew,
+  `"command": "/opt/homebrew/bin/npx"` is the reliable form; find yours with `which npx`.
+
+**30-second check:** in a fresh session, ask the agent to list its browser tools. You should see
+`browse_navigate`, `browse_get_tree`, `browse_act`, and `browse_fill` (18 tools in total). If you
+only see a generic computer-use / screenshot tool, the MCP server is not connected to *this*
+agent — re-check the config and open a new session. If your client has a per-agent tool toggle,
+make sure `ai-browser` is enabled for that agent too.
 
 **You do not need to start the browser yourself.** On the first `browse_*` call the MCP server probes
 port 9223; if nothing is listening it spawns Electron detached and waits up to 30 seconds for the
@@ -217,7 +259,7 @@ Agents installing this themselves (Cline, etc.) can read the short machine-orien
 
 ## The MCP tools
 
-Source of truth: [`src/main/mcp_tools.js`](src/main/mcp_tools.js). There are 17 — a deliberately
+Source of truth: [`src/main/mcp_tools.js`](src/main/mcp_tools.js). There are 18 — a deliberately
 small surface, since every tool schema is injected into your agent's context on every turn.
 
 | Tool | One line |
@@ -225,6 +267,7 @@ small surface, since every tool schema is injected into your agent's context on 
 | `browse_navigate` | Load a URL in your tab or the given tab. |
 | `browse_get_tree` | Read the page as a semantic tree + page context (modals, messages, stats). |
 | `browse_act` | `click` / `type` (append at caret) / `setContent` (replace all) / `clear` / `focus` / `hover` / `scroll_to` / `upload` / `get_value` (read-only) / `drag` / `press` / `wheel` on a `data-ai-id`. |
+| `browse_fill` | **Preferred for changing a field.** `{field, value}` — find the field by its visible label, type with real key events, blur to commit, read back; the receipt reports `matched`. Never clicks Save. |
 | `browse_diff` | `snapshot` a baseline, then `diff` to get added / removed / changed paths with before/after values. **This is how you prove an action did anything.** |
 | `browse_capabilities` | Probe what a page affords and which route to take on it (see below). |
 | `browse_repaint` | Force the compositor to redraw the tab when the window shows a stale page; returns `repaint_count`. |
@@ -644,7 +687,7 @@ Error codes follow JSON-RPC: `-32700` parse error, `-32601` unknown method, `-32
 ## How it works
 
 ```
-   agent ── MCP stdio (17 browse_*) ──┐
+   agent ── MCP stdio (18 browse_*) ──┐
    agent ── WS JSON-RPC :9223 (ui.*) ─┤
                                       ▼
  ┌──────────────────────────────────────────────────┐

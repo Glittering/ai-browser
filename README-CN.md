@@ -10,6 +10,12 @@ Agent 拿到的不是截图，而是**语义树**（每个元素的角色、标�
 
 ## 30 秒装好
 
+> **⚠️ 装了 App / 装了技能都不算完：每一个要驱动浏览器的 agent，都必须在它自己的配置里注册
+> MCP server，然后新开一个会话。** 没注册的话，agent 的工具列表里根本没有 `browse_*`，
+> 它要么说"没这个工具"，要么退回用自带的电脑操作工具去点屏幕——那条路走的是系统辅助功能，
+> 不经过页面的 JS 事件，典型症状就是**界面上看着改了，保存出去的还是旧值**。
+> `browse_fill` 就是为堵这个坑做的，但前提是 agent 真能看见它。下面有配置方法和 30 秒验证法。
+
 ```bash
 npx -y @glittering0717/ai-browser mcp
 ```
@@ -22,6 +28,29 @@ npx -y @glittering0717/ai-browser mcp
   "args": ["-y", "@glittering0717/ai-browser", "mcp"]
 } } }
 ```
+
+各客户端的配置位置（内容都是上面那段 JSON）：
+
+| 客户端 | 配置位置 |
+|---|---|
+| Claude Desktop | 设置 → 开发者 → 编辑配置（`claude_desktop_config.json`） |
+| Claude Code | `claude mcp add ai-browser -- npx -y @glittering0717/ai-browser mcp` |
+| Cursor | `~/.cursor/mcp.json`（或项目内 `.cursor/mcp.json`） |
+| Codex | `~/.codex/config.toml` 的 `[mcp_servers]` 段 |
+| Cline / Roo | 扩展设置 → MCP Servers → Add，粘贴上面的 JSON |
+| Trae 中文版 | 设置 → MCP → + 添加 MCP Servers → 手动配置 |
+| WorkBuddy | 连接器 / MCP 设置 → 添加同一个 stdio server |
+
+两个最常见的"配了没反应"：
+
+- **必须新开会话。** 工具列表在会话开始时固定；就算 MCP 面板显示已连接，旧对话也不会突然多出工具。
+- **客户端若拿不到 shell 的 PATH，就把 `command` 写绝对路径。** GUI 应用启动时 PATH 往往很精简，
+  裸写 `npx` 会找不到。macOS + Homebrew 用 `"/opt/homebrew/bin/npx"` 最稳，自己的路径用 `which npx` 查。
+
+**30 秒验证**：新会话里让 agent 列出浏览器工具，应该看到 `browse_navigate` / `browse_get_tree` /
+`browse_act` / `browse_fill`（共 18 个）。如果只看到通用的电脑操作 / 截图工具，说明这个 agent
+没连上 MCP——回上面查配置并新开会话。如果你的客户端有按 agent 勾选工具的开关，也要确认
+`ai-browser` 已勾选。
 
 国内网络下载 Electron 慢的话，加镜像：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。
 
@@ -58,13 +87,14 @@ Windows 用户直接下 Release 里的 `AI-Browser-<版本>-win32-x64-Setup.exe`
 > 现场装：`browse_canvas {operation:"configure", reload:true}`。包一层 `getContext` 是站点
 > 一次 `toString` 就能看见的痕迹，不能让全站替几页白板买单。
 
-## 17 个 MCP 工具（常用的就这几个）
+## 18 个 MCP 工具（常用的就这几个）
 
 | 工具 | 干什么 |
 |---|---|
 | `browse_navigate` | 打开页面 |
 | `browse_get_tree` | 把页面读成语义树（含弹窗、必填提示、成功消息、登录态） |
 | `browse_act` | 点击 / 打字 / 清空 / 拖拽 / 粘贴 / 上传 / 按键（`type` 到 textbox 或弥合到当前焦点） |
+| `browse_fill` | **改字段首选**：`{field,value}` 按可见字段名定位、真实键形输入、blur 提交、回读比对，回执带 `matched`；不会点保存 |
 | `browse_diff` | **验证操作到底有没有生效**，返回显式 changed/unchanged |
 | `browse_wait` | 等某个条件成立（按钮可用、弹窗出现、网络空闲…） |
 | `browse_canvas` | 读 canvas：文字、区域、绘制调用（需上面那个开关） |

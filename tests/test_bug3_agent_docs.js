@@ -86,3 +86,43 @@ describe('Bug 3 — agent-facing tab docs / browse_tabs schema must not stay sta
     expect(llms, 'llms-install 必须说明 switch show:true').toContain('show:true');
   });
 });
+
+// 2026-11-29：装了 app/技能但 agent 没注册 MCP → 工具清单里没有 browse_*，
+// agent 退回通用电脑操作，走系统辅助功能改 DOM，保存旧值。三份 agent 常读的
+// 安装文档都必须把"MCP 必配 + 新开会话"写成硬提示，不能只放进 Connect 章节。
+describe('安装文档必须声明 MCP 是必配项（2026-11-29）', () => {
+  it('DOC-MCP-1: README 安装章节有醒目警告，且指向 Connect 章节', () => {
+    const readme = read('README.md');
+    const install = readme.slice(readme.indexOf('## Install'), readme.indexOf('### Option A'));
+    expect(install, '安装章节顶部没有 MCP 必配警告').toMatch(/NOT enough|mandatory/i);
+    expect(install, '没点出"退回电脑操作 → 保存旧值"的后果').toMatch(/OLD value|accessibility/i);
+    expect(install).toContain('Connect your agent');
+  });
+
+  it('DOC-MCP-2: README 的 Connect 章节覆盖各客户端 + 新会话 + 验证方法', () => {
+    const readme = read('README.md');
+    for (const c of ['Claude Desktop', 'Cursor', 'Codex', 'Trae CN', 'mcpServers']) {
+      expect(readme, `没写 ${c} 的配置位置`).toContain(c);
+    }
+    expect(readme, '没说新开会话').toMatch(/NEW session/i);
+    expect(readme, '没给 30 秒验证清单').toMatch(/30-second check/i);
+  });
+
+  it('DOC-MCP-3: 中文 README 与 llms-install 也要有同一条硬提示', () => {
+    const cn = read('README-CN.md');
+    expect(cn, '中文版没写 MCP 必配').toMatch(/都不算完|必须.*注册/);
+    expect(cn).toMatch(/新开会话|新会话/);
+    expect(cn).toContain('Trae 中文版');
+
+    const llms = read('llms-install.md');
+    expect(llms, 'llms-install 没写 Mandatory').toMatch(/Mandatory/i);
+    expect(llms, 'llms-install 没说新会话').toMatch(/new session/i);
+  });
+
+  it('DOC-MCP-4: 三份文档的工具数都同步到 18', () => {
+    for (const f of ['README.md', 'llms-install.md']) {
+      expect(read(f), `${f} 仍写 17 个工具`).not.toMatch(/17 (browse_\*|tools)|The 17 tools|There are 17/);
+    }
+    expect(read('README-CN.md'), '中文 README 工具数没同步').toContain('18 个 MCP 工具');
+  });
+});

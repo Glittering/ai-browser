@@ -11,7 +11,7 @@ semantic tree (roles / labels / values / actions, stable `data-ai-id` per elemen
 not screenshots. Input is trusted CDP keyboard/mouse events. A human can use the
 window's mouse and keyboard at any time (login, QR scan, CAPTCHA, payment).
 
-Two equivalent interfaces: **MCP stdio** (17 `browse_*` tools) and a raw WebSocket
+Two equivalent interfaces: **MCP stdio** (18 `browse_*` tools) and a raw WebSocket
 JSON-RPC API at `ws://localhost:9223` (`ui.*` methods). A CLI (`ai-browser call ui.xxx`) speaks
 the same JSON-RPC and needs **no registration at all** — see "Fastest path" below.
 
@@ -93,6 +93,14 @@ misconfigured. The CLI has none of those gates: it only needs the command to run
 
 ## Register as an MCP server
 
+**Mandatory for every agent that will drive the browser.** Without this registration the
+agent has no `browse_*` tools and will fall back to generic computer-use: it changes values
+through the OS accessibility layer, so no JS event reaches the page and a save posts the old
+value. Register it, then **start a new session** — tool lists are fixed at session start.
+If the client does not inherit a shell PATH, use an absolute `command` (e.g.
+`/opt/homebrew/bin/npx`). Verify by asking the agent to list browser tools: it should see
+18 `browse_*` tools including `browse_fill`.
+
 Add this to the client config (Claude Desktop config, `~/.cursor/mcp.json`, project `.mcp.json`,
 Cline, etc.):
 
@@ -131,7 +139,7 @@ call can take longer if the engine download hasn't happened yet — the progress
 A long-lived shared window is also fine — run the `start` command manually; a second launch only
 focuses the existing window (single instance lock).
 
-## The 17 tools
+## The 18 tools
 
 - `browse_navigate` — load a URL in your tab or the given tab.
 - `browse_get_tree` — semantic tree + context (modals, toasts, required-field
@@ -146,6 +154,9 @@ focuses the existing window (single instance lock).
   page before touching it again" — a blind retry can submit twice. A missing
   target adds `stale_ref` + `ref_diagnosis` (`stale` → re-read the tree;
   `never_seen` → the ref itself is wrong; `present_in_tree` → iframe/shadow DOM).
+- `browse_fill` — **preferred for changing a field**: `{field, value}` finds the
+  field by visible label, types with real keys, blurs, reads back; receipt has `matched`.
+  Does not click Save.
 - `browse_diff` — `snapshot` a baseline, then `diff`; returns an explicit
   `verdict: "changed" | "unchanged"` with before/after JSON paths. Wrap every
   write with this — a success return is not evidence the write worked.
