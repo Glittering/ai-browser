@@ -284,6 +284,12 @@ function run(argv) {
   return 2;
 }
 
+// 直接 `node scripts/skill.cjs install` 也能跑：发版脚本要在装完 App 之后
+// 顺手把技能副本刷一遍（否则用户"更新了浏览器"，agent 读到的还是旧说明）。
+if (require.main === module) {
+  process.exitCode = run(process.argv.slice(2));
+}
+
 module.exports = {
   run,
   listSkills,

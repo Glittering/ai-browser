@@ -489,6 +489,29 @@ if (args.includes('--no-install')) {
   warn(`未知平台 ${process.platform}，跳过安装`);
 }
 
+// ---- 7.5 同步技能副本 ------------------------------------------------------
+// 装完 App 不等于"agent 也用上新版"：agent 读的是 ~/.workbuddy/skills 这些
+// 副本，而这个副本只有 `skill install` 才会刷。发版不刷 = 用户以为更新了，
+// agent 还按几个版本前的说明干活（2026-11-29 实测：三个客户端 9 个副本全停在
+// 2.5.9，仓库已经是 2.6.2）。技能里的操作指引一改，这条链就断在这儿。
+step('同步技能副本到各 agent 客户端');
+if (args.includes('--no-install')) {
+  warn('--no-install：跳过技能同步');
+} else {
+  const sk = spawnSync(process.execPath, ['scripts/skill.cjs', 'install'], {
+    cwd: ROOT, encoding: 'utf8',
+  });
+  const skOut = `${sk.stdout || ''}${sk.stderr || ''}`;
+  if (sk.status === 0) {
+    const m = skOut.match(/更新了\s*(\d+)\s*个技能/);
+    ok(m ? `已同步 ${m[1]} 个技能副本` : '技能副本本来就是最新的');
+    mark('技能同步');
+  } else {
+    warn('技能同步失败（不影响产物；用户可运行 ai-browser skill install）：'
+      + skOut.split('\n').filter(Boolean).slice(-2).join(' | '));
+  }
+}
+
 // ---- 8. 验收"装好的那个 App" ----------------------------------------------
 // 前面每一步验的都是"仓库里的东西"：测试跑 dev 树、verify_build 比 asar 里的
 // 字节。但用户双击的是安装后的那个包，**没有人跑过它**。
