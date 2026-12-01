@@ -18,7 +18,7 @@
 // 打印"已完成的步骤 + 怎么补救"，而不是假装整条链路都成功了。
 'use strict';
 
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -41,6 +41,10 @@ const ok = (m) => console.log(`${c(32)}✓${c(0)} ${m}`);
 const warn = (m) => console.log(`${c(33)}!${c(0)} ${m}`);
 const fail = (m) => console.log(`${c(31)}✗${c(0)} ${m}`);
 const step = (m) => console.log(`\n${c(36)}▸ ${m}${c(0)}`);
+// 已完成步骤清单：最后摘要据此列出"这次漏了什么"。mark/done 必须在此定义，
+// 否则第一次 mark() 就 ReferenceError（脚本会在写完版本号后直接崩，留下脏工作区）。
+const done = [];
+function mark(name) { done.push(name); }
 
 function run(cmd, argv, opts = {}) {
   const r = spawnSync(cmd, argv, { cwd: ROOT, encoding: 'utf8', ...opts });
@@ -60,8 +64,33 @@ function ghToken() {
   catch { return ''; }
 }
 
-const done = [];
-function mark(m) { done.push(m); }
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// npm publish 返回 202 + exit 0 ≠ registry 立刻可读（实测约 105s）。
+// MCP registry 在注册前会去 npm 校验"这个版本存不存在"，看不见就 400/404 拒绝，
+// 而 mcp-publisher 的错误信息只说"version not found"，看起来像版本号写错。
+// 所以真正该等的是 npm 的索引，不是隔着 mcp-publisher 盲重试。
+//
+// 判据用 registry 的 HTTP 状态（200 = 已索引），不用 `npm view`：
+// 后者有本地缓存，曾在明明没同步时回报旧版本，会让人过早放弃等待。
+function waitForNpmVersion(pkgName, version, maxMs = 300000) {
+  const url = `https://registry.npmjs.org/${pkgName.replace('/', '%2F')}/${version}`;
+  // curl -o /dev/null 在 Windows 上不认 /dev/null：用 NUL，否则每次探活都报错、白等。
+  const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const t0 = Date.now();
+  let wait = 2000;
+  for (;;) {
+    const r = spawnSync('curl', ['-sS', '-o', nullDevice, '-w', '%{http_code}', '--max-time', '10', url], { encoding: 'utf8' });
+    const code = (r.stdout || '').trim();
+    if (code === '200') return { ok: true, waited: Math.round((Date.now() - t0) / 1000) };
+    const left = maxMs - (Date.now() - t0);
+    if (left <= 0) return { ok: false, waited: Math.round((Date.now() - t0) / 1000), lastCode: code || 'no-response' };
+    const nap = Math.min(wait, left);
+    warn(`npm registry 还没索引到 v${version}（HTTP ${code || '无响应'}），${Math.round(nap / 1000)}s 后再查…`);
+    sleepSync(nap);
+    wait = Math.min(Math.round(wait * 1.6), 20000);
+  }
+}
 
 // ---- 0. 前置检查 ----------------------------------------------------------
 step('前置检查');
@@ -112,8 +141,17 @@ rewrite('src/shared/version.js', (s) => s.replace(`VERSION = '${from}'`, `VERSIO
 // 但任何人 `npm install` 一次就会把它刷成新值 —— 于是工作区变脏、下一次发版的
 // 「前置检查」直接卡住（2026-10-25 就在这上面卡过一轮）。锁文件的两个 version
 // 都替换；少了任何一处，下次 install 又会漂回去。
+//
+// ⚠️ 必须**按结构改**，不能全局替换 `"version": "<from>"`（2026-11-06 踩过）：
+// 依赖里恰好有同版本号的包（当时是 @bramus/specificity 2.5.2、@noble/hashes 2.5.2），
+// 全局替换会把它们的 version 改成新版本，而 resolved/integrity 还停在旧包上 ——
+// lockfile 从此自相矛盾，且 `npm ci` 会失败。
 try {
-  rewrite('package-lock.json', (s) => s.split(`"version": "${from}"`).join(`"version": "${to}"`));
+  const lockPath = path.join(ROOT, 'package-lock.json');
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  lock.version = to;
+  if (lock.packages && lock.packages['']) lock.packages[''].version = to;
+  fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n');
 } catch (e) {
   warn('package-lock.json 版本号未同步（可能本来就漂着）：' + String(e.message).split('\n')[0]);
 }
@@ -125,12 +163,17 @@ step(fullTests ? '全量测试' : '发版闸门测试');
 const testFiles = fullTests
   ? []
   : ['tests/test_version.js', 'tests/test_imports.js', 'tests/test_api_budget.js', 'tests/test_mcp_tools.js', 'tests/test_release_loop.js'];
+// npm / npx 在 Windows 上是 .cmd 垫片，spawnSync 不带 shell 会 ENOENT
+// （status 为 null，看起来像"测试失败"）。shell 只在 Windows 打开，
+// 其余平台保持直接 spawn，避免多一层引号解析。
+const shellOpt = process.platform === 'win32' ? { shell: true } : {};
 const t = spawnSync('npx', ['vitest', 'run', ...testFiles, '--no-file-parallelism'], {
-  cwd: ROOT, encoding: 'utf8',
+  cwd: ROOT, encoding: 'utf8', ...shellOpt,
 });
 if (t.status !== 0) {
   fail('测试未通过，发版中止。版本号改动已写在工作区，可用 git checkout 撤销。');
-  console.log((t.stdout || '').split('\n').slice(-25).join('\n'));
+  if (t.error) console.log(`    启动失败：${t.error.message}`);
+  console.log((t.stdout || t.stderr || '').split('\n').slice(-25).join('\n'));
   process.exit(1);
 }
 ok('测试通过');
@@ -164,7 +207,9 @@ mark('tag');
 step('推送到 GitHub');
 try {
   git('push', 'origin', 'main');
-  git('push', 'origin', 'dev');
+  // 本地没有 dev 分支时不推：`git push origin dev` 会因 refspec 不存在直接失败，
+  // 并把紧随其后的 tag 推送一起带进 catch —— 表现为"tag 明明在本地，远端却没有"。
+  if (gitOut('branch', '--list', 'dev')) git('push', 'origin', 'dev');
   git('push', 'origin', `v${to}`);
   ok('main / dev / tag 已推送');
   mark('git push');
@@ -234,16 +279,39 @@ step('打包桌面 App');
   // failed"，且没有栈）。打包本身不联网、不碰沙箱，直接摘掉这个预加载。
   const buildEnv = { ...process.env };
   delete buildEnv.NODE_OPTIONS;
-  const b = spawnSync(process.execPath, ['scripts/build_dmg.cjs'], {
+  // 每个平台打自己的产物：macOS 出 dmg，Windows 出便携目录 + NSIS 安装器。
+  // Linux 暂未接入发版链路（build 脚本还不存在），显式说明而不是假装成功。
+  const build = (script) => spawnSync(process.execPath, [script], {
     cwd: ROOT, encoding: 'utf8', env: buildEnv,
   });
-  if (b.status === 0) {
-    const line = (b.stdout || '').split('\n').filter((l) => /dmg:|size:/.test(l)).join(' ');
-    ok('打包完成：' + line.trim());
-    mark('打包');
+  let assetPath = null;   // 要挂到 GitHub Release 的那个文件
+  if (process.platform === 'darwin') {
+    const b = build('scripts/build_dmg.cjs');
+    if (b.status === 0) {
+      const line = (b.stdout || '').split('\n').filter((l) => /dmg:|size:/.test(l)).join(' ');
+      ok('打包完成：' + line.trim());
+      mark('打包');
+    } else {
+      fail('打包失败：' + (b.stdout || b.stderr || '').split('\n').filter(Boolean).slice(-4).join(' | '));
+      warn('补救：修好后执行  node scripts/build_dmg.cjs  （npm 尚未发布，可继续发）');
+    }
+    const dmg = path.join(ROOT, 'dist', `AI-Browser-${to}-arm64.dmg`);
+    if (fs.existsSync(dmg)) assetPath = dmg;
+  } else if (process.platform === 'win32') {
+    const b = build('scripts/build_win.cjs');
+    const i = b.status === 0 ? build('scripts/build_installer.cjs') : { status: 1 };
+    if (b.status === 0 && i.status === 0) {
+      ok('打包完成：便携目录 + NSIS 安装器');
+      mark('打包');
+    } else {
+      fail('打包失败：' + `${(b.stdout || b.stderr || '')}\n${(i.stdout || i.stderr || '')}`
+        .split('\n').filter(Boolean).slice(-4).join(' | '));
+      warn('补救：修好后执行  node scripts/build_win.cjs && node scripts/build_installer.cjs');
+    }
+    const setup = path.join(ROOT, 'dist', 'installer', `AI-Browser-${to}-win32-x64-Setup.exe`);
+    if (fs.existsSync(setup)) assetPath = setup;
   } else {
-    fail('打包失败：' + (b.stdout || b.stderr || '').split('\n').filter(Boolean).slice(-4).join(' | '));
-    warn('补救：修好后执行  node scripts/build_dmg.cjs  （npm 尚未发布，可继续发）');
+    warn(`未知平台 ${process.platform}，跳过打包（发版链路目前只接了 macOS / Windows）`);
   }
 
   // 产物与源码逐字节比对 + 版本一致性。这一步就是"防止再出现 App 落后
@@ -260,31 +328,38 @@ step('打包桌面 App');
     process.exit(1);
   }
 
-  // 把 dmg 挂到 Release 上 —— 否则 /releases 页面只有一段 changelog，用户还得
+  // 把产物挂到 Release 上 —— 否则 /releases 页面只有一段 changelog，用户还得
   // 自己去找 App。上传放在校验之后：不一致的产物绝对不能对外发。
-  const dmg = path.join(ROOT, 'dist', `AI-Browser-${to}-arm64.dmg`);
-  if (releaseOk && fs.existsSync(dmg)) {
-    const up = spawnSync('gh', ['release', 'upload', `v${to}`, dmg, '--clobber'], {
+  if (!assetPath) {
+    warn('没有可上传的产物，跳过 release asset');
+  } else if (!releaseOk) {
+    warn(`Release 未创建，跳过上传（产物在 ${path.relative(ROOT, assetPath)}）`);
+  } else {
+    const up = spawnSync('gh', ['release', 'upload', `v${to}`, assetPath, '--clobber'], {
       cwd: ROOT, encoding: 'utf8',
     });
     if (up.status === 0) {
-      ok(`dmg 已挂到 Release（${(fs.statSync(dmg).size / 1024 / 1024).toFixed(1)} MB）`);
+      ok(`${path.basename(assetPath)} 已挂到 Release（${(fs.statSync(assetPath).size / 1024 / 1024).toFixed(1)} MB）`);
       mark('release asset');
     } else {
-      fail('dmg 上传失败：' + `${up.stdout || ''}${up.stderr || ''}`.trim().split('\n').slice(-2).join(' | '));
-      warn(`补救：gh release upload v${to} ${dmg} --clobber`);
+      fail('产物上传失败：' + `${up.stdout || ''}${up.stderr || ''}`.trim().split('\n').slice(-2).join(' | '));
+      warn(`补救：gh release upload v${to} ${assetPath} --clobber`);
     }
-  } else if (!fs.existsSync(dmg)) {
-    warn('dmg 不存在，跳过上传');
   }
 }
 
 // ---- 6. npm ---------------------------------------------------------------
 step('发布到 npm');
-const npm = spawnSync('npm', ['publish'], { cwd: ROOT, encoding: 'utf8' });
+const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).name;
+// npm 在 Windows 上是 .cmd 垫片，同样需要 shell（见发版闸门测试处的说明）。
+const npm = spawnSync('npm', ['publish'], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
 if (npm.status === 0) {
   ok(`@glittering0717/ai-browser@${to} 已发布`);
   mark('npm publish');
+  // 在这里把传播延迟等完（见 waitForNpmVersion 注释），别让下一步去撞 404。
+  const w = waitForNpmVersion(PKG_NAME, to);
+  if (w.ok) ok(`npm registry 已索引 v${to}（等了 ${w.waited}s）`);
+  else warn(`npm registry ${w.waited}s 仍未见 v${to}（${w.lastCode}），下一步的 registry 注册可能失败`);
 } else {
   const out = `${npm.stdout || ''}${npm.stderr || ''}`;
   // 三层认证失败的表现各不相同，逐条给可执行的下一步（2026-10-23 一天踩完）：
@@ -309,76 +384,80 @@ if (npm.status === 0) {
 
 // ---- 6. MCP registry ------------------------------------------------------
 step('发布到 MCP registry');
-const publisher = ['mcp-publisher', '/tmp/mcp-pub/mcp-publisher', '/opt/homebrew/bin/mcp-publisher']
-  .find((p) => { try { return fs.existsSync(p) || execFileSync('which', [p]).length > 0; } catch { return false; } });
+// which 在 Windows 上不存在，用 where；候选名也补上 .exe，否则装了也判成"没装"。
+const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+const publisher = ['mcp-publisher', 'mcp-publisher.exe', '/tmp/mcp-pub/mcp-publisher', '/opt/homebrew/bin/mcp-publisher']
+  .find((p) => { try { return fs.existsSync(p) || execFileSync(whichCmd, [p]).length > 0; } catch { return false; } });
 if (!publisher) {
   warn('未找到 mcp-publisher，跳过。安装：gh release download --repo modelcontextprotocol/registry \\');
   console.log('      --pattern "mcp-publisher_darwin_arm64.tar.gz" && tar xzf ...');
 } else {
+  const doPublish = () => spawnSync(publisher, ['publish'], { cwd: ROOT, encoding: 'utf8' });
+  const readOut = (r) => `${r.stdout || ''}${r.stderr || ''}`;
+
   // registry 的登录态是一枚短期 JWT（几小时就过期）。过期表现是 401
   // "token has invalid claims: token is expired" —— 不是"没登录"，
-  // 所以 `login` 会直接成功但不会有人去重跑它。这里自动续一次：
-  // MCP_GITHUB_TOKEN 让 login 走非交互路径（device flow 在无 TTY 时会静默卡住）。
-  const doPublish = () => spawnSync(publisher, ['publish'], { cwd: ROOT, encoding: 'utf8' });
-  let pub = doPublish();
-  let pubOut = `${pub.stdout || ''}${pub.stderr || ''}`;
-  if (pub.status !== 0 && /expired|invalid or expired|status 401/i.test(pubOut)) {
-    warn('registry 登录已过期，自动续期一次…');
-    const relogin = spawnSync(publisher, ['login', 'github'], {
-      cwd: ROOT,
-      encoding: 'utf8',
-      env: { ...process.env, MCP_GITHUB_TOKEN: ghToken() },
-    });
-    const reloginOut = `${relogin.stdout || ''}${relogin.stderr || ''}`;
-    if (relogin.status === 0 && /logged in/i.test(reloginOut)) {
-      ok('已重新登录');
-      pub = doPublish();
-      pubOut = `${pub.stdout || ''}${pub.stderr || ''}`;
-    } else {
-      warn('自动续期失败（需要 gh CLI 已登录）：' + reloginOut.trim().split('\n').pop());
+  // 所以 `login` 会直接成功、但没人会想到去重跑 publish。
+  // MCP_GITHUB_TOKEN 让 login 走非交互路径（device flow 在无 TTY 时静默卡住）。
+  // 整段只续一次：第二次还 401 说明是令牌本身无效，不是过期，多试无益。
+  let relogged = false;
+  const publishOnce = () => {
+    let r = doPublish();
+    let out = readOut(r);
+    if (r.status !== 0 && /expired|invalid or expired|status 401/i.test(out) && !relogged) {
+      relogged = true;
+      warn('registry 登录已过期，自动续期一次…');
+      const relogin = spawnSync(publisher, ['login', 'github'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        env: { ...process.env, MCP_GITHUB_TOKEN: ghToken() },
+      });
+      if (relogin.status === 0 && /logged in/i.test(readOut(relogin))) {
+        ok('已重新登录');
+        r = doPublish();
+        out = readOut(r);
+      } else {
+        warn('自动续期失败（需要 gh CLI 已登录）：' + readOut(relogin).trim().split('\n').pop());
+      }
     }
+    return { r, out };
+  };
+  const published = ({ r, out }) => r.status === 0 && /successfully published/i.test(out);
+  const notFound = ({ out }) => /was not found|status: 404/i.test(out);
+
+  let res = publishOnce();
+
+  // 404 = registry 去 npm 校验时仍看不到这个版本。上面 npm 段已经等到可见，
+  // 这里再最多补 3 轮，每轮先确认 npm 索引（避免在没同步时空转）。
+  for (let i = 1; i <= 3 && !published(res) && notFound(res); i++) {
+    warn(`mcp-publisher 仍看不到 v${to}，第 ${i}/3 轮：先确认 npm 索引…`);
+    const w = waitForNpmVersion(PKG_NAME, to, 120000);
+    if (!w.ok) warn(`npm 索引侧仍未见 v${to}（${w.lastCode}）`);
+    res = publishOnce();
   }
-  if (pub.status === 0 && /successfully published/i.test(pubOut)) {
+
+  if (published(res)) {
     ok('MCP registry 已发布');
     mark('mcp registry');
-  } else if (pub.status !== 0 && /was not found \(status: 404\)/i.test(pubOut)) {
-    // npm 刚发完，registry 的校验端还看不到新版本 —— 这是 npm CDN 的传播
-    // 延迟（实测 1-3 分钟），不是真的没发上去。连续两次发版都在这里被打断
-    // 叫回来手工重跑，所以直接自动等待重试。
-    let ok404 = false;
-    for (let i = 1; i <= 4; i++) {
-      warn(`registry 还没看到 npm 上的 v${to}（传播延迟），45s 后重试 ${i}/4…`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 45000);
-      pub = doPublish();
-      pubOut = `${pub.stdout || ''}${pub.stderr || ''}`;
-      if (pub.status === 0 && /successfully published/i.test(pubOut)) { ok404 = true; break; }
-      // 错误形态变了（不再是传播延迟）就交回统一处理，别空转
-      if (!/was not found \(status: 404\)/i.test(pubOut)) break;
-    }
-    if (ok404) { ok('MCP registry 已发布'); mark('mcp registry'); }
-    else {
-      const pkgName = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).name;
-      fail('MCP registry 发布失败：' + pubOut.split('\n').filter(Boolean).slice(-6).join(' | '));
-      warn(`补救：确认 npm 上有 ${to}（npm view ${pkgName} version）后执行  mcp-publisher publish`);
-    }
   } else {
-    fail('MCP registry 发布失败：' + pubOut.split('\n').filter(Boolean).slice(-6).join(' | '));
-    if (/auth|login|token|unauthor/i.test(pubOut)) {
+    fail('MCP registry 发布失败：' + res.out.split('\n').filter(Boolean).slice(-6).join(' | '));
+    if (/auth|login|token|unauthor/i.test(res.out)) {
       warn('需要先登录一次：mcp-publisher login github（device flow，点一下浏览器）');
     }
-    warn('补救：登录后执行  mcp-publisher publish');
+    warn(
+      `补救：确认 npm 已索引（curl -s -o /dev/null -w '%{http_code}' ` +
+        `https://registry.npmjs.org/${PKG_NAME.replace('/', '%2F')}/${to}）后执行  mcp-publisher publish`
+    );
   }
 }
 
-// ---- 7. 装到本机 /Applications ---------------------------------------------
+// ---- 7. 装到本机（macOS: /Applications，Windows: %LOCALAPPDATA%）------------
 // 这是"用户真正会打开的那个副本"。不做这一步，前面所有步骤再绿，桌面上
 // 跑的可能还是几个版本前的包（2026-10-24 事故）。
-step('安装到 /Applications');
-if (process.platform !== 'darwin') {
-  warn('非 macOS，跳过（dmg 在 dist/）');
-} else if (args.includes('--no-install')) {
-  warn('--no-install：跳过安装，dist/ 里的 dmg 已就绪');
-} else {
+step('安装到本机');
+if (args.includes('--no-install')) {
+  warn('--no-install：跳过安装，dist/ 里的产物已就绪');
+} else if (process.platform === 'darwin') {
   const ins = spawnSync(process.execPath, ['scripts/install_app.cjs'], {
     cwd: ROOT, encoding: 'utf8',
   });
@@ -390,17 +469,59 @@ if (process.platform !== 'darwin') {
     fail('安装失败：' + insOut.split('\n').filter(Boolean).slice(-3).join(' | '));
     warn('补救：node scripts/install_app.cjs  或手工拖 dist 里的 dmg');
   }
+} else if (process.platform === 'win32') {
+  const setup = path.join(ROOT, 'dist', 'installer', `AI-Browser-${to}-win32-x64-Setup.exe`);
+  if (!fs.existsSync(setup)) {
+    warn(`安装器不存在，跳过安装：${path.relative(ROOT, setup)}`);
+  } else {
+    // /S 静默覆盖安装，与用户双击安装同一套 NSIS 逻辑；用户数据在
+    // %APPDATA%\ai-browser，不动登录态。
+    const ins = spawnSync(setup, ['/S'], { cwd: ROOT, timeout: 180000 });
+    if (ins.status === 0) {
+      ok(`已安装：${path.join(process.env.LOCALAPPDATA || '%LOCALAPPDATA%', 'Programs', 'AI Browser')}`);
+      mark('安装');
+    } else {
+      fail(`安装失败（Setup.exe 退出码 ${ins.status}）`);
+      warn(`补救：手工运行 ${setup}`);
+    }
+  }
+} else {
+  warn(`未知平台 ${process.platform}，跳过安装`);
+}
+
+// ---- 7.5 同步技能副本 ------------------------------------------------------
+// 装完 App 不等于"agent 也用上新版"：agent 读的是 ~/.workbuddy/skills 这些
+// 副本，而这个副本只有 `skill install` 才会刷。发版不刷 = 用户以为更新了，
+// agent 还按几个版本前的说明干活（2026-11-29 实测：三个客户端 9 个副本全停在
+// 2.5.9，仓库已经是 2.6.2）。技能里的操作指引一改，这条链就断在这儿。
+step('同步技能副本到各 agent 客户端');
+if (args.includes('--no-install')) {
+  warn('--no-install：跳过技能同步');
+} else {
+  const sk = spawnSync(process.execPath, ['scripts/skill.cjs', 'install'], {
+    cwd: ROOT, encoding: 'utf8',
+  });
+  const skOut = `${sk.stdout || ''}${sk.stderr || ''}`;
+  if (sk.status === 0) {
+    const m = skOut.match(/更新了\s*(\d+)\s*个技能/);
+    ok(m ? `已同步 ${m[1]} 个技能副本` : '技能副本本来就是最新的');
+    mark('技能同步');
+  } else {
+    warn('技能同步失败（不影响产物；用户可运行 ai-browser skill install）：'
+      + skOut.split('\n').filter(Boolean).slice(-2).join(' | '));
+  }
 }
 
 // ---- 8. 验收"装好的那个 App" ----------------------------------------------
 // 前面每一步验的都是"仓库里的东西"：测试跑 dev 树、verify_build 比 asar 里的
-// 字节。但用户双击的是 /Applications 里那个包，**没有人跑过它**。
+// 字节。但用户双击的是安装后的那个包，**没有人跑过它**。
 // 2026-10-24 两次事故（App 落后 4 个版本 / 对话框修复只在 dev 生效）都出在这一层。
-// 现在装完立刻用 e2e/shipped_ws.cjs 直接 spawn 这个包，跑对话框和多标签关键路径。
+// macOS 用 e2e/shipped_ws.cjs 跑对话框与多标签关键路径；Windows 目前做启动 +
+// WS 自检的冒烟（shipped_ws 依赖 .app 结构与 PlistBuddy，尚未跨平台）。
 step('验收已安装的 App（在打包产物上跑，不是 dev 树）');
-if (process.platform !== 'darwin' || args.includes('--no-install')) {
-  warn('跳过（非 macOS 或 --no-install）');
-} else {
+if (args.includes('--no-install')) {
+  warn('--no-install：跳过产物验收');
+} else if (process.platform === 'darwin') {
   const vEnv = { ...process.env, AI_BROWSER_PORT: '9233' };
   delete vEnv.ELECTRON_RUN_AS_NODE;
   delete vEnv.NODE_OPTIONS;
@@ -417,6 +538,50 @@ if (process.platform !== 'darwin' || args.includes('--no-install')) {
     console.log((vrOut.split('\n').filter((l) => /FAIL \||ERR|失败明细/.test(l)).slice(0, 12)).map((l) => '    ' + l).join('\n'));
     warn('补救：npm run verify:app  （默认验 /Applications/AI Browser.app，可用 AIB_APP= 指定）');
   }
+} else if (process.platform === 'win32') {
+  const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'AI Browser', 'AI Browser.exe');
+  if (!fs.existsSync(exe)) {
+    fail(`找不到已安装的 App：${exe}`);
+    warn(`补救：手工运行 dist/installer/AI-Browser-${to}-win32-x64-Setup.exe 后再验收`);
+  } else {
+    const smokePort = '9242';
+    const smokeEnv = {
+      ...process.env,
+      AI_BROWSER_START_HIDDEN: '1',
+      AI_BROWSER_PORT: smokePort,
+      AI_BROWSER_USER_DATA: path.join(process.env.TEMP || '.', 'ai-browser-release-smoke'),
+    };
+    delete smokeEnv.ELECTRON_RUN_AS_NODE;
+    delete smokeEnv.NODE_OPTIONS;
+    const child = spawn(exe, [], { stdio: 'ignore', env: smokeEnv });
+    let info = null;
+    try {
+      for (let i = 0; i < 15 && !info; i++) {
+        sleepSync(1000);
+        // status 不会自动拉起浏览器（见 cli_call.cjs），探到的 pid 一定是上面那个子进程。
+        const r = spawnSync(process.execPath, ['bin/ai-browser.cjs', 'status', '--port', smokePort], {
+          cwd: ROOT, encoding: 'utf8', env: smokeEnv,
+        });
+        try {
+          const o = JSON.parse((r.stdout || '').trim());
+          if (o && o.running && o.pid) info = o;
+        } catch (_) { /* 还没起来 */ }
+      }
+    } finally {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { encoding: 'utf8' });
+      // 进程刚被杀时 profile 可能还被句柄占用；清理失败不影响结论。
+      try { fs.rmSync(smokeEnv.AI_BROWSER_USER_DATA, { recursive: true, force: true }); } catch (_) {}
+    }
+    if (info) {
+      ok(`已安装的 App 启动并响应 WS（pid=${info.pid}，${info.tabs ? info.tabs.length : 0} 个标签）`);
+      mark('产物验收');
+    } else {
+      fail('已安装的 App 启动后 15s 内 WS 无响应');
+      warn(`补救：手工启动 ${exe}，检查是否闪退；或核对安装目录版本`);
+    }
+  }
+} else {
+  warn(`未知平台 ${process.platform}，跳过产物验收`);
 }
 
 // ---- 摘要 -----------------------------------------------------------------

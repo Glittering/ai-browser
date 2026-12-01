@@ -11,24 +11,27 @@ semantic tree (roles / labels / values / actions, stable `data-ai-id` per elemen
 not screenshots. Input is trusted CDP keyboard/mouse events. A human can use the
 window's mouse and keyboard at any time (login, QR scan, CAPTCHA, payment).
 
-Two equivalent interfaces: **MCP stdio** (17 `browse_*` tools) and a raw WebSocket
+Two equivalent interfaces: **MCP stdio** (18 `browse_*` tools) and a raw WebSocket
 JSON-RPC API at `ws://localhost:9223` (`ui.*` methods). A CLI (`ai-browser call ui.xxx`) speaks
-the same JSON-RPC and needs **no registration at all** — see "Fastest path" below.
+the same JSON-RPC; it is an emergency fallback, **not** a substitute for MCP registration — see "Register as an MCP server" below.
 
 ## Requirements
 
 - Node.js **≥ 18**
-- A desktop session (GUI app): macOS or Linux. Windows is experimental/untested.
+- A desktop session (GUI app): macOS, Linux, or Windows (x64). Windows has a packaged NSIS
+  installer (README "Option A2"); that packaged app has been installed, launched and uninstalled
+  on Windows 10 x64. Linux has no package — install from npm.
 - ~110 MB download for the Electron engine (prepared on first launch / `npm install`, from GitHub
   releases); it expands to ~245 MB on disk. Do not judge the install by the download size alone.
 
-> **Installation priority.** The prebuilt macOS `.dmg` (README "Option A") is the recommended
-> install for humans: one file, no Node.js, no dependency tree. The npx path below is for agents
-> and for machines that already have Node — it is also how the MCP server gets registered, so it
-> stays necessary even when the packaged app is installed. The two cooperate: if the packaged app
-> is already running, the MCP server reuses it on port 9223 instead of downloading a second
-> Electron. Source install is the fallback — only when no package fits, the package misbehaves,
-> or the code itself needs changes; it pulls ~276 MB of dependencies plus the engine.
+> **Installation priority.** The prebuilt macOS `.dmg` (README "Option A") and the Windows
+> `Setup.exe` (README "Option A2") are the recommended installs for humans: one file, no Node.js,
+> no dependency tree. On Linux — and for agents — use the npx path below; it is also how the MCP
+> server gets registered, so it stays necessary even when the packaged app is installed. The two
+> cooperate: if the packaged app is already running, the MCP server reuses it on port 9223 instead
+> of downloading a second Electron. Source install is the fallback — only when no package fits,
+> the package misbehaves, or the code itself needs changes; it pulls ~276 MB of dependencies plus
+> the engine.
 
 ## Install
 
@@ -66,11 +69,14 @@ ls node_modules/electron/dist   # must contain Electron.app (macOS)
 Optional end-to-end check: `npx -y @glittering0717/ai-browser start` (or `npm start` from source) opens
 a 1280×800 window and logs `AI Browser WS server listening on ws://localhost:9223`.
 
-## Fastest path — works with zero registration
+## Fastest path — after MCP is registered
 
-If you just need to drive the browser now, skip the MCP section entirely. The CLI reaches the
-same engine, and **starts the browser itself if it is not running** (idempotent; no separate
-`start` step):
+**Register the MCP server first (next section) and start a new session.** Without it the
+agent has no `browse_*` tools and will fall back to generic computer-use, which changes values
+through the OS accessibility layer and makes saves post the OLD value. The CLI below reaches the
+same engine and is useful as an emergency path, but it is not a substitute for registration:
+it still requires you to configure MCP for the agent to run normally. It also starts the browser
+itself if needed (idempotent; no separate `start` step):
 
 ```bash
 npm i -g @glittering0717/ai-browser     # or: npm link  (from a source checkout)
@@ -89,6 +95,14 @@ completed, `browse_*` simply does not exist in the tool list, and the symptom is
 misconfigured. The CLI has none of those gates: it only needs the command to run.
 
 ## Register as an MCP server
+
+**Mandatory for every agent that will drive the browser.** Without this registration the
+agent has no `browse_*` tools and will fall back to generic computer-use: it changes values
+through the OS accessibility layer, so no JS event reaches the page and a save posts the old
+value. Register it, then **start a new session** — tool lists are fixed at session start.
+If the client does not inherit a shell PATH, use an absolute `command` (e.g.
+`/opt/homebrew/bin/npx`). Verify by asking the agent to list browser tools: it should see
+18 `browse_*` tools including `browse_fill`.
 
 Add this to the client config (Claude Desktop config, `~/.cursor/mcp.json`, project `.mcp.json`,
 Cline, etc.):
@@ -117,10 +131,11 @@ From-source alternative: `"command": "node"` with the absolute path to
 > is not mounted", correctly diagnosing a missing config entry while the real trap was that
 > nothing had been registered at all — see the `ai-browser` entry in the client's `mcp.json`.
 >
-> **No MCP at all?** The CLI speaks the same JSON-RPC and needs no registration:
+> **Emergency only (MCP still must be registered):** the CLI speaks the same JSON-RPC without registration:
 > `ai-browser status`, `ai-browser call ui.navigate '{"url":"..."}'`. Installing the package
 > globally (`npm i -g @glittering0717/ai-browser`) puts that binary on PATH; from a source
-> checkout, `npm link` does the same.
+> checkout, `npm link` does the same. But the agent still needs MCP registered —
+> the CLI is only a bridge for a session that has not picked up the new config yet.
 
 Do **not** launch the browser yourself first: on the first `browse_*` call the MCP server probes
 port 9223, spawns Electron detached if nothing is listening, and waits up to 30 s (the very first
@@ -128,7 +143,7 @@ call can take longer if the engine download hasn't happened yet — the progress
 A long-lived shared window is also fine — run the `start` command manually; a second launch only
 focuses the existing window (single instance lock).
 
-## The 17 tools
+## The 18 tools
 
 - `browse_navigate` — load a URL in your tab or the given tab.
 - `browse_get_tree` — semantic tree + context (modals, toasts, required-field
@@ -143,6 +158,9 @@ focuses the existing window (single instance lock).
   page before touching it again" — a blind retry can submit twice. A missing
   target adds `stale_ref` + `ref_diagnosis` (`stale` → re-read the tree;
   `never_seen` → the ref itself is wrong; `present_in_tree` → iframe/shadow DOM).
+- `browse_fill` — **preferred for changing a field**: `{field, value}` finds the
+  field by visible label, types with real keys, blurs, reads back; receipt has `matched`.
+  Does not click Save.
 - `browse_diff` — `snapshot` a baseline, then `diff`; returns an explicit
   `verdict: "changed" | "unchanged"` with before/after JSON paths. Wrap every
   write with this — a success return is not evidence the write worked.
@@ -165,10 +183,9 @@ focuses the existing window (single instance lock).
   `switch` = default; add `show:true`; `new` never steals the view unless `show:true`.
 - `browse_quit` — shut the whole browser down and release the process.
 
-**Which door should you use?** Prefer the **CLI** unless the tool list already contains
-`browse_*`. MCP is a nicer interface (schemas are self-describing) but it is not under your
-control; the CLI is. Both hit one implementation (`page_manager`) — there is no capability that
-only exists over MCP.
+**Which door should you use?** Register MCP first and use the `browse_*` tools — that is the
+supported path for every agent. The CLI hits the same `page_manager` and is an emergency
+fallback when the MCP tools are genuinely unavailable, not a reason to skip registration.
 
 ```bash
 ai-browser status                                   # is it running? pid / port / tabs
@@ -201,11 +218,14 @@ notifications. Use `browse_network` for pull-based inspection.
 ## Human hand-off
 
 When blocked by login, SSO, QR code, slider/image CAPTCHA, SMS/email code, or
-payment confirmation: stop, ask the user in chat to do it in the visible browser
-window and reply "done", wait for that reply, then re-read with
-`browse_get_tree` and continue. Never fabricate credentials or retry clicks that
-cannot succeed. Logins persist in the `persist:ai-browser` session partition
-(on disk under `~/.ai-browser`), so intervention is usually needed once per site.
+payment confirmation: stop and ask the user **in your own reply** (plain text —
+there is no `chat`/`message` tool here, and no side-conversation feature) to do
+it in the visible browser window and reply "done", wait for that reply, then
+re-read with `browse_get_tree` and continue. Never fabricate credentials or retry
+clicks that cannot succeed. Logins persist in the `persist:ai-browser` session
+partition (on disk under `~/.ai-browser`), so intervention is usually needed once
+per site. While the user is typing or scanning, do **not** call `browse_quit` —
+it closes the window and takes any half-finished work with it.
 
 ## Troubleshooting (common cases)
 

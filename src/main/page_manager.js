@@ -1,11 +1,14 @@
 // main/page_manager.js — Multi-tab page lifecycle manager v2
 // One Electron process, one WS server, multiple tabs.
 // Agent routes via tab ID. Tab 0 is default.
-import { ipcMain, BrowserView, nativeImage, webContents } from 'electron';
+import { ipcMain, nativeImage, webContents, app } from 'electron';
+import { createView, attach, detach, raise, isAttached } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from '../shared/config.js';
+import identityUtil from '../shared/browser_identity.cjs';
+import acceptCh from '../shared/accept_ch.cjs';
 import axExtractor from './axExtractor.js';
 import { NetworkMonitor, MAX_POST_DATA_SIZE } from './network_monitor.js';
 import { CanvasMonitor, isCanvasHookEnabled } from './canvas_monitor.js';
@@ -15,6 +18,8 @@ import { WINDOW_OPEN_SHIM_SOURCE } from './window_open_shim_source.js';
 import { pickOpenedTab, openedTabGraceMs } from '../shared/opened_tab.js';
 // 动作回执自带的"页面到底动没动"三态，以及 ref 过期诊断（两个纯函数模块）。
 import { withEffectState, isTargetMiss as isTargetMissError } from '../shared/effect_state.js';
+// 语义级 fill：按字段名定位 + 三步编排（纯逻辑，依赖注入，可真执行单测）。
+import fillEngine from '../shared/fill.cjs';
 // 前后快照探针：动作返回 success 只证明"命令发出去了"，不证明"页面接住了"。
 // 后者必须由掌握渲染进程的一侧给出（见 shared/page_probe.js 顶部事故说明）。
 import pageProbe from '../shared/page_probe.js';
@@ -32,6 +37,23 @@ import { newTracker, noteTree, diagnoseMissingRef } from '../shared/ref_epoch.js
 // "这一页到底画出来没有"的判定口径（纯函数）。此前没有任何检测覆盖"加载成功但
 // 屏幕纯白"这一类 —— 见 shared/blank_page.cjs 顶部（2026-10-25 用户报百度白屏）。
 import blankPage from '../shared/blank_page.cjs';
+// "这个视图还能不能碰"的唯一判定口径（纯函数）。webContents 在
+// close/destroy 后会变 undefined，裸写 .isDestroyed() 会击穿主进程 ——
+// 见 shared/view_liveness.cjs 顶部（2026-10-30 白屏事故的 22 次崩溃）。
+// .cjs 用默认导入（全项目约定，且 tests/test_imports.js 的静态分析只认 ESM export）。
+import viewLiveness from '../shared/view_liveness.cjs';
+import ipcGuard from '../shared/ipc_guard.cjs';
+import treeFocus from '../shared/tree_focus.cjs';
+import uploadGuard from '../shared/upload_guard.cjs';
+import evalRoute from '../shared/eval_route.cjs';
+const { isAlive, liveness } = viewLiveness;
+const { acceptResult, eventFromTab } = ipcGuard;
+// "关掉一个 tab 时哪些 per-tab 容器必须跟着消失"的唯一清单（纯函数）。
+// 为什么是表而不是逐行 delete：这类清理历史上漏过两轮（Bug 5 补了 4 个字段，
+// 2026-10-30 评估又查出 3 个漏网）。清单数据化 + 完整性闸门单测之后，
+// "新增一个 per-tab Map 忘了清"会变成构建失败而不是半年后的一次泄漏。
+// 见 shared/tab_state.cjs 顶部与 docs/AUDIT-2026-10-30.md P1-2。
+import tabState from '../shared/tab_state.cjs';
 import { diffValues, previewOf, safeByteLength, DEFAULT_SNAPSHOT_JS, DIFF_MAX_ENTRIES, evictOldest } from './snapshot_diff.js';
 import { withDeadline, actionDeadlineMs } from '../shared/deadline.js';
 import { DownloadMonitor } from './download_monitor.js';
@@ -45,12 +67,20 @@ import tabRoute, { shouldShowChildTab } from '../shared/tab_route.cjs';
 import tabGroup from '../shared/tab_group.cjs';
 import placeholder from '../shared/placeholder.cjs';
 import { probeCapabilities } from './capability_probe.js';
+import { buildAppModelSource, summarize as summarizeAppModel } from './app_model_source.js';
 import valueContract from '../shared/value_contract.cjs';
 // 输入成功与否的判定口径（纯函数，独立模块便于单测）。详见文件内注释：
 // 富文本编辑器会把一个语义换行渲染成一串 \n，逐字比对会把成功的输入误判成失败。
 import { normalizeInputText, skeletalInputText } from '../shared/input_verify.js';
 // 截图参数规范化（纯函数）：坏参数在入口就给可读错误，不拖到 CDP 层。
 import screenshotOpts from '../shared/screenshot_opts.cjs';
+// window.open 的窗口特性 → 视图几何（纯函数）：站点请求的 420×520 浮层不该长成整号标签页。
+import popupGeometry from '../shared/popup_geometry.cjs';
+// 谁的声音能出喇叭（纯函数）：音频没有 z 序，agent 在后台开的页会一路响到人看不见它。
+import tabAudio from '../shared/tab_audio.cjs';
+// 这一页收不收得到 CDP 受信输入（纯函数）：hidden 文档会被 Chromium 直接丢弃模拟输入，
+// 而回执过去照样写 success:true。判据见文件顶部那段实测。
+import inputRouting from '../shared/input_routing.cjs';
 // 跨进程子帧（OOPIF）判定与自动路由回执（纯函数）：默认读法检测到不可读
 // 子帧时自己补一次 AX 读取，调用方无需知道 ax:true 的存在。
 import frameProbe from '../shared/frame_probe.cjs';
@@ -65,7 +95,7 @@ import docCoverage from '../shared/doc_coverage.js';
 import refGuard from '../shared/ref_guard.cjs';
 // 错误日志：导航失败（界面会显示错误页）必须落盘 —— load_failed 只是内存里的
 // 一次广播，进程一退出就再也查不到"哪个 tab、哪个网址、什么错误码"。
-import { recordError } from './error_log.js';
+import { recordError, flightBegin, flightEnd } from './error_log.js';
 // navigate 的完成信号（commit | domcontentloaded | load）：默认不再是 load ——
 // SPA 永不 fire load，把它当完成信号等于把"页面可用"报成"超时"。
 import navWait from '../shared/nav_wait.cjs';
@@ -99,7 +129,8 @@ const findRefExpr = findRefUtil.findRefExpr;
 const findDescExpr = findRefUtil.findDescExpr;
 
 
-// canvas 绘制调用记录：默认开。关闭开关 AI_BROWSER_CANVAS_HOOK=0。
+// canvas 绘制调用记录：**默认关闭**（它替换页面可见的原生 getContext）。
+// 开启方式见 canvas_monitor.isCanvasHookEnabled；单页临时开启用 ui.canvas_configure。
 const CANVAS_BRIDGE_KEY = '__aiCanvasBridge';
 
 // 网络抓包默认开：只在有订阅时才启用会导致首屏/导航阶段的请求全丢（POST body、
@@ -110,6 +141,24 @@ const NETWORK_CAPTURE_DEFAULT = !(process.env.AI_BROWSER_NETWORK_CAPTURE === '0'
 // 该 tab 没有垫片），页面绝不能因为垫片安装慢而永久空白。
 // 实测正常路径约 120–300ms（about:blank 的 did-finish-load + 两次 CDP 命令）。
 const WINDOW_OPEN_NAV_WAIT_MS = 2000;
+
+// 风控墙的 URL 形状（验证码 / 反爬拦截 / "网络环境异常"）。命中就把**现场**记下来。
+// 为什么要有这个：2026-11-06 用四种姿势在百度上都没能复现用户报的"经常弹验证码"
+// （深链 4 发、表单键入 3 发、空 profile、真实 profile 各 1 发，全 0）。没有那一发
+// 就没法谈判据 —— 那就让它自己把现场留下，别再猜。
+const CAPTCHA_WALL_RE = /wappass\.baidu\.com|antispider|\/captcha|captcha\.|verify\.baidu\.com|\/sorry\/|challenge-platform/i;
+// 我们自己加载的错误页（file://…/renderer/error_page.html?url=…&code=…）。
+// 它只是展示层的临时文档，不该被当成"一个可返回的页面"。
+const ERROR_PAGE_RE = /\/renderer\/error_page\.html/;
+
+// 一个组"没人用"多久之后可以被另一个进程收养（见 ensureGroup）。
+//
+// 为什么需要这段时间：WS 断线重连是毫秒级的，但重连用的是**同一个 key**，
+// 走的是直接命中那条路，压根不需要收养。这里防的是另一种情况 ——
+// A 的进程刚死、B 的进程恰好在同一瞬间起来，别让 B 把 A 的组（连同页）抢走。
+// 200ms 足够覆盖"同一个连接断开又连上"，又短于任何进程冷启动（node 起一个
+// MCP server 要 300ms+），所以不会挡住真正的"我回来了"。
+const GROUP_ADOPT_IDLE_MS = 200;
 
 // 具名按键 → CDP Input.dispatchKeyEvent 参数。agent 用自然名字（'Delete'、
 // 'Escape'、'ArrowRight'、'a'）而不是让人去查 Windows 虚拟键码。
@@ -189,7 +238,11 @@ function keySpec(name, extraModifiers) {
 class PageManager {
   constructor(browserWindow) {
     this.window = browserWindow;
-    this.tabs = new Map();       // tabId -> BrowserView
+    // preload 的路径**必须在这里有默认值**：index.js 也会赋值（同一个路径），
+    // 但此前只有它赋值 —— 换个入口（单测、脚本、未来的新窗口）就 `undefined`，
+    // 而 `preload: undefined` 不报任何错，只表现为"页面读不到树、全超时"。
+    this._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
+    this.tabs = new Map();       // tabId -> WebContentsView
     this.activeTab = null;
     // 启动时那一个标签页。它存在的唯一用途是判断"人眼前这一页是不是还没人动过"：
     // 是的话，agent 开的第一个标签页可以直接顶上去（否则用户会盯着百度首页，
@@ -212,6 +265,9 @@ class PageManager {
     // 所有人的默认目标都变成它；B 说"点提交"，点在 A 的页面上。判据与优先级见
     // shared/tab_route.cjs（explicit > session > active > first）。
     this._sessionTab = new Map();
+    // tabId -> 正在发起的导航 URL。地址栏在加载窗口期应显示 pending URL，
+    // 而不是 wc.getURL() 返回的旧 URL（2026-11-01 修"输入 github.com 跳回 baidu"）。
+    this._pendingNavUrl = new Map();
     // ---- 标签页归属（人的一组，每个 agent 一组）----
     //
     // 为什么需要它：会话级目标解决了"动作落在哪一页"，但标签条上仍然是一锅粥 ——
@@ -219,13 +275,40 @@ class PageManager {
     // 开页面的数量，一个跑长任务的 agent 能悄悄开二十个，内存被无声吃掉。
     // 归属同时承担三件事：标签栏怎么归拢、上限算谁的、人点开 agent 的页只是"看"。
     this._tabGroup = new Map();     // tabId -> groupId
-    this._groups = new Map();       // groupId -> { id, kind, label, color, limit, createdAt }
+    this._groups = new Map();       // groupId -> { id, kind, label, color, limit, createdAt, sessions }
+    // sessionId -> groupId。连接断开时要回它所属的组里销号（见 unregisterClient）。
+    // 组是**可以被多条连接共用**的：同一个 agent 进程重连、或同时开了两个通道。
+    this._sessionGroup = new Map();
+    // groupKey（一个**进程**的身份）-> groupId。
+    // 有了它，同一个进程断线重连还能找回自己那一组；进程换了 key 就用下面的 scope 认亲。
+    this._keyToGroup = new Map();
+    // groupId -> { seq, color, label, at }：组的"身份证"缓存。
+    // 组因为没页被删掉之后，同一个身份再回来还是原来的编号和颜色 ——
+    // 否则过一会儿再看，同一个 agent 会变成 "Agent 37" → "Agent 41"，人以为多了两个组。
+    this._groupIdent = new Map();
     this._tabUsedAt = new Map();    // tabId -> 最后一次被导航/动作的时间（LRU 淘汰用）
     this._groupSeq = 0;             // 组编号（Agent 1 / Agent 2 …）
     this.evictions = [];            // 被上限挤掉的标签页（最多 20 条，ui.list_tabs 回采后清空）
     this._openedTabs = new Map();   // sourceTabId -> { id, url } (new tab opened by window.open)
     this._windowOpenTokens = new Map(); // token -> { tabId, sourceTabId } (window.open shim, preload bridge.cjs)
     this._windowOpenShimTabs = new Set(); // 已注入 window.open 垫片的 tabId
+    // tabId -> 请求来的弹窗矩形（视图坐标系，已经夹进可用区）。
+    // 有这条 = 这一页是**浮层**（站点写了 width/height），布局、几何审计、白屏自检
+    // 都要按它自己的矩形判，不能拿整号内容区当"应该占满的地方"—— 那是"弹窗被纠正成
+    // 整屏"的成因。清理走 shared/tab_state.cjs 的 PER_TAB。
+    this._popupRects = new Map();
+    // 这一页当前**被我们按住**声音的集合。用 Set 而不是 Map 是为了把"默认状态"
+    // 表示成"不在集合里"：setAudioMuted 每次都会走一遍 native audio 层，切一次标签页
+    // 给所有页各设一遍是纯浪费，而"没被按住"根本不需要记。判据在 shared/tab_audio.cjs。
+    // 清理走 shared/tab_state.cjs 的 PER_TAB。
+    this._mutedTabs = new Set();
+    // tabId -> 这一页有还没提交的内容（填了一半的表单 / 写了一半的私信）。
+    // 存在的理由：**淘汰是整页关掉**，比 Chrome 的 discard 更狠 —— discard 至少留着
+    // 表单，我们一关就全没。所以 Chrome"不许丢弃"清单里能落到本项目的几条都要落到这里。
+    // 为什么用主进程记账而不是问页面：本架构里人只能在他看得见的那一页打字，而那一页
+    // 正是 activeTab（已经排除）；剩下会留草稿的只有走 ui.act 的 agent，一条不漏。
+    // 清理走 shared/tab_state.cjs 的 PER_TAB。
+    this._tabHasDraft = new Map();
     // tabId -> Promise<void>：该 tab 的垫片**注册完成**的信号（不是"注入成功"，
     // 失败也 resolve —— 调用方要的是"可以往下走了"，不是"一切顺利"）。
     // 存在的唯一理由：window.open("") 派生的 tab 里，ai:window_open_nav 必须等
@@ -241,14 +324,17 @@ class PageManager {
     // auto, at}。回执里带上它，agent 才知道"刚才那个动作中间弹了个确认框，
     // 我替你按了确定"—— 否则它会以为点击之后什么都没发生。
     this._lastDialog = new Map();
-    // 已挂上"对话框监听"的 tab（每个 tab 一次；Page.enable 是幂等的）
+    // 已经**确认装上**对话框盯梢（Page.enable 有回执）的 tab —— 见 _armDialogWatch：
+    // 发出去 ≠ 装上了，只有回执成功才记账，否则这条 tab 永远没有第二次机会。
     this._dialogWatched = new Set();
+    // 正在补装 Page.enable 的 tab（同一时刻一条 tab 只发一次，避免导航连发时排队一堆）
+    this._dialogWatchArming = new Set();
     // tabId -> 当前**仍然打开**的对话框（manual 策略下会长期存在）
     this._openDialogs = new Map();
     this._axDiffCache = new Map();  // tabId -> lite interactive snapshot (get_tree {mode:'diff'})
-    this._repaintTimers = new Map();// tabId -> 正在排队/已调度的重绘（合并同一批导航事件）
     // 重绘计数：soft = 只 invalidate；hard = 额外 1px 微调（会重排两次，肉眼可见）。
-    // 高频路径（导航完成/窗口焦点）只许走 soft —— 这条要被回归钉住。
+    // 默认档：窗口 show/restore/focus 走 soft，导航完成/切 tab 干脆不重绘；
+    // 只有 AI_BROWSER_HOT_REPAINT=hard 才把后两者变成 hard（判据见 _hotRepaintHard）。
     this._repaintCount = 0;
     this._hardRepaintCount = 0;
     // === 白屏自检（paint audit）===
@@ -271,8 +357,18 @@ class PageManager {
     this._paintSelfReload = new Set();
     // tabId -> 上次因渲染进程崩溃而重载的时刻（见 _attachCrashRecovery 的 15s 上限）
     this._crashReloadAt = new Map();
+    // 最近几秒的渲染进程退出记录（判"是不是级联"用，见 _noteRenderDeath）。
+    // 不是 per-tab 状态：只保留一个时间窗，不按键清理，所以不进 PER_TAB。
+    this._renderDeaths = [];
+    this._cascadeTimer = null;
     this._snapshots = new Map();    // snapshotId -> { tabId, js, value, at }（ui.snapshot 存基线）
     this._snapshotSeq = 0;
+    // tabId -> 上一次主框架导航的 URL。只为"撞上验证码墙时把上一页记下来"存在：
+    // 判据必须拿这一发对差（从哪来的、前面发了什么），只记一个验证页 URL 等于没记。
+    this._lastMainUrl = new Map();
+    // tabId -> Set<url>：这个 tab 上"刚加载失败过"的地址。返回时要跳过它们，
+    // 否则会落回那条打不开的条目 → 重新请求 → 又失败（见 did-fail-load 与 back()）。
+    this._failedNav = new Map();
     this.networkMonitor = new NetworkMonitor({}, { captureEnabled: NETWORK_CAPTURE_DEFAULT });
     this.canvasMonitor = new CanvasMonitor();
     this._canvasBindings = new Map(); // bindingName -> tabId（hook 回传时据此归 tab）
@@ -329,6 +425,10 @@ class PageManager {
       });
       callback(false);
     };
+    // 同一份白名单，另一侧：站点用 `navigator.permissions.query()` 问"我现在有没有
+    // 这个权限"。返回 true 就会被读成 granted。隐私面一律 false（详见
+    // _installPermissionHandler 里那段"全 granted 自己就是指纹"）。
+    this._onPermissionCheck = (webContents, permission) => allowed(permission);
     this._installPermissionHandler();
   }
 
@@ -336,7 +436,22 @@ class PageManager {
     try {
       // 延迟到 app ready 之后由 index.js 调 installSessionHooks(session)；
       // 这里只存回调，避免在模块加载期碰 Electron session（vitest 起不来）。
-      if (this._session) this._session.setPermissionRequestHandler(this._onPermission);
+      if (this._session) {
+        this._session.setPermissionRequestHandler(this._onPermission);
+        // **必须同时装 check 这一个**（2026-11-06 实测）：只装 request 一侧时，
+        // `navigator.permissions.query()` 对**每一项**都回 "granted" —— 定位、
+        // 摄像头、麦克风、剪贴板读取全是 granted，而真 Chrome 全新 profile 全是
+        // "prompt"。没有哪个真人浏览器会预授权摄像头和麦克风，这个组合本身就是
+        // 一句"我不是正常人"（百度这类风控读它就是这一条）。
+        //
+        // Electron 不实现 Chrome 的 permission store，查询状态只能由这个布尔回调
+        // 决定：true → granted，false → denied。它给不出 "prompt" 这个中间态，
+        // 所以在"全 granted"和"没授权过的都不给"之间只能选后者 —— 后者是隐私设置
+        // 严格时的常见形状，前者在现实中不存在。
+        if (typeof this._session.setPermissionCheckHandler === 'function') {
+          this._session.setPermissionCheckHandler(this._onPermissionCheck);
+        }
+      }
     } catch (_) { /* 无 session（单测/非 Electron 环境） */ }
   }
 
@@ -350,6 +465,94 @@ class PageManager {
     // 用于二分"某站点的显示问题是不是这条钩子造成的"。
     if (process.env.AI_BROWSER_MEDIA_INLINE !== '0') this.mediaInline.install(session);
     this._installPermissionHandler();
+    this._installClientHintBridge(session);
+  }
+
+  /**
+   * 给请求补 UA-CH 头：critical 三个恒补，高熵那几个**只在服务端授权过的 origin 补**。
+   *
+   * 为什么必须在这一层补：Electron 33 的导航请求不带 sec-ch-ua*，而页面内的
+   * fetch 带 —— 同一个浏览器对同一台服务器"两种请求两套说法"，站点把它当成
+   * 指纹异常。CDP / Emulation 两条内核路径都试过（结论与实测数据见
+   * shared/browser_identity.cjs 的 uaClientHintsOf 注释），内核不发的东西
+   * 只能在请求出口补。
+   *
+   * 2026-11-05 又补了另一半：授权那一侧。本地 https 回声服务实测（tools/_oneoff/
+   * wire_product.cjs，读的是**服务器收到的头**，不是 CDP 的事件视图 —— 后者看不到
+   * webRequest 改过的头，用它量补头等于量不到）——
+   *   真 Chrome 156：文档回 Accept-CH 之后，同 origin 的 fetch 带 11 个 sec-ch-ua*；
+   *   Electron（同为 156）：只带 3 个，CDP 把 userAgentMetadata 填得再全也还是 3 个。
+   * 也就是说发高熵头的那段逻辑在 Chrome 浏览器层，Electron 里根本没有。授权语义
+   * 就照规范自己实现：响应里看见 Accept-CH / Link rel=accept-ch 就记进 origin 桶，
+   * 之后同 origin 的请求才补对应的那几个头。**没授权一个都不许多带** —— 多带和
+   * 少带一样是指纹，还把身份泄露给了没要求的站点。
+   *
+   * 三条约束：
+   *   - 只在**缺失**时补。Blink 自己会发的请求保持内核的输出，不覆盖。
+   *   - 只挂 https/wss。真 Chrome 在明文连接上也不发 critical hints，
+   *     给 http 补头反而是新的不一致。
+   *   - 值来自 config.identity.metadata，与 UA、navigator.userAgentData 同源。
+   *
+   * 关闭：AI_BROWSER_CLIENT_HINTS=0（只用于二分定位，不是常规配置）。
+   */
+  _installClientHintBridge(session) {
+    this._clientHintBridge = false;
+    this._clientHintAdded = 0;
+    this._acceptChGrants = acceptCh.createGrantStore(512);
+    if (!identityUtil.isEnabledByDefault(process.env.AI_BROWSER_CLIENT_HINTS)) return false;
+    if (!session || typeof session.webRequest?.onBeforeSendHeaders !== 'function') return false;
+    const critical = identityUtil.uaClientHintsOf(config.identity.metadata);
+    const highEntropy = identityUtil.highEntropyClientHintsOf(config.identity.metadata);
+    const filter = { urls: ['https://*/*', 'wss://*/*'] };
+    try {
+      // onResponseStarted 而不是 onHeadersReceived：后者已经被 media_inline 占着
+      // （Electron 的 webRequest 每种回调一个 session 只能挂一个监听，挂第二个会顶掉
+      // 前一个 —— 在这儿再挂一次就把"去 cookie 化媒体内联"那套悄悄废了）。
+      if (typeof session.webRequest.onResponseStarted === 'function') {
+        // ⚠️ 这一类"只观察不改"的监听（onResponseStarted / onCompleted / onSendHeaders）
+        // Electron **只传 details，不传 callback** —— 照 onBeforeSendHeaders 的样子写
+        // `callback({})` 就是每个响应抛一次 `TypeError: callback is not a function`
+        // （2026-11-05 在 Google 登录那一发上实测：日志被 [fatal] uncaughtException 刷满）。
+        session.webRequest.onResponseStarted(filter, (details) => {
+          try {
+            const names = acceptCh.parseGrant(details && details.responseHeaders);
+            if (names.length) this._acceptChGrants.add(details.url, names);
+          } catch (e) {
+            recordError('accept_ch_parse_failed', { message: String((e && e.message) || e).slice(0, 200) });
+          }
+        });
+      }
+      session.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+        try {
+          const req = (details && details.requestHeaders) || {};
+          const has = (name) => Object.keys(req).some((k) => k.toLowerCase() === name);
+          const granted = this._acceptChGrants.grantedFor(details.url);
+          const wanted = { ...critical };
+          if (granted) {
+            for (const name of Object.keys(highEntropy)) {
+              if (granted.has(name)) wanted[name] = highEntropy[name];
+            }
+          }
+          let added = false;
+          for (const name of Object.keys(wanted)) {
+            if (!wanted[name] || has(name)) continue;
+            req[name] = wanted[name];
+            added = true;
+          }
+          if (added) this._clientHintAdded++;
+          callback({ requestHeaders: req });
+        } catch (e) {
+          // 补头失败绝不能拖住请求：原样放行。
+          recordError('client_hint_bridge_failed', { message: String((e && e.message) || e).slice(0, 200) });
+          callback({});
+        }
+      });
+      this._clientHintBridge = true;
+      return true;
+    } catch (e) {
+      recordError('client_hint_bridge_failed', { message: String((e && e.message) || e).slice(0, 200) });
+      return false;
+    }
   }
 
   /** webContents → tabId。找不到返回 undefined（调用方各自决定怎么兜底）。 */
@@ -376,7 +579,9 @@ class PageManager {
     ipcMain.on('ai:tree', (_event, payload) => {
       const id = payload && payload.id;
       const pending = (id !== undefined) ? self._pendingRequests.get(id) : null;
-      if (pending) {
+      // 归属校验：谁的 tab 发的、什么通道。详见 shared/ipc_guard.cjs 顶部注释
+      // （页面曾经能通过 __ai_browser__.sendTree 撞号喂假树）。
+      if (acceptResult({ senderTab: self._tabIdForContents(_event.sender), pending, expectedKind: 'tree' })) {
         self._pendingRequests.delete(id);
         pending.resolve(payload);
       }
@@ -385,7 +590,7 @@ class PageManager {
     ipcMain.on('ai:action_result', (_event, result) => {
       const id = result && result.id;
       const pending = (id !== undefined) ? self._pendingRequests.get(id) : null;
-      if (pending) {
+      if (acceptResult({ senderTab: self._tabIdForContents(_event.sender), pending, expectedKind: 'action' })) {
         self._pendingRequests.delete(id);
         // Strip routing id from the payload before resolving.
         const { id: _drop, ...clean } = result;
@@ -393,23 +598,24 @@ class PageManager {
       }
     });
 
-    ipcMain.on('ai:evaluate_result', (_event, result) => {
-      const id = result && result.id;
-      const pending = (id !== undefined) ? self._pendingRequests.get(id) : null;
-      if (pending) {
-        self._pendingRequests.delete(id);
-        if (result.error) pending.reject(new Error(result.error));
-        else pending.resolve(result.value);
-      }
-    });
-
-    ipcMain.on('ai:diff', (_event, changes) => {
-      this._broadcast('dom_change', { changes });
-    });
+    // ai:diff 已删除：它唯一的产出者是 preload 暴露给页面的 sendDiff，而那个
+    // 暴露面在 2026-10-31 被移除（页面可借它伪造 dom_change）。通道一并删掉，
+    // 免得留下"能收但没人发"的死路。
 
     ipcMain.on('ai:event', (_event, payload) => {
-      // Tag events with active tab
-      this._broadcast(payload.event, payload.data || {});
+      // Tag events with the tab that produced them. 归属不明的事件不许广播 ——
+      // 否则一个不该发事件的上下文也能把 agent 引到别的页面上。
+      const tab = eventFromTab({ senderTab: self._tabIdForContents(_event.sender) });
+      if (tab === null) return;
+      // 页内验证码盖层：URL 一点没变，只有 DOM 里多了一层滑块 —— 只挂导航等于永远
+      // 看不见这一类（`recent_requests` 里能看出它是哪一发触发的）。
+      if (payload && payload.event === 'captcha_appeared') {
+        const els = (payload.data && payload.data.elements) || [];
+        self._recordCaptchaWall('dom', tab, {
+          elements: (Array.isArray(els) ? els : []).slice(0, 6).map((el) => String((el && (el.text || el.tag || el.selector)) || '').slice(0, 80)),
+        });
+      }
+      self._broadcast(payload.event, { ...(payload.data || {}), tab });
     });
 
     // === window.open 垫片的主进程侧（见 preload/bridge.cjs 的注释）===
@@ -444,7 +650,19 @@ class PageManager {
           this.closeTab(victim);
         }
       }
-      const childId = this.newTab(url && url !== 'about:blank' ? url : null, { show, group: parentGroup });
+      // 弹窗特性（`window.open(url,name,'width=420,height=520')` 的第三参数）由垫片
+      // 原样送到 p.features。两条打开路径（这条 IPC 与 setWindowOpenHandler）必须
+      // 用同一套判据、同一个可用区，否则同一个站点脚本会因为走哪条路而得到两种几何。
+      let popupRect = null;
+      if (popupGeometry.wantsPopup(p.features)) {
+        try { popupRect = popupGeometry.popupRect(p.features, this._expectedBounds(null)); }
+        catch (_) { /* 拿不到内容区就按整号处理 —— 弹窗长成全页，好过开不出来 */ }
+      }
+      const childId = this.newTab(url && url !== 'about:blank' ? url : null, {
+        show,
+        group: parentGroup,
+        ...(popupRect ? { popupRect } : {}),
+      });
       this._windowOpenTokens.set(token, { tabId: childId, sourceTabId });
       // 与 setWindowOpenHandler 路径共用 _openedTabs：executeAction 的
       // auto-follow（点击后 Agent 视角跟到新 tab）对两种打开方式一致。
@@ -470,7 +688,7 @@ class PageManager {
         // 这里只防 unhandled。
         view.webContents.loadURL(url).catch(() => {});
       };
-      // ⚠️ **必须等垫片登记完再导航**（2026-10-20 修，超星"进入学习"第二层）。
+      // ⚠️ **必须等垫片登记完再导航**（2026-10-20 修，某教学平台"进入学习"第二层）。
       //
       // 原来这里直接 loadURL。看上去时序够用（站点 ajax 往返几十毫秒，
       // 而 about:blank 的 did-finish-load 通常更早），但那是**赌**：
@@ -541,31 +759,173 @@ class PageManager {
   // 一个组没有标签页了就删掉 —— 否则标签栏会积一堆空的分组。
 
   /** 建（或取）一个 agent 的组。label 是给人看的（"Agent 2" / 客户端名）。 */
-  ensureGroup(sessionId, label, opts) {
-    const id = tabGroup.groupIdForSession(sessionId);
-    let g = this._groups.get(id);
+  /**
+   * 建（或取）一个 agent 的组。
+   *
+   * 归属键有两层，别混：
+   *   groupKey —— 一个**进程**的身份（MCP server 启动时生成，重连不变）
+   *   scope    —— 一个**agent 身份**（客户端名 + 工作目录），进程死了它还在
+   *
+   * 为什么必须有第二层（2026-11-29 第二轮，用户报"一个 agent 还是开多个组"）：
+   * 客户端的每次新会话都会拉起一个新的 MCP 进程 → 新 groupKey → 新组；
+   * 旧组因为还留着页不会被回收。于是同一件事干一天，标签栏上就有三个组，
+   * 编号还是 Agent 37 / 41 / 45（序号只涨不复用，看着像来了三个 agent）。
+   * 实测复现：连续起两个 MCP server 各 navigate 一次 → 两个组。
+   *
+   * 规则（按顺序命中，第一个成立就用它）：
+   *   ① 这条连接已经绑过组 → 不换（否则 new_tab 和 navigate 会分家）
+   *   ② 这个 key 认识 → 还是那一组（进程内重连走这条，最常用）
+   *   ③ key 陌生（新进程）+ 同 scope 有空闲组 → **收养**它：页还在，编号颜色不变
+   *   ④ 都没有 → 新建一组，编号/颜色按身份缓存复用（不跳号）
+   *
+   * 收养只在"组里没有任何活跃连接"时发生，所以并发是安全的：
+   * 同一框架里两个 agent 同时干活，先到的占着组，后到的只能新建 ——
+   * 这正是用户要的"多个 agent 各自一组"；而先后两次会话（人看起来是同一个
+   * agent 在接着干）会落到同一组，正是用户抱怨的那个现象的解法。
+   */
+  ensureGroup(groupKey, label, opts) {
+    const key = String(groupKey || '');
+    const o = opts || {};
+    const wantLabel = String(label || '').trim().slice(0, 24);
+    const scope = String(o.scope || '').slice(0, 80);
+    const sid = o.sessionId ? String(o.sessionId) : '';
+
+    // ① 本连接已绑定且组还活着
+    if (sid) {
+      const bound = this._sessionGroup.get(sid);
+      const bg = bound ? this._groups.get(bound) : null;
+      if (bg) {
+        if (wantLabel) bg.label = wantLabel;
+        if (o.capped === true) bg.capped = true;
+        if (scope && !bg.scope) bg.scope = scope;
+        return bg;
+      }
+    }
+
+    // ② 这个进程的 key 命中
+    let gid = this._keyToGroup.get(key);
+    let g = gid ? this._groups.get(gid) : null;
+
+    // ③ 进程换了（新会话）：同 scope 的空闲组就是"我上一次那个"
+    if (!g && scope) {
+      const cand = this._adoptableGroup(scope);
+      if (cand) { g = cand; gid = cand.id; }
+    }
+
     if (!g) {
-      this._groupSeq += 1;
+      // ④ 新建。编号/颜色优先复用身份缓存 —— 组被回收过也不换号。
+      //    缓存按 **scope** 存（没有 scope 才退回组 id）：进程换了 key 也就换了 id，
+      //    按 id 存的话同一个 agent 每次新会话都会拿到新编号。
+      const id = tabGroup.groupIdForSession(key);
+      const identKey = scope || id;
+      let ident = this._groupIdent.get(identKey);
+      // 身份缓存只在"那个号没人用"时才复用。并发场景下同一个 scope 会有两组
+      // （先到的收养了旧组，同时又起的那个只能新建），这时候如果还照着缓存发号，
+      // 标签栏上就会出现两个都叫 "Agent 3" 的组 —— 比多一组更难理解。
+      if (ident && ident.gid && ident.gid !== id && this._groups.has(ident.gid)) ident = null;
+      const seq = ident ? ident.seq : (this._groupSeq += 1);
       g = {
         id,
         kind: 'agent',
-        label: String(label || '').trim().slice(0, 24) || ('Agent ' + this._groupSeq),
-        // 颜色按组的诞生顺序取，不按 sessionId 哈希：人记的是"紫色的那个"，
+        scope,
+        seq,
+        label: wantLabel || (ident && ident.label) || ('Agent ' + seq),
+        // 颜色按组的诞生顺序取，不按 key 哈希：人记的是"紫色的那个"，
         // 哈希出来每组都可能撞色。
-        color: tabGroup.colorFor(this._groupSeq - 1),
+        color: (ident && ident.color) || tabGroup.colorFor(seq - 1),
         limit: tabGroup.limitFromEnv(process.env),
         // capped = 这个组受限额约束。只有**声明过自己是 agent** 的连接才有
         // （ui.hello）；裸 WS（e2e / 脚本 / 调试）拿到组只是为了让标签页有归属，
         // 不受限 —— 否则一次性开二十个标签的回归套件会突然报 group-full。
         capped: false,
+        // 这个组现在被哪几个连接用着。最后一个连接走了、组里又没页 → 整组回收。
+        // 不看这个的话，CLI 每条命令、每次断线重连都会在 _groups 里留一个空组。
+        sessions: new Set(),
         createdAt: Date.now(),
+        lastUsedAt: Date.now(),
       };
-      this._groups.set(id, g);
-    } else if (label) {
-      g.label = String(label).trim().slice(0, 24) || g.label;
+      gid = id;
+      // 同一个客户端并发两个组时，光靠客户端名分不出谁是谁（两组都叫 "Trae"）。
+      // 撞名就补一个编号后缀 —— 标签栏上"Trae"和"Trae #4"至少能指着说话。
+      if (this._labelTaken(g.label, id)) {
+        g.label = `${String(g.label).replace(/ #\d+$/, '')} #${seq}`;
+      }
+      this._groups.set(gid, g);
+      this._groupIdent.set(identKey, { seq, color: g.color, label: g.label, at: Date.now(), gid });
+    } else {
+      if (wantLabel) g.label = wantLabel;
+      if (scope && !g.scope) g.scope = scope;
+      g.lastUsedAt = Date.now();
     }
-    if (opts && opts.capped === true) g.capped = true;
+
+    if (o.capped === true) g.capped = true;
+    if (key) {
+      this._keyToGroup.set(key, gid);
+      this._pruneKeyMap();
+    }
+    // 连接 → 组的反查：unregisterClient 收这条连接时要知道去哪个组里销号。
+    // 同一个组可以被多条连接共用（同一个 agent 重连、或同时开了两个通道），
+    // 所以这里记的是"引用"，不是"所有权"。
+    if (sid) {
+      if (!(g.sessions instanceof Set)) g.sessions = new Set();
+      g.sessions.add(sid);
+      delete g.idleSince;
+      this._sessionGroup.set(sid, gid);
+    }
     return g;
+  }
+
+  /**
+   * 找一个可以被收养的同身份组：同 scope、**没有活跃连接**、闲置够久。
+   * 多个候选时取最近用过的 —— agent 刚用完的那一组最可能还想接着干。
+   */
+  _adoptableGroup(scope) {
+    const now = Date.now();
+    let best = null;
+    let bestAt = -1;
+    for (const g of this._groups.values()) {
+      if (g.kind !== 'agent' || g.scope !== scope) continue;
+      if (g.sessions instanceof Set && g.sessions.size) continue;  // 有人正在用，不抢
+      const idle = Number(g.idleSince) || 0;
+      if (idle && now - idle < GROUP_ADOPT_IDLE_MS) continue;      // 刚断开，可能在重连
+      const at = Number(g.lastUsedAt) || Number(g.createdAt) || 0;
+      if (at > bestAt) { best = g; bestAt = at; }
+    }
+    return best;
+  }
+
+  /** 这个显示名是不是已经有别的组在用了（撞名时新建的那个要加后缀）。 */
+  _labelTaken(label, exceptId) {
+    const want = String(label || '');
+    for (const [gid, g] of this._groups) {
+      if (gid === exceptId) continue;
+      if (g.label === want) return true;
+    }
+    return false;
+  }
+
+  /** key → 组 的反查表别无限长：顺手把指向已删组的条目清掉。 */  _pruneKeyMap() {
+    if (this._keyToGroup.size <= 128) return;
+    for (const [k, gid] of this._keyToGroup) {
+      if (!this._groups.has(gid)) this._keyToGroup.delete(k);
+    }
+  }
+
+  /** 组要被删之前留个身份证，下次同一个身份回来还叫这个名字、还是这个颜色。 */
+  _rememberGroupIdentity(g) {
+    if (!g || !g.id) return;
+    this._groupIdent.set(g.scope || g.id, {
+      seq: Number(g.seq) || 0,
+      color: g.color,
+      label: g.label,
+      at: Date.now(),
+      gid: g.id,
+    });
+    if (this._groupIdent.size > 64) {
+      // 只保留最近 64 个身份：这是给人看的编号，不是审计记录。
+      const entries = [...this._groupIdent.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+      for (let i = 0; i < entries.length - 64; i++) this._groupIdent.delete(entries[i][0]);
+    }
   }
 
   groupOfTab(tabId) {
@@ -583,13 +943,21 @@ class PageManager {
   /** 组里还有哪些页（按 tabId 升序 = 创建顺序）。 */
   tabsInGroup(groupId) {
     const out = [];
-    for (const [id] of this.tabs) {
+    for (const [id, view] of this.tabs) {
       if (this.groupOfTab(id) === groupId) {
+        // 存活判定收敛到 shared/view_liveness.cjs：视图被销毁后
+        // `view.webContents` 会变 undefined，裸解引用会击穿主进程
+        // （2026-10-30 白屏事故那一类）。这里填 null 而不是整条丢掉 ——
+        // 调用方要看到"这页还在、但已经读不到 URL"。
         out.push({
           id,
-          url: this.tabs.get(id).webContents.getURL(),
+          url: isAlive(view) ? view.webContents.getURL() : null,
           usedAt: this._tabUsedAt.get(id) || 0,
           dialog: this._openDialogs.has(id) ? true : undefined,
+          // 淘汰的两条例外条件（判据在 shared/tab_group.cjs 的 pickEvictable）。
+          // 只给真值：这条记录会进 listGroups 的回执，字段该出现时才出现。
+          draft: this._tabHasDraft.get(id) === true ? true : undefined,
+          downloading: this.downloadMonitor.hasActive(id) ? true : undefined,
         });
       }
     }
@@ -631,32 +999,191 @@ class PageManager {
     this._tabUsedAt.set(tabId, Date.now());
   }
 
+  /**
+   * 记 / 销"这一页有还没提交的内容"。
+   *
+   * 置位：ui.act 的 type / setContent / paste（见 shared/tab_group.cjs 的 draftEffect）。
+   * 清除：clear 动作、主框架导航（表单已经被提交或整页换掉了，没有草稿可丢）。
+   * 页内导航（pushState / #hash）**不**清：那正是"提交后不重载页面"的现代写法，
+   * 站内 SPA 的发私信、发评论走的就是这条路 —— 清早了等于保护不存在。
+   * 保险起见这条路留了个反向兜底：真被保护住的组宁可超限，也不牺牲正在用的页。
+   */
+  _setDraft(tabId, hasDraft) {
+    if (tabId === undefined || tabId === null) return;
+    if (hasDraft) this._tabHasDraft.set(tabId, true);
+    else this._tabHasDraft.delete(tabId);
+  }
+
   /** 标签栏/接口用的分组清单（空组已在上面的清理里去掉，这里再滤一遍保险）。 */
   listGroups() {
     const out = [];
     for (const [gid, meta] of this._groups) {
       const tabs = this.tabsInGroup(gid);
       if (!tabs.length) continue;
-      out.push({ ...meta, count: tabs.length });
+      // sessions 是内部引用计数（Set），seq 是内部编号：都不进回执 ——
+      // 既不给人看，序列化出来也只是 {} 或者一个没人用的数字。
+      const { sessions, seq, ...pub } = meta;
+      out.push({ ...pub, count: tabs.length });
     }
     out.sort((a, b) => a.createdAt - b.createdAt);
     return out;
+  }
+
+  /**
+   * 把"撞上风控墙"的那一发原样写进错误日志（`ui.errors` / `browse_errors` 能读到）。
+   *
+   * 记什么、为什么：URL、状态码、上一页、以及**同 tab 最近 10 条请求**。风控判据从来
+   * 不是单个字段，而是"这一发之前发生过什么"（是不是从自己首页提交的、有没有正常
+   * 加载子资源、有没有连着搜好几发）。只记一个验证页 URL 等于没记。
+   *
+   * 两个入口，别只挂一个：
+   *   kind='dom' 页内盖层（preload 的 scanCaptcha 扫到，URL 不变，只看 URL 会漏）
+   *   kind='nav' 跳到验证页 / 验证 iframe（did-frame-navigate 命中 CAPTCHA_WALL_RE）
+   */
+  _recordCaptchaWall(kind, tabId, extra = {}) {
+    let url = extra.url || '';
+    let recent = [];
+    const prev = this._lastMainUrl.get(tabId) || '';
+    try {
+      if (!url) {
+        const view = this.tabs.get(tabId);
+        const wc = view && view.webContents;
+        url = (wc && !wc.isDestroyed() && wc.getURL && wc.getURL()) || '';
+      }
+      recent = this.networkMonitor.list({ tab: tabId, limit: 10 }).requests
+        .map((r) => (r.method || 'GET') + ' ' + String(r.url).slice(0, 110) + (r.status ? ' -> ' + r.status : ''));
+    } catch (_) { /* 记现场失败绝不许影响页面 */ }
+    try {
+      recordError('captcha_wall', {
+        kind,
+        tab: tabId,
+        url: String(url).slice(0, 300),
+        prev_url: String(prev).slice(0, 300),
+        ...extra,
+        recent_requests: recent,
+        hint: '风控墙现场：kind=dom 是页内盖层，kind=nav 是跳到了验证页/验证帧。看 prev_url 与 recent_requests，别只看 url',
+      });
+    } catch (_) { /* 同上 */ }
+  }
+
+  /**
+   * "返回"的唯一入口（工具条按钮 / 错误页上的按钮 / 快捷键都走这里）。
+   *
+   * **只用历史栈，不另记"上一个页面"**。记住单值只能退一层，用户再点一次就
+   * 落到那张错误页上，等于换个死循环（2026-11-29 用户当场指出）。
+   *
+   * 做法：从当前条目往前逐个看，**跳过两类垃圾条目**，落到第一个真实页面上；
+   * 再点一次就从那个位置继续往前找 —— 所以"继续返回"是一路能退的。
+   *
+   *   ① 我们自己加载的错误页（file://…/error_page.html）—— 展示层临时文档，
+   *      不该成为落点；
+   *   ② 刚加载失败过的地址（_failedNav）—— 点回去只会重新失败一次，
+   *      然后又被错误页接住，看效果就是"点了没反应"。
+   *
+   * 为什么不是"删掉这些条目"：Chromium 不提供删除单条历史的 API，
+   * `loadURL(url,{replace:true})` 对失败条目也不生效（实测过）。跳过是唯一
+   * 能既保持"一步一层"、又不让用户撞墙的做法。
+   *
+   * 返回 true 表示动作已发出，false 表示前面没有可退的真实页面（按钮该是灰的）。
+   */
+  back(tabId) {
+    const id = tabId === undefined ? this.activeTab : tabId;
+    const view = this._getView(id);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return false;
+    const nh = wc.navigationHistory;
+    if (!nh) return false;
+    const entries = typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
+    const idx = typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
+    if (entries.length && idx >= 0) {
+      const failed = this._failedNav.get(id);
+      const isJunk = (u) => ERROR_PAGE_RE.test(u) || (!!failed && failed.has(u));
+      let target = -1;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (!isJunk(String((entries[i] && entries[i].url) || ''))) { target = i; break; }
+      }
+      if (target < 0) return false;           // 前面全是垃圾条目，没有真实页面
+      if (typeof nh.goToIndex === 'function') nh.goToIndex(target);
+      else nh.goBack();
+      return true;
+    }
+    // 拿不到条目（老内核 / 异常状态）就退回原生回退，至少不会假装什么都没发生
+    if (nh.canGoBack()) { nh.goBack(); return true; }
+    return false;
+  }
+
+  /**
+   * 把"刚失败的那一发"从历史里真的删掉。
+   *
+   * `navigationHistory.removeEntryAtIndex(i)` 删不了**当前激活**的那条，所以调用
+   * 时机放在错误页加载完成之后 —— 那时激活的是错误页，失败条目在它前面一格。
+   * 删掉之后栈就是干净的：[.., b, error_page]，点返回一步到 b，再点继续往前。
+   *
+   * 删不掉（内核不提供这个 API / 索引对不上 / 返回 false）就把它留在 `_failedNav`
+   * 里，由 back() 跳过 —— 两条路都走不通时，用户也不该一脚踩回那条打不开的地址上。
+   */
+  _dropFailedEntry(tabId, failedUrl) {
+    if (!failedUrl) return;
+    const view = this._getView(tabId);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    const nh = wc.navigationHistory;
+    let removed = false;
+    try {
+      if (nh && typeof nh.removeEntryAtIndex === 'function' && typeof nh.getAllEntries === 'function') {
+        const entries = nh.getAllEntries();
+        const idx = typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : -1;
+        // 从当前条目往前找最近一条"url 就是失败地址"的（栈顶是错误页自己）
+        for (let i = idx - 1; i >= 0; i--) {
+          if (String((entries[i] && entries[i].url) || '') === failedUrl) {
+            removed = nh.removeEntryAtIndex(i) === true;
+            break;
+          }
+        }
+      }
+    } catch (_) { removed = false; }
+    if (removed) {
+      // 真删掉了，"跳过名单"里那条也就不需要了
+      try {
+        const failed = this._failedNav.get(tabId);
+        if (failed) failed.delete(failedUrl);
+      } catch (_) { /* 记账失败不影响导航 */ }
+      return;
+    }
+    try {
+      let failed = this._failedNav.get(tabId);
+      if (!failed) { failed = new Set(); this._failedNav.set(tabId, failed); }
+      failed.add(failedUrl);
+      if (failed.size > 50) failed.delete(failed.values().next().value);
+    } catch (_) { /* 同上 */ }
   }
 
   _forgetTab(tabId) {
     const gid = this._tabGroup.get(tabId);
     this._tabGroup.delete(tabId);
     this._tabUsedAt.delete(tabId);
+    this._pendingNavUrl.delete(tabId);
+    this._lastMainUrl.delete(tabId);
+    this._failedNav.delete(tabId);
     if (!gid || gid === tabGroup.HUMAN_GROUP) return;
-    // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组，下次同名 agent
-    // 重连还会复用那个组的编号/颜色，看起来像"上一轮的残留"。
-    if (!this.tabsInGroup(gid).length) this._groups.delete(gid);
+    // 组空了就删：留在 Map 里会让标签栏出现一个 0 页的分组。
+    // 删之前先把"身份证"存下来 —— 同一个身份下次回来还是原来的编号和颜色，
+    // 不会从 "Agent 37" 变成 "Agent 41"（那会让人以为又多了一个 agent）。
+    if (!this.tabsInGroup(gid).length) {
+      const g = this._groups.get(gid);
+      if (g) this._rememberGroupIdentity(g);
+      this._groups.delete(gid);
+      this._pruneKeyMap();
+    }
   }
 
   /** 把一页挪进某个组（人"接手" agent 的页 / 反向都走这条）。 */
   moveToGroup(tabId, groupId) {
     if (!this.tabs.has(tabId)) return false;
     this._tabGroup.set(tabId, groupId || tabGroup.HUMAN_GROUP);
+    // 归属一换，"这页的声音该不该出喇叭"的答案就可能跟着换：人接手 agent 的页
+    // 之后切走，它变成"人自己开的后台页"，按 Chrome 的行为应该继续响。
+    this._applyMute(tabId);
     return true;
   }
 
@@ -670,6 +1197,19 @@ class PageManager {
     if (!sessionId) return null;
     const t = this._sessionTab.get(sessionId);
     return t === undefined ? null : t;
+  }
+
+  /**
+   * 这条连接归属哪个组。
+   *
+   * 不能假设它等于 `agent:<sessionId>` —— 进程换了身份（scope 相同）时组会被
+   * **收养**，id 还是上一个进程那个。list_tabs 回执的 `mine` 标记靠它，
+   * 猜错的话 agent 会看到一个"没有自己的组"。
+   */
+  groupOfSession(sessionId) {
+    if (!sessionId) return null;
+    const gid = this._sessionGroup.get(sessionId);
+    return gid && this._groups.has(gid) ? gid : null;
   }
 
   /**
@@ -690,20 +1230,80 @@ class PageManager {
     this._wsClients.delete(sessionId);
     this.subscriptions.delete(sessionId);
     this._sessionTab.delete(sessionId);
+    // 组的引用计数：这条连接走了，从它所属的组里销号。
+    //   · 组里没别的连接、也没有页 → 整组回收（CLI 每条命令、纯探测连接都走这条，
+    //     否则 _groups 会随连接数无限累积，_groupSeq 一直涨、新组颜色跟着漂）
+    //   · 组里还有页 → **保留**。人可能还要看 agent 干到哪一步；agent 自己的进程
+    //     重连后也会拿同一个 key 找回这一组继续干（2026-11-29 用户要的行为）。
+    const gid = this._sessionGroup.get(sessionId);
+    if (!gid) return;
+    this._sessionGroup.delete(sessionId);
+    const g = this._groups.get(gid);
+    if (!g) return;
+    if (g.sessions instanceof Set) g.sessions.delete(String(sessionId));
+    const noClients = !(g.sessions instanceof Set) || g.sessions.size === 0;
+    if (!noClients) return;
+    // 记下"没人用了"的时刻：另一个进程想收养这个组，得等过 GROUP_ADOPT_IDLE_MS，
+    // 免得 A 刚断线重连的那一瞬间被 B 抢走（见 ensureGroup ③）。
+    g.idleSince = Date.now();
+    this._rememberGroupIdentity(g);
+    if (!this.tabsInGroup(gid).length) this._groups.delete(gid);
+  }
+
+  /**
+   * 视图几何的**唯一**公式。此前 `_layoutAllViews` 与 `_layoutView` 各抄一份，
+   * 改一处忘另一处必然漏（历史上就漏过 inset：新建 tab 走的是 _layoutView）。
+   */
+  _viewBounds(bounds) {
+    // `_bottomInset`：窗口底部被别的东西占掉的高度（目前只有主进程异常横幅）。
+    const inset = this._bottomInset || 0;
+    return {
+      x: 0,
+      y: config.tabBarHeight,
+      width: bounds.width,
+      height: Math.max(0, bounds.height - config.tabBarHeight - inset),
+    };
+  }
+
+  /** 当前内容区（视图坐标系）。**整号**标签页该占的地方。 */
+  _contentBox() {
+    return this._viewBounds(this.window.getContentBounds());
+  }
+
+  /**
+   * 这个 tab **应该**占的那块地方 —— 几何判据的唯一出口。
+   *
+   * 弹窗（站点写了 width/height）按它自己请求的矩形，其余铺满内容区。
+   * 每次都对着**当前**内容区重新夹一次：窗口缩小 / 底部横幅出现时浮层必须跟着挪位置
+   * （否则它跑到窗口外，用户看到一个"打不开的弹窗"）；而窗口变大不把浮层放大回去 ——
+   * 它请求的就是那个尺寸。
+   *
+   * 布局、`_auditLayout`、白屏自检的"该占多大"全都问这里。以前它们各抄一份
+   * "整号内容区"，于是弹窗一定会被判成 layout_mismatch 并被"纠正"回整屏 ——
+   * 那正是这次要修的形态，判据不能再分叉。
+   */
+  _expectedBounds(tabId, boxOverride) {
+    const box = boxOverride || this._contentBox();
+    const rect = (tabId === undefined || tabId === null) ? null : this._popupRects.get(tabId);
+    if (!rect) return box;
+    return popupGeometry.clampRect(rect, box) || box;
+  }
+
+  /** view -> tabId：布局那几条路只拿到视图，而几何判据按 tab 存。 */
+  _tabIdForView(view) {
+    for (const [id, v] of this.tabs) if (v === view) return id;
+    return null;
+  }
+
+  /** 浮层**现在**占的那块地方（list_tabs 用）。问不到就回 null，不抛。 */
+  _livePopupRect(view) {
+    try { return view && view.getBounds() ? view.getBounds() : null; } catch (_) { return null; }
   }
 
   _layoutAllViews(bounds) {
-    // `_bottomInset`：窗口底部被别的东西占掉的高度（目前只有主进程异常横幅）。
-    // 由 index.js 设置、这里统一扣减 —— 让每个"给视图定尺寸"的地方各自记住
-    // 这 34px 必然会漏掉一处（新建 tab 走的是 _layoutView，不是这里）。
-    const inset = this._bottomInset || 0;
+    const box = this._viewBounds(bounds);
     for (const [id, view] of this.tabs) {
-      view.setBounds({
-        x: 0,
-        y: config.tabBarHeight,
-        width: bounds.width,
-        height: Math.max(0, bounds.height - config.tabBarHeight - inset),
-      });
+      view.setBounds(this._expectedBounds(id, box));
     }
   }
 
@@ -845,6 +1445,39 @@ class PageManager {
   }
 
   /**
+   * ui.app_model —— 「这个画布应用的对象模型在哪、里面有什么」。
+   *
+   * capabilities 回答"走哪条路"，但它扫的是 **window 上的对象**。两次实测
+   * （suxieban / yunser）证明这条路会给出**假阴性**：实例在闭包里，window 上
+   * 只有库本身或构造器，于是探针报"no app object on window"，agent 据此降级
+   * 成"只能帧指纹"，而站点其实有完整的 getObjects / toJSON / loadFromJSON。
+   *
+   * 这里补的是那一步：按库指纹认库 → 在原型上挂只记 this 的 tee → 派发一条
+   * 合成 mousemove 让页面自己走一趟 → 拿到实例再读。读取只调 getter，写入不封装
+   * （写法每库都不同，强行统一只会造出第二个"广告了却没有实现"的契约）。
+   */
+  async appModel(opts = {}) {
+    const tid = opts.tab !== undefined && opts.tab !== null ? opts.tab : this.activeTab;
+    const view = this._getView(tid);
+    if (!view) return { ok: false, error: 'no-such-tab', tab: tid };
+    let raw;
+    try {
+      raw = await this.evaluate(buildAppModelSource({ maxItems: opts.max_items }), tid);
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e), tab: tid };
+    }
+    const out = summarizeAppModel(raw, { include_items: opts.include_items });
+    return {
+      ...out,
+      tab: tid,
+      url: view.webContents.getURL(),
+      // 这一步是给调用方判断"要不要相信 read_expr"的：
+      // 钩子和实例引用都活在当前文档里，导航之后照抄上一条 read_expr 只会拿到 null。
+      read_expr_scope: 'current document only',
+    };
+  }
+
+  /**
    * ui.downloads —— agent 问"我刚才点导出，文件在哪儿"。
    *
    * 为什么必须是独立查询而不是塞进 ui.act 的返回值：下载是异步的，click 返回时
@@ -867,7 +1500,7 @@ class PageManager {
   /**
    * 下载开始了 —— 如果"这个 tab 就是为它而开的"，当场把它换成结果页。
    *
-   * 事故现场（2026-10-27，沧州教师继续教育网"证书下载"）：站点用新标签打开
+   * 事故现场（2026-10-27，省级教师继续教育平台"证书下载"）：站点用新标签打开
    * `.../xxx.png`，服务端带 `Content-Disposition: attachment`，于是 Electron
    * 把它当下载 —— **导航永远不会提交**，那个标签页停在 loading.html 上：
    * 一句「正在打开…」+ 一坨 URL，永远不变。文件其实已经落盘，但界面上
@@ -880,13 +1513,13 @@ class PageManager {
     try {
       if (tabId === undefined || tabId === null || !rec) return;
       const view = this.tabs.get(tabId);
-      if (!view || view.webContents.isDestroyed()) return;
+      if (!isAlive(view)) return;
       const cur = view.webContents.getURL() || '';
       if (!mediaDoc.isPlaceholderUrl(cur)) return;
       // 让这条 will-download 先走完，再切页面：避免和刚刚被取消的导航抢加载。
       setImmediate(() => {
         try {
-          if (view.webContents.isDestroyed()) return;
+          if (!isAlive(view)) return;
           if (!mediaDoc.isPlaceholderUrl(view.webContents.getURL() || '')) return;
           this.showDownloadResult(tabId, rec);
         } catch (_) { /* 结果页只是"有回执"，失败不该影响下载本身 */ }
@@ -897,7 +1530,7 @@ class PageManager {
   /** 把一个 tab 换成"下载结果"页（文件名/大小/缩略图/打开/在 Finder 中显示）。 */
   showDownloadResult(tabId, rec) {
     const view = this.tabs.get(tabId);
-    if (!view || view.webContents.isDestroyed()) return false;
+    if (!isAlive(view)) return false;
     const pagePath = path.join(__dirname, '../renderer/download.html');
     // 一律走 shared/placeholder.cjs 的构造器：手拼 'file://' + path 在打包后
     // （/Applications/AI Browser.app 含空格）加载不出来。
@@ -923,7 +1556,7 @@ class PageManager {
   downloadCurrent(tabId) {
     const id = tabId === undefined || tabId === null ? this.activeTab : tabId;
     const view = this.tabs.get(id);
-    if (!view || view.webContents.isDestroyed()) return { ok: false, error: 'no such tab' };
+    if (!isAlive(view)) return { ok: false, error: 'no such tab' };
     const cur = view.webContents.getURL() || '';
     const rec = this.mediaInline.recordOf(id, cur);
     const url = rec ? rec.url : cur;
@@ -940,7 +1573,7 @@ class PageManager {
   mediaDocOf(tabId) {
     const id = tabId === undefined || tabId === null ? this.activeTab : tabId;
     const view = this.tabs.get(id);
-    if (!view || view.webContents.isDestroyed()) return null;
+    if (!isAlive(view)) return null;
     try {
       return this.mediaInline.recordOf(id, view.webContents.getURL() || '');
     } catch (_) {
@@ -987,13 +1620,34 @@ class PageManager {
     // 打断当前这次 loadURL 的 Promise —— 如果不区分，agent 收到的就是
     // {ok:false, error:"ERR_ABORTED (-3) loading 'file://.../error_page.html'"}，
     // 它会以为自己的导航请求坏了，而实际上错误页已经接管、信息全在那儿。
+    // window.open 垫片按域安装：newTab 只按**建标签页时**那个 URL 判过一次，
+    // 之后导航到白名单里的老站（同一 tab 内跳转登录页很常见）要在这里补判。
+    // 必须等注册完成再发起导航 —— addScriptToEvaluateOnNewDocument 只对**之后**
+    // 的 document 生效，抢跑就等于这一页白名单命中却没有垫片。
+    // 不在白名单（默认）时这里是一个立即 resolve 的 false，不付任何延迟。
+    if (this._popupShimWanted(url) && !this._windowOpenShimTabs.has(tid)) {
+      try {
+        await withDeadline(this._ensureWindowOpenShim(tid, view, url), 2000, 'navigate_popup_shim');
+      } catch (_) { /* 注册慢/挂住：照常导航，代价是这一页没有垫片，而不是打不开 */ }
+    }
     const pending = wc.loadURL(url);
     // 导航状态机也在这里维护：此前只有 new_tab 的占位流程会写 _tabNavState，
     // 于是 ui.navigate 期间 list_tabs 一直报 'ready' —— agent 看到 ready 就去
     // 读树/截图，拿到的是旧页面或半张页面，然后开始"重试"。
     this._tabNavState.set(tid, 'loading');
+    // 记录 pending URL：在加载窗口期地址栏应显示用户输入的目标 URL，
+    // 而不是 wc.getURL() 返回的上一个页面的 URL。
+    this._pendingNavUrl.set(tid, url);
     const markReady = () => {
       if (this._tabNavState.get(tid) === 'loading') this._tabNavState.set(tid, 'ready');
+      this._pendingNavUrl.delete(tid);
+      // 旧合成表面残留只在**显式开了 hard 热路径重绘**时才在这里处理：
+      // 默认关，因为 1px 微调会重排两次，而导航是最高频的路径（判据与代价见
+      // _hotRepaintHard / _forceRepaint，回归钉子是 e2e/layout_ws 的 G4/G5）。
+      if (this._hotRepaintHard() && tid === this.activeTab) {
+        const v = this._getView(tid);
+        if (v && isAlive(v)) this._forceRepaint(v, { hard: true });
+      }
     };
     wc.once('did-finish-load', markReady);
     wc.once('did-fail-load', markReady);
@@ -1035,6 +1689,45 @@ class PageManager {
         ? 'returned at ' + waitUntil + ' — the load event has not fired (normal for SPAs); the page is usable now. Wait for specific content with ui.wait, not for load.'
         : null,
     };
+  }
+
+  /**
+   * 这一页"正在打开的地址"（还没 commit 的导航目标）；没有在加载就返回 null。
+   *
+   * 为什么需要它：Chromium 的 `webContents.getURL()` 只返回**已 commit** 的地址，
+   * `loadURL` 发出去到 commit 之前返回的仍是上一页。人敲回车时地址栏先 `blur()`
+   * 再发 `nav:go`，于是这几百毫秒里推过来的还是旧地址 —— 人看到的形态是
+   * "输入 github.com，地址栏闪回 baidu"（2026-11-01）。
+   *
+   * 只在 `state === 'loading'` 期间返回：那条状态机的写入方就是发起导航的地方，
+   * 所以"有 pending 且仍在 loading"是同一个事实的两个面，不会出现"页面上停着
+   * 一个永远不加载的地址还挂在栏上"。
+   */
+  pendingNavUrl(tabId) {
+    const tid = tabId === undefined || tabId === null ? this.activeTab : tabId;
+    if (this._tabNavState.get(tid) !== 'loading') return null;
+    return this._pendingNavUrl.get(tid) || null;
+  }
+
+  /**
+   * 高频路径（导航完成 / 切标签页 / 窗口重新可见）要不要用 hard 重绘。
+   *
+   * 默认 **false**：2026-10-25 用户报"一闪一闪、大一下小一下"，根因就是 1px 微调
+   * 必然触发两次重排；这套当时被从高频路径撤掉，并由 e2e/layout_ws 的 G4/G5 钉成
+   * 不变量（导航路径一次重绘都不许挂）。
+   * 但另有一类真实反馈：切回标签页 / 导航完成后屏幕上是**上一页**的像素（透明背景
+   * 的登录浮层透出旧页面），那只有重新栅格化才能治。两者是同一枚硬币的两面，
+   * 所以不替用户决定，交给开关：
+   *   AI_BROWSER_HOT_REPAINT=hard  这三条路径改走 hard（优先消除旧画面，代价是跳）
+   *   其它/不设置                    保持现状（不抽搐，旧画面由白屏自检阶梯兜底）
+   */
+  _hotRepaintHard() {
+    return String(process.env.AI_BROWSER_HOT_REPAINT || '').trim().toLowerCase() === 'hard';
+  }
+
+  /** 给 index.js 的窗口事件重绘用：同一条开关，两处判据不许分叉。 */
+  hotRepaintOpts() {
+    return this._hotRepaintHard() ? { hard: true } : {};
   }
 
   // commit / domcontentloaded 的事件等待。只认主帧：子帧导航不改变"这个 tab 到了
@@ -1098,14 +1791,20 @@ class PageManager {
     return { ok: false, error: msg.slice(0, 300), waited_for: waitUntil };
   }
 
-  async getTree(focusedOnly = false, tabId) {
+  /**
+   * @param {boolean} focusedOnly  只返回焦点子树（见 shared/tree_focus.cjs）
+   * @param {number} [tabId]
+   * @param {{subset?: 'interactive'|'full'}} [opts]  剪枝选项。此前 subset/mode
+   *   只在 ax:true 分支生效，默认读法**静默忽略** —— 调用方以为省了 token。
+   */
+  async getTree(focusedOnly = false, tabId, opts = {}) {
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { tree: null, context: null };
 
     const res = await new Promise((resolve, reject) => {
       const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject });
+      this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
       view.webContents.send('ai:extract', { focusedOnly, id });
       setTimeout(() => {
         if (this._pendingRequests.has(id)) {
@@ -1121,7 +1820,7 @@ class PageManager {
     // 此前这条通路只在 ax:true 下存在，而**没有任何地方告诉调用方 ax:true
     // 的存在** —— B站图文编辑器（正文在 OOPIF 里）因此隐形了两小时，agent
     // 得出"编辑器没加载"的错误结论。现在默认读法自己补上这一步。
-    const frames = focusedOnly ? [] : await this._autoMergeOpaqueFrames(res, tid);
+    const frames = await this._autoMergeOpaqueFrames(res, tid);
     // 「这棵树读到了多少页面文字」—— 与 frame_hints 的 text_coverage（只看帧）
     // 互补：那个回答"帧读够了吗"，这个回答"整页读够了吗"。
     // 事故里 27 个节点、正文 0 字的页面，两个数字都会报警，而此前一个都没有。
@@ -1136,6 +1835,21 @@ class PageManager {
     if (res && res.tree && !res.tree.editors && !focusedOnly) {
       const idx = await this._editorsIndex(tid, res.tree);
       if (idx) res.tree.editors = idx;
+    }
+    // subset:'interactive' —— 默认读法此前完全不看这个参数（只有 ax:true 分支
+    // 在 getTreeViaAx 里剪枝）。判据复用同一个 filterInteractive，保证两条读法
+    // 剪出来的形状一致；'full' / 缺省 = 不剪。
+    if (res && res.tree && opts && opts.subset === 'interactive') {
+      res.tree = axExtractor.filterInteractive(res.tree) || res.tree;
+    }
+    // focused_only —— 真正的裁剪在这里（抽取器不认这个参数，见 shared/tree_focus.cjs）
+    if (focusedOnly && res) {
+      const f = treeFocus.focusOnly(res.tree);
+      res.tree = f.tree;
+      if (!f.tree) {
+        // 没有焦点就把话说清楚：调用方不能把"焦点不在页面上"当成"页面是空的"。
+        res.context = { ...(res.context || {}), focused_only: { found: false, hint: 'No element has focus on this page. Click into a field first, or read without focused_only.' } };
+      }
     }
     return res;
   }
@@ -1231,7 +1945,7 @@ class PageManager {
    * 每个跨进程帧里可见文字的字符数（帧那边在 frame_read_source 里已经算过）。
    *
    * 为什么必须分成"主文档 + 帧"两半：innerText 不跨 iframe，把两者混在一个
-   * 数里，任何一侧读漏都会被另一侧的平均值盖住 —— 泛雅那次就是这样，
+   * 数里，任何一侧读漏都会被另一侧的平均值盖住 —— 某教学平台那次就是这样，
    * 主文档读得很好（外壳 100%），正文一个字没有，而没有任何数字表达这件事。
    */
   _annotateCoverage(res, frames, opts) {
@@ -1269,9 +1983,12 @@ class PageManager {
   // context 只有 modals/session/stats，登录墙、校验错误、必填提示全都来自
   // 这条 DOM 扫描 —— 两条读法给出不一致的 context 只会让调用方怀疑读数。
   async _readContext(view) {
+    // 归属 tab 由 view 反查（本方法只收 view）。回执要认领 pending，就必须知道
+    // 这条请求属于哪个 tab —— 见 shared/ipc_guard.cjs。
+    const tid = this._tabIdForContents(view && view.webContents);
     const res = await new Promise((resolve, reject) => {
       const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject });
+      this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
       view.webContents.send('ai:context', { id });
       setTimeout(() => {
         if (this._pendingRequests.has(id)) {
@@ -1315,9 +2032,51 @@ class PageManager {
   // 东西（浮层、canvas、图片、CSS 遮挡、渲染错位）就完全不可见，而这类情况
   // 恰恰是操作失败的主因。调用方失败时第一反应是"看截图"，工具面必须支持。
   //
-  // 走 webContents.debugger 的 Page.captureScreenshot —— 与 AX/Network 域
-  // 共用同一个 per-tab attach（_ensureCdp 幂等），不额外占用调试器。
-  // 截图是同步渲染快照，主线程卡住时它不返回，所以带 deadline。
+  // # 两档取帧，失败面正好互补（2026-11-02 裸 Electron 对照实测）
+  //
+  // 现场是 agent 在**后台**标签页（百度、dumate）上截图，各拿到一句
+  // `captureScreenshot timeout after 20000ms — the page main thread is likely blocked`，
+  // 而屏幕上是一张正常画面。这句话当时是**误诊**：对照实验把四种组合都测了一遍
+  // （视图是否在屏幕上 × 主线程是否被脚本占死）：
+  //
+  //   屏幕上是这一页 + 空闲   ：capturePage 20ms ✓   CDP 61ms ✓
+  //   被兄弟视图盖住  + 空闲   ：capturePage 9ms ✓    CDP >12s ✗   ← 主线程没忙，CDP 照样不返回
+  //   屏幕上是这一页 + 占死   ：capturePage >20s ✗    CDP 要等主线程松手才答（e2e S1 实测）
+  //   被兄弟视图盖住  + 占死  ：capturePage 18ms ✓   CDP >12s ✗
+  //
+  // CDP 的 Page.captureScreenshot 带 fromSurface:true 也只改变"像素从哪来"，**接单仍在
+  // 渲染进程主线程**（探针曾记过"这一格 CDP 3.9s ✓"，e2e 复现不了 —— 那次并发里混了
+  // 别的请求，数值作废，以 e2e/shot_ws.cjs 的 S1 为准）。所以它对两种情况都答不出来：
+  // 被兄弟视图整个盖住（永远等不到帧，页面空不空闲都一样）、以及屏幕上那一页主线程被
+  // 脚本占死（要等它松手）。而 capturePage() 拷的是那张视图自己的合成表面，被盖住时
+  // 十几毫秒就回，而且是**活帧**（每 300ms 换底色的页面，隔 1.5s 再取颜色跟着变）。
+  // 所以档位由"它是不是屏幕上那一张"决定，另一档兜底 —— 而不是像以前那样只有一条路，
+  // 把所有失败都推给"页面主线程卡住"。
+  //
+  // 现场那句超时出在第①格：agent 截的是**后台**标签页（百度、dumate），那一格现在由
+  // surface 档秒级应答。第②格（屏幕上 + 主线程占死）没有秒级答案，改善的是"不再谎称
+  // 截不到"（旧的 20s deadline 比页面松手还慢，等于永远拿不到图）和"等待有上界"。
+  //
+  // # 分水岭的尺子换过一次（2026-11-03 探针实测，隐藏窗口那一格）
+  //
+  // 上面那四格都在**窗口可见**时测的，所以"它是不是屏幕上那一张"当时等价于"窗口可见
+  // 且不是 activeTab"。窗口不显示时（agent 常在的状态）这条尺子量不出来：那时根本没有
+  // 兄弟视图压在它上面，于是旧判据算成"没被盖住"→ CDP 优先。实测这一格错了：
+  //
+  //   窗口隐藏 + 正在重绘的页  ：capturePage 57–107ms ✓   CDP 1.1–2.1s ✓
+  //   窗口隐藏 + 静态页        ：capturePage ✓            CDP 一直等到 20s deadline ✗
+  //   窗口隐藏 + 从没激活过的视图：capturePage 2–3ms 空图   CDP 20s ✗（这一帧真的不存在）
+  //
+  // 也就是：窗口不在屏幕上时 CDP 只有在页面自己正在重绘时才答得出，而 surface 档几十毫秒
+  // 就给帧 —— 旧顺序在最该快的那一格里选了慢的那一档。所以现在的判据是
+  // "屏幕上现在是不是这一帧"（screenshotOpts.pickShotTiers）：**确定**是（窗口可见 +
+  // 就是 activeTab）才让 CDP 优先，其余一律 surface 先、CDP 兜。
+  //
+  // 失败归因同样改了：两档的理由都进回执（旧实现后一档覆盖前一档，隐藏窗口那一发明明
+  // 白等了 CDP 的 20s，回执却只说"这一页从来没画过"）。
+  //
+  // clip / fullPage / webp 只能由 CDP 应答（要视口外的布局、文档坐标或额外编码器），
+  // 见 screenshot_opts.canUseSurface —— 那一发就真的会等，这是语义要求不是缺陷。
   async screenshot(tabId, opts = {}) {
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
@@ -1327,24 +2086,248 @@ class PageManager {
     if (!norm.ok) return { ok: false, error: norm.error, tab: tid };
     const o = norm.opts;
 
-    let meta = {};
+    // auto 的档位顺序由「屏幕上现在是不是这一帧」决定；显式 source 就是点名单一档
+    // （不兜底：调用方要"只有 surface"或"只有 CDP"时，替他换档等于给一张他没要的图）。
+    const tiers = screenshotOpts.pickShotTiers({
+      source: o.source,
+      windowOnScreen: this._windowOnScreen(),
+      isActive: tid === this.activeTab,
+    });
+
+    // 每一档的失败原因都留着（见 screenshotOpts.joinShotFailures）。旧实现只有一个
+    // lastError，后一档把前一档那句**覆盖**掉：隐藏窗口里那一发（surface 2ms 没帧 +
+    // CDP 20s 超时）只回一句"这一页从来没画过"，而真正花掉 20 秒的那句
+    // captureScreenshot timeout 不见了 —— 调用方既看不出钱花在哪，也分不清"根本没有帧"
+    // 和"有帧但这一档取不到"。归因错会引着人去修错的东西。
+    const failures = [];
+    let frame = null;
+    for (const tier of tiers) {
+      if (tier === 'surface') {
+        if (!screenshotOpts.canUseSurface(o)) {
+          failures.push({ tier: 'surface', reason: 'cannot answer this request — fullPage/clip/webp need the render process' });
+          continue;
+        }
+        frame = await this._shotFromSurface(view, o);
+        if (frame) break;
+        failures.push({ tier: 'surface', reason: 'no-surface-frame — this view has no readable surface (it has never painted, or the window is gone)' });
+        continue;
+      }
+      const cdp = await this._shotFromCdp(tid, view, o);
+      if (!cdp.error) { frame = cdp; break; }
+      failures.push({ tier: 'cdp', reason: cdp.error });
+    }
+    if (!frame) return { ok: false, tab: tid, error: screenshotOpts.joinShotFailures(failures), tiers_tried: tiers };
+
+    const imgData = frame.data;
+
+    // 一次 evaluate 拿两样东西：可见密码框（截图不脱敏，泄密了得让调用方
+    // 知道）和 devicePixelRatio —— 后者因为 CDP 的 clip 是 CSS 像素而输出
+    // 是设备像素：调用方按 getBoundingClientRect 传 500 宽，Retina 上会
+    // 拿到 1000 像素的图。没有这个比值，"zoom 拍元素"的调用方无法把图上的
+    // 坐标换算回页面坐标。
+    //
+    // surface 档绝不为了这两个数去等主线程（图已经到手了）：1.5s 探不到就
+    // 如实标 password_probe=skipped，dpr 改用"位图宽 / 视图宽"算出来。
+    //
+    // **CDP 档同样要限时**，而且理由更硬：这一档偏偏能在"屏幕上是这一页 + 主线程
+    // 被占死"时给出帧（实测 3.9s），可紧随其后的这一次 evaluate 排的还是主线程的
+    // 队（同一条命令实测 20s 不返回）。不限时的话，一张已经到手的好帧会因为
+    // "顺便问问有没有密码框"而永久挂住 —— 那比原来的超时更糟。
+    // 探测本来就是附属信息：探不到就如实说探不到，图照给。
+    const probeBudgetMs = frame.source === 'surface' ? 1500 : 3000;
+    let hasPwd = false;
+    let dpr = null;
+    let probeSkipped = false;
+    try {
+      const probe = this.evaluate(
+        `(function(){var els=document.querySelectorAll('input[type=password]');` +
+        `var pwd=false;for(var i=0;i<els.length;i++){var r=els[i].getBoundingClientRect();` +
+        `if(r.width>0&&r.height>0)pwd=true;}return JSON.stringify({pwd:pwd,dpr:window.devicePixelRatio||1});})()`, tid);
+      const p = await withDeadline(probe, probeBudgetMs, 'shot_probe');
+      let parsed = null;
+      try { parsed = typeof p === 'string' ? JSON.parse(p) : p; } catch (_) { /* evaluate 可能返回 undefined */ }
+      if (parsed) { hasPwd = parsed.pwd === true; dpr = Number(parsed.dpr) || null; }
+    } catch (_) {
+      // 探测失败（含超时）不影响截图交付，但必须承认"密码框这件事没查成" ——
+      // 不能把"没探到"当成"没有密码框"。
+      probeSkipped = true;
+    }
+    if (dpr === null && typeof frame.meta.devicePixelRatio === 'number') dpr = frame.meta.devicePixelRatio;
+
+    const summary = screenshotOpts.describeShot({
+      format: o.format,
+      mime: 'image/' + (o.format === 'jpeg' ? 'jpeg' : o.format),
+      bytes: Buffer.byteLength(imgData, 'base64'),
+      width: frame.meta.width,
+      height: frame.meta.height,
+      url: (this._getView(tid) && this._getView(tid).webContents.getURL()) || undefined,
+      hasVisiblePasswordInput: hasPwd,
+      passwordProbe: probeSkipped ? 'skipped' : undefined,
+      devicePixelRatio: dpr,
+      source: frame.source,
+    });
+    const mime = summary.mime;
+    // path：直接把图写到磁盘。写失败要如实报错（不是"截图成功但没文件"）。
+    let filePath = null;
+    if (o.path) {
+      try {
+        fs.mkdirSync(path.dirname(o.path), { recursive: true });
+        fs.writeFileSync(o.path, Buffer.from(imgData, 'base64'));
+        filePath = o.path;
+      } catch (e) {
+        return { ok: false, tab: tid, error: 'screenshot captured but writing to ' + o.path + ' failed: ' + ((e && e.message) || e), ...summary };
+      }
+    }
+    // 未知参数不再静默丢弃：调用方传了什么没被用上，回执里点名。
+    //
+    // `tab` 必须排除：它是**路由参数**（已经用来选中 tid 了），不是截图选项。
+    // 此前调用方照文档传 `{tab, format}` 会收到 `ignored_params:['tab']`，
+    // 看起来像"你传的 tab 被忽略了" —— 而它恰恰是唯一生效的那个。
+    // 同理 `heal` / `node_id` 这类"调用层参数"也不该出现在这里。
+    const known = { format: 1, quality: 1, fullPage: 1, clip: 1, path: 1, source: 1 };
+    const ROUTING_ONLY = { tab: 1 };
+    const ignored = Object.keys(opts || {})
+      .filter((k) => !known[k] && !ROUTING_ONLY[k]);
+    return {
+      ok: true,
+      tab: tid,
+      // data 是 base64 裸数据（不带 data: 前缀）—— 调用方按需自己拼。
+      data: imgData,
+      mime,
+      ...(filePath ? { path: filePath } : {}),
+      ...(ignored.length ? { ignored_params: ignored } : {}),
+      ...summary,
+    };
+  }
+
+  /**
+   * 缩略图：给标签组浮层（宫格）用的低分辨率快照，返回 data URL 或 null。
+   *
+   * 为什么不复用 screenshot()：那条路是"给 agent 的证明"—— 多档回落、密码框探测、
+   * 5s 预算、元数据摘要。人只是想一眼看到每页长什么样，把那一整套跑一遍纯属浪费，
+   * 而且 5s 的预算会让宫格里的图一张张慢慢冒出来。这一档只做一件事：拿视图的
+   * 合成表面，缩到 460 宽，JPEG 交出去。
+   *
+   * 拿不到就是 null（从没画过的页确实没有帧），由浮层显示占位符 —— 绝不把空图
+   * 当成"这页是白的"（同 _shotFromSurface 的判据）。
+   */
+  async thumb(tabId, opts = {}) {
+    const view = this._getView(tabId);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    const timeoutMs = Math.max(100, Math.min(3000, Number(opts.timeoutMs) || 1200));
+    const width = Math.max(80, Math.min(1200, Number(opts.width) || 460));
+    const quality = Math.max(30, Math.min(90, Number(opts.quality) || 62));
+    const flight = flightBegin('native:capturePage', { tab: tabId, why: 'thumb' });
+    let img = null;
+    try {
+      // 后台页（从来没被顶上来的）第一发是空图 —— 这一发本身会把它踢着画一帧，
+      // 但那一帧不是立刻就有：实测隔 80ms 再发还是空，150ms 才稳定拿得到。
+      // 3 次尝试 + 150ms 间隔是量出来的，不是拍的；再短就退化成"一半格子是空的"。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 150));
+        try { img = await withDeadline(wc.capturePage(), timeoutMs, 'thumb'); }
+        catch (_) { img = null; }
+        if (img && typeof img.isEmpty === 'function' && img.isEmpty()) img = null;
+        if (img) break;
+      }
+    } finally {
+      flightEnd(flight);
+    }
+    if (!img) return null;
+    try {
+      let out = img;
+      const size = typeof img.getSize === 'function' ? img.getSize() : null;
+      if (size && size.width > width) out = img.resize({ width });
+      const buf = out.toJPEG(quality);
+      return buf && buf.length ? 'data:image/jpeg;base64,' + buf.toString('base64') : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // surface 档：capturePage() 把视图已经合成好的那一帧拷一份就走 —— 不发 CDP
+  // 命令、不要求页面重新配合出一帧，所以"主线程被页面脚本占死"这一类页面照样截得到。
+  //
+  // 返回 null 只表示"这一档没东西"（视图从未画过、窗口被遮挡时 Electron 给空图、
+  // 或超时），由调用方决定回落哪一档。绝不把 null 当成"页面是白的"——
+  // 这条和 paintCheck 同一个判据（见 SPEC「取帧两条铁律」）。
+  async _shotFromSurface(view, o) {
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    // 黑匣子：capturePage 是主进程里最"原生"的一条路（拿视图合成表面 → NSImage）。
+    // 2026-11-28 那两次 objc_retain 段错误都在 JS 回调里，capturePage 与
+    // addChildView 是两个头号嫌疑，谁都不标就永远只能猜。
+    const flight = flightBegin('native:capturePage', {
+      tab: (() => { try { return this._tabIdOfWebContents(wc); } catch { return null; } })(),
+    });
+    // 为什么要重试（2026-11-29，Electron 45 / WebContentsView）：
+    //
+    // 一个**从没被顶上来的**标签页，合成表面可能还不存在，第一次 capturePage 拿到
+    // 的是空图（`no-surface-frame`）。而这一次调用本身会把它踢着画一帧 ——
+    // 实测同一个视图：55ms 那发返回空，50ms 后再发就有图了。
+    //
+    // 所以这里不是"等它画"而是"踢一脚再拿"：每次尝试给 1.5s 上界（真挂住时不能
+    // 一口气吃掉全部预算），空图就隔 120ms 再试，总时长仍受 _surfaceShotBudgetMs 约束。
+    // 主线程被占死的页面不会因此变快 —— 那种情况本来就该落回 CDP 档。
+    const budget = this._surfaceShotBudgetMs();
+    const hardStop = Date.now() + budget;
+    let img = null;
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const left = hardStop - Date.now();
+        if (left <= 0) break;
+        const slice = Math.min(1500, left);
+        try {
+          img = await withDeadline(wc.capturePage(), slice, 'capturePage');
+        } catch (_) {
+          img = null;
+        }
+        if (img && typeof img.isEmpty === 'function' && !img.isEmpty()) break;
+        img = null;
+        if (Date.now() >= hardStop) break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      flightEnd(flight);
+    }
+    if (!img) return null;
+    let buf = null;
+    try {
+      buf = o.format === 'jpeg'
+        ? img.toJPEG(typeof o.quality === 'number' ? o.quality : 85)
+        : img.toPNG();
+    } catch (_) {
+      return null;
+    }
+    if (!buf || !buf.length) return null;
+    let px = { width: 0, height: 0 };
+    try { px = img.getSize() || px; } catch (_) { /* 尺寸读不到就不报 dpr，图照给 */ }
+    return {
+      source: 'surface',
+      data: buf.toString('base64'),
+      meta: screenshotOpts.surfaceMeta(px, view.getBounds()),
+    };
+  }
+
+  // CDP 档。整段是原来唯一那条路，搬进档位而已：截图命令 deadline 20s，
+  // `clip.scale < 1` 按 scale=1 抓完本地缩。
+  //
+  // 顺序是这条档的要点：**先截图，后问元数据**。Page.getLayoutMetrics 和
+  // Runtime.evaluate 一样是"要渲染进程主线程接单"的命令，而调用方要的是那张图；
+  // 主线程慢（长任务、正在重排，未必占死）时，先问指标就是让截图多排一轮它用不上的队
+  // —— 旧实现这里给的是 10s，实测把整发顶到 20s deadline 上（PM-29 钉住顺序）。
+  // 指标问不到也不影响交付：尺寸/dpr 本来就有几何答案（视图边界 + 位图尺寸）。
+  async _shotFromCdp(tid, view, o) {
     try {
       this._ensureCdp(tid, view, 'Page');
     } catch (e) {
-      return { ok: false, error: 'cdp-unavailable: ' + e.message, tab: tid };
+      return { error: 'cdp-unavailable: ' + e.message };
     }
-    const dbg = view.webContents.debugger;
-    if (!dbg) return { ok: false, error: 'cdp-unavailable', tab: tid };
-
+    const dbg = view.webContents && view.webContents.debugger;
+    if (!dbg) return { error: 'cdp-unavailable' };
+    let meta = {};
     try {
-      // 视口尺寸：clip 缺省时用于回执，也让调用方知道拍的到底是哪块。
-      // 失败不致命（老页面没布局完也会返回 0），降级为 null。
-      try {
-        const lm = await withDeadline(dbg.sendCommand('Page.getLayoutMetrics'), 10000, 'getLayoutMetrics');
-        const vp = lm && lm.cssLayoutViewport ? lm.cssLayoutViewport : (lm && lm.layoutViewport) || null;
-        if (vp) meta = { width: Math.round(vp.clientWidth || 0), height: Math.round(vp.clientHeight || 0) };
-      } catch (_) { /* 布局指标拿不到就算了，截图本身才是主目标 */ }
-
       const params = {
         format: o.format,
         fromSurface: true,
@@ -1368,7 +2351,7 @@ class PageManager {
         20000, 'captureScreenshot'
       );
       if (!shot || typeof shot.data !== 'string') {
-        return { ok: false, error: 'empty screenshot result', tab: tid };
+        return { error: 'empty screenshot result' };
       }
       // 需要缩小就自己做（见上：不把缩放交给合成器）。
       let imgData = shot.data;
@@ -1385,65 +2368,95 @@ class PageManager {
           }
         } catch (_) { /* 缩失败就用原图（宁可图大，不要空图） */ }
       }
-
-      const mime = 'image/' + (o.format === 'jpeg' ? 'jpeg' : o.format);
-      // 一次 evaluate 拿两样东西：可见密码框（截图不脱敏，泄密了得让调用方
-      // 知道）和 devicePixelRatio —— 后者因为 CDP 的 clip 是 CSS 像素而输出
-      // 是设备像素：调用方按 getBoundingClientRect 传 500 宽，Retina 上会
-      // 拿到 1000 像素的图。没有这个比值，"zoom 拍元素"的调用方无法把图上的
-      // 坐标换算回页面坐标。
-      let hasPwd = false;
-      let dpr = null;
+      // 回执里的尺寸/dpr：**截图拿到之后**再问，而且只给很短的预算。
+      // Page.getLayoutMetrics 和 Runtime.evaluate 一样要排渲染进程主线程的队，
+      // 旧实现把它放在截图前面、还给到 10s —— 页面主线程慢的时候，一张本可以早点
+      // 交出去的图要先空等一整个指标预算（PM-29 钉住这个顺序）。
+      // 问不到就用几何算：视图边界 = CSS 尺寸，位图宽 / 视图宽 = dpr。
+      const geo = screenshotOpts.surfaceMeta(this._shotPixelSize(imgData), view.getBounds());
       try {
-        const p = await this.evaluate(
-          `(function(){var els=document.querySelectorAll('input[type=password]');` +
-          `var pwd=false;for(var i=0;i<els.length;i++){var r=els[i].getBoundingClientRect();` +
-          `if(r.width>0&&r.height>0)pwd=true;}return JSON.stringify({pwd:pwd,dpr:window.devicePixelRatio||1});})()`, tid);
-        let parsed = null;
-        try { parsed = typeof p === 'string' ? JSON.parse(p) : p; } catch (_) { /* evaluate 可能返回 undefined */ }
-        if (parsed) { hasPwd = parsed.pwd === true; dpr = Number(parsed.dpr) || null; }
-      } catch (_) { /* 探测失败不影响截图交付 */ }
-
-      const summary = screenshotOpts.describeShot({
-        format: o.format,
-        mime,
-        bytes: Buffer.byteLength(imgData, 'base64'),
-        width: meta.width,
-        height: meta.height,
-        url: (this._getView(tid) && this._getView(tid).webContents.getURL()) || undefined,
-        hasVisiblePasswordInput: hasPwd,
-        devicePixelRatio: dpr,
-      });
-      // path：直接把图写到磁盘。写失败要如实报错（不是"截图成功但没文件"）。
-      let filePath = null;
-      if (o.path) {
-        try {
-          fs.mkdirSync(path.dirname(o.path), { recursive: true });
-          fs.writeFileSync(o.path, Buffer.from(imgData, 'base64'));
-          filePath = o.path;
-        } catch (e) {
-          return { ok: false, tab: tid, error: 'screenshot captured but writing to ' + o.path + ' failed: ' + ((e && e.message) || e), ...summary };
+        const lm = await withDeadline(dbg.sendCommand('Page.getLayoutMetrics'), this._shotMetricsBudgetMs(), 'getLayoutMetrics');
+        const vp = lm && lm.cssLayoutViewport ? lm.cssLayoutViewport : (lm && lm.layoutViewport) || null;
+        if (vp && vp.clientWidth) {
+          meta = { width: Math.round(vp.clientWidth), height: Math.round(vp.clientHeight || 0) };
+          // 页面自己缩放过（Ctrl+/-）时 CSS 视口 ≠ 视图边界，dpr 仍按"位图/边界"算。
+          if (typeof geo.devicePixelRatio === 'number') meta.devicePixelRatio = geo.devicePixelRatio;
         }
-      }
-      // 未知参数不再静默丢弃：调用方传了什么没被用上，回执里点名。
-      const known = { format: 1, quality: 1, fullPage: 1, clip: 1, path: 1 };
-      const ignored = Object.keys(opts || {}).filter((k) => !known[k]);
-      return {
-        ok: true,
-        tab: tid,
-        // data 是 base64 裸数据（不带 data: 前缀）—— 调用方按需自己拼。
-        data: imgData,
-        mime,
-        ...(filePath ? { path: filePath } : {}),
-        ...(ignored.length ? { ignored_params: ignored } : {}),
-        ...summary,
-      };
+      } catch (_) { /* 布局指标拿不到就算了，截图本身才是主目标 */ }
+      if (!meta.width) meta = geo;
+
+      return { source: 'cdp', data: imgData, meta };
     } catch (e) {
       if (e && e.__deadline) {
-        return { ok: false, error: e.message + ' — the page main thread is likely blocked', tab: tid };
+        // 只陈述这一档自己的事实：**这条命令没被渲染进程接单**。至于"为什么"，要看
+        // 另一档说了什么 —— 所以这句不再自带归因（旧文案对所有失败都断言"主线程被占着"，
+        // 而现场其实是被兄弟视图盖住，误诊过一次）。两档的理由由 screenshot() 拼进同一句
+        // 回执（screenshotOpts.joinShotFailures），调用方看到的是一个整体。
+        return { error: e.message + ' — the render process never took this screenshot command' };
       }
-      return { ok: false, error: e.message, tab: tid };
+      return { error: e.message };
     }
+  }
+
+  // surface 档的预算（毫秒）。正常情况下这一档是几十毫秒的事（拷一张已有的位图），
+  // 给到 5s 是为了"视图刚被遮挡/正在销毁"这类会迟到的情况；超了就交给另一档。
+  // env 可调是为了在 e2e 里造"这一档拿不到 → 落另一档"的对照组。
+  _surfaceShotBudgetMs() {
+    const v = Number(process.env.AI_BROWSER_SURFACE_SHOT_MS);
+    return Number.isFinite(v) && v >= 100 ? v : 5000;
+  }
+
+  // 回执里的"布局指标"探测预算（毫秒）。它只是附属信息（CSS 视口尺寸），
+  // 拿不到就用视图边界 + 位图尺寸算 —— 所以宁可短，不要让它把整发拖长。
+  _shotMetricsBudgetMs() {
+    const v = Number(process.env.AI_BROWSER_SHOT_METRICS_MS);
+    return Number.isFinite(v) && v >= 100 ? v : 1500;
+  }
+
+  /** 位图（base64）的设备像素尺寸；解不开返回 0×0，调用方据此放弃 dpr 而不是报错。 */
+  _shotPixelSize(b64) {
+    try {
+      const img = nativeImage.createFromBuffer(Buffer.from(String(b64), 'base64'));
+      if (!img || img.isEmpty()) return { width: 0, height: 0 };
+      return img.getSize() || { width: 0, height: 0 };
+    } catch (_) {
+      return { width: 0, height: 0 };
+    }
+  }
+
+  /**
+   * 窗口此刻在不在屏幕上：可见、且没最小化。
+   *
+   * 三值 —— `null` 是"问不到"（没有窗口对象、或 isVisible 调用抛错）。取档位的
+   * 那一档把 null 和 false 一样对待（见 screenshotOpts.pickShotTiers 里的理由：
+   * surface 先答最坏也只是多花几毫秒，CDP 仍然是后手）。
+   */
+  _windowOnScreen() {
+    if (!this.window) return null;
+    let visible = null;
+    try {
+      if (typeof this.window.isVisible === 'function') visible = !!this.window.isVisible();
+      if (typeof this.window.isMinimized === 'function' && this.window.isMinimized()) visible = false;
+    } catch (_) { visible = null; }
+    return visible;
+  }
+
+  /**
+   * 这个标签页现在**不是**屏幕上的那一张（被同窗口另一张视图整个盖住）。
+   *
+   * 判据全部来自实测（见 screenshot() 上面那张表）：被盖住的视图 CDP 永远等不到帧，
+   * capturePage 却能立刻给出它自己的活帧。
+   *
+   * 注意它**不是**取帧档位的那把尺 —— 档位问的是"屏幕上现在是不是这一帧"
+   * （screenshotOpts.pickShotTiers）。窗口隐藏时这一条返回 false（那时没有"兄弟视图
+   * 压在它上面"这回事），但那一格的档位同样不该先排 CDP：实测那种状态下只有正在重绘
+   * 的页面答得出截图，静态页一直等到 20s deadline，而 surface 档 57–107ms 就给帧。
+   * 问不到窗口可见性也按"没被盖住"办 —— 判据不确定时保持既有路径，不搞意外。
+   */
+  _isCoveredByOtherTab(tid) {
+    if (tid === null || tid === undefined) return false;
+    if (tid === this.activeTab) return false;
+    return this._windowOnScreen() === true;
   }
 
   // AX probe read layer (P0). Additive — the default getTree path is untouched.
@@ -1646,7 +2659,7 @@ class PageManager {
             states: [],
             actions: [],
             // 门节点带上**绝对** src：树里出现的东西，调用方就应该能直接用。
-            // 相对地址（/mooc2-ans/...）没法喂给 ui.new_tab / ui.navigate，
+            // 相对地址（/app/...）没法喂给 ui.new_tab / ui.navigate，
             // 等于把"我知道内容在哪"变成一句废话。
             ...(dto.url ? { src: dto.url } : {}),
             bounds: { x: 0, y: 0, width: 0, height: 0 },
@@ -1838,15 +2851,152 @@ class PageManager {
     }
   }
 
+  /**
+   * 问页面一句"你现在是不是 visible"。
+   *
+   * 为什么让页面自己报而不是主进程推断：能收信输入的条件就是 document 的可见性，
+   * 而"窗口可见与否""显示过一次没有"只是与它相关的旁证 —— 相关不等于一致，
+   * 猜错的代价是事件又被吞掉一次。哪天平台改了规则，这里跟着事实走。
+   *
+   * 和 _pageProbe 同一条降级规矩：量不到就返回 null，调用方按"没这个问题"处理。
+   * 观测能力不足不能反过来让一个本来能成的动作失败。
+   * 上限 800ms（比指纹的 1.5s 更短）：这一发要给**每一个**受信输入动作付一次，
+   * 主线程被占住时它必须很快让路，否则 ui.act 的固有延迟会被我们的探针抬高一截。
+   */
+  async _visibilityState(tid) {
+    const view = this._getView(tid);
+    if (!view) return null;
+    try {
+      const d = view.webContents.debugger;
+      if (!d || typeof d.isAttached !== 'function' || !d.isAttached()) return null;
+      const call = d.sendCommand('Runtime.evaluate', {
+        expression: '(function(){try{return String(document.visibilityState);}catch(e){return null;}})()',
+        returnByValue: true,
+      });
+      const timer = new Promise((r) => setTimeout(() => r(null), 800));
+      const r = await Promise.race([call.catch(() => null), timer]);
+      const v = r && r.result && r.result.value;
+      return typeof v === 'string' && v ? v : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /**
+   * 让某一页**自认为在前台**：只补那发 CDP 焦点伪造，不动 z 序、不动窗口、不动 activeTab。
+   *
+   * 复用 _focusWebContents —— 它就是 AI_BROWSER_FOCUS=auto 的本体（"只伪造页面内焦点态，
+   * 不抢真实窗口焦点"），产品每个活动页都在用它。这里不是新招，是把同一招给到那一页，
+   * 让投得进模拟输入。实测（tools 探针，逐杠杆）：
+   *   置顶（再 addChildView）→ document 照旧 hidden、事件照旧没
+   *   webContents.focus() / remove+addChildView / setBounds / setBackgroundThrottling
+   *     / invalidate / Page.setWebLifecycleState{active} → 全部无效
+   *   Emulation.setFocusEmulationEnabled{enabled:true} → 一次就翻转，点击与键入都落到位
+   *
+   * **不做恢复**：这一招是粘的（关掉会让页面在每次动作里经历 visible→hidden→visible 的
+   * 抖动，而站点正拿它决定"要不要暂停视频 / 要不要发曝光"），并且活动页本来就是这状态。
+   * 拿不到视图 → false，调用方按"没修好"处理（然后如实失败）。
+   */
+  _emulatePageFocus(tid) {
+    const view = this._getView(tid);
+    if (!view || !isAlive(view)) return false;
+    this._focusWebContents(view);
+    return true;
+  }
+
+  /** 焦点策略（如实失败时要把原因说给调用方）。 */
+  _focusPolicy() {
+    return String(process.env.AI_BROWSER_FOCUS || 'auto').toLowerCase();
+  }
+
+  /**
+   * 受信输入之前的那道闸：问一句 → 收不到就补一招 → 再问一句 → 还不行就给出失败回执。
+   *
+   * 存在的理由（2026-11-03 逐杠杆实测，全部记录在 shared/input_routing.cjs 顶部）：
+   * 窗口从未显示过时，页面自报 visible 的唯一条件是它拿到过 CDP 焦点伪造；没拿到的页
+   * 一律 hidden，而 Chromium 对 hidden 文档**丢弃**模拟输入 —— 发出去不报错、不排队、
+   * 也不改投给别人（另一页的计数器一次都没涨，所以不是串台）。旧形态最坏的地方不是丢，
+   * 是丢完还回 `{success:true, clicked_via:'cdp-click'}`。
+   *
+   * 补的那一招不是新机制：`_focusWebContents` 就是 AI_BROWSER_FOCUS=auto 的本体，
+   * 产品对每个活动页每天都在用。这里把它给到"要操作但收不到输入"的那一页 ——
+   * **不动 z 序、不动窗口、不动 activeTab、不动静音与会话归属**。
+   *
+   * 活动页也问（曾以为它一定 visible：AI_BROWSER_FOCUS=never 下它就是 hidden，
+   * 而且照样谎报成功）。观测失败（量不到）一律放行：探针能力不足不能反过来让一个
+   * 本来能成的动作失败。
+   *
+   * @returns {Promise<object|null>} null = 放行；否则就是应当直接回给调用方的失败回执
+   */
+  async _inputGate(action, target, tid) {
+    if (!inputRouting.trustedInputAction(action)) return null;
+    let vis = await this._visibilityState(tid);
+    if (inputRouting.needsVisibilityFix({ action, visibility: vis })) {
+      this._emulatePageFocus(tid);
+      // 补完再量一次：要的是事实，不是"我做了应该有用的那件事"。
+      vis = await this._visibilityState(tid);
+    }
+    if (!inputRouting.shouldRefuse({ visibility: vis })) return null;
+    return this._annotateActResult({
+      success: false,
+      error: inputRouting.notReceivableError({
+        action, tabId: tid, visibility: vis, focusPolicy: this._focusPolicy(),
+      }),
+      ...(vis ? { visibility: vis } : {}),
+      // 说清楚"什么都没发生"：调用方熟悉的旧回执是 success:true，不点破它就会照着
+      // 旧经验重试，于是一次点击变成两次。
+      input_blocked: true,
+      action,
+    }, action, target, tid);
+  }
+
+  /**
+   * 语义级写操作：按「人看得见的字段名」填一个输入框，回执自带回读真相。
+   *
+   * 为什么不是 act 的一个新 action（2026-11-29）：act 是**动作原语**，契约是
+   * "对一个 id 做一件事"；fill 是**任务意图**，契约是"这个字段真的等于这个值"。
+   * 两者回执的语义不同 —— act 报 effect_state（动作发出去了没），fill 必须报
+   * matched（回读值等不等于期望）。混进 act 会逼它带 expect/ read / by_label
+   * 一堆参数，而 act 的 schema 已经逼近单工具预算上限。
+   *
+   * 三步都复用既有实现，不新写输入链路：
+   *   1. getTree({subset:'interactive'}) → findField 按 label 找唯一可编辑节点；
+   *   2. executeAction('setContent', id, {text}) —— 走 _inputViaCdp 的受信键形
+   *      + 输入后 blur（阿里 SellOInput 那种 blur 才提交的表单层靠它）；
+   *   3. executeAction('get_value', id) 回读，与期望值比对 → matched。
+   *
+   * 不点保存：fill 不知道哪个按钮是保存，也不该替调用方做业务决策。
+   */
+  async fill(field, value, tabId) {
+    return fillEngine.runFill({
+      getTree: async (tid) => {
+        const r = await this.getTree(false, tid, { subset: 'interactive' });
+        return r && r.tree;
+      },
+      setContent: (id, text) => this.executeAction('setContent', id, { text }, tabId),
+      getValue: (id) => this.executeAction('get_value', id, {}, tabId),
+    }, field, value, tabId);
+  }
+
   async executeAction(action, target, params = {}, tabId) {
     const ms = actionDeadlineMs(action, params);
     const tid = tabId !== undefined ? tabId : this.activeTab;
     this.touchTab(tid);
+    // 草稿保护：把文字送进页面的动作会留下一份"还没提交的东西"。判据只有一份
+    // （shared/tab_group.cjs 的 draftEffect），这里只负责记账。
+    const draftEffect = tabGroup.draftEffect(action);
+    if (draftEffect) this._setDraft(tid, draftEffect === 'mark');
     // 见 navigate 里的同一句：动过手的页面不再是"启动页"。
     this._spendStartupPrivilege();
     // 本次动作的起始时刻：用来判断"有没有对话框是在这一次动作里被应答的"，
     // 并把结果写进回执（否则 agent 不知道点击中间弹过确认框）。
     const startedAt = Date.now();
+    // 动作之前确认"对话框盯梢"是装着的。为什么在这儿：alert/confirm 十有八九由这一下
+    // 点击触发，而盯梢依赖 Page 域**真的启用了**（事件才广播得出来）。没装上的话这一页
+    // 会被原生 sheet 永久冻住，之后每条命令都以超时收场 —— 那才是 agent 眼里的"浏览器
+    // 卡死"。已装上的 tab 这里只是一次集合查询；没装上的最多等 1.5s，而渲染器连一条
+    // enable 都接不了单时，这个动作本来也做不成。
+    if (!this._dialogWatched.has(tid)) await this._armDialogWatch(tid, this._getView(tid));
     // 动作前先拍一张。为什么拍在 withDeadline 外面：deadline 只应该盖住动作
     // 本身，探针有它自己的 1.5s 上限，混进同一个预算会让"动作超时"和
     // "探针慢"两种完全不同的故障共用一个错误码。
@@ -1873,6 +3023,10 @@ class PageManager {
       }
     }
     const probeBefore = await this._pageProbe(tid, action);
+    // 这道闸在做的事与为什么必须做，见 _inputGate 的注释（一句话版：hidden 文档会被
+    // Chromium 丢弃模拟输入，而旧回执照样写 success:true）。
+    const gate = await this._inputGate(action, target, tid);
+    if (gate) return gate;
     try {
       const res = await withDeadline(
         this._executeActionInner(action, target, params, tabId),
@@ -1927,6 +3081,7 @@ class PageManager {
           deadline_ms: ms,
           action,
           ...(dlg ? { dialog: dlg, retry: 'verify_first' } : {}),
+        ...(dlg ? { dialog: dlg, retry: 'verify_first' } : {}),
         }, action, target, tid);
       }
       throw e;
@@ -2074,15 +3229,28 @@ class PageManager {
         if (r) return r;
       } catch (e) { /* fall through to preload */ }
     } else if (action === 'upload') {
+      // 路径闸门（存在性 / 大小 / 敏感位置）。判据在 shared/upload_guard.cjs：
+      // 这条动作能把本机任意文件塞进站点，是"读本地文件"的原语，必须拦。
+      const gate = uploadGuard.checkUploadPath(params.file || '');
+      if (!gate.ok) return { success: false, error: gate.error, hint: gate.hint };
+      const file = gate.path;
       try {
         await this._ensureAxHandles(view, tid);
-        const r = await this._uploadViaCdp(view, target, params.file || '', tid);
-        if (r && r.success !== false) return r;
+        const r = await this._uploadViaCdp(view, target, file, tid);
+        // ⚠️ 不许动 `uploaded` —— 它是**文件名字符串**（既有契约：e2e/richtext F-03
+        // 与调用方都按这个读）。大小与放开标记另开字段，别覆盖。
+        if (r && r.success !== false) {
+          return {
+            ...r,
+            ...(Number.isFinite(gate.size) ? { upload_bytes: gate.size } : {}),
+            ...(gate.sensitive_override ? { sensitive_override: true } : {}),
+          };
+        }
       } catch (e) { /* fall through */ }
       // CDP 的 DOM.setFileInputFiles 只能写顶层文档里的 input；跨进程 iframe 里的
       // 上传控件（B站封面、编辑器插图等都属于这一类）必须走帧内注入。
       try {
-        const r = await this._uploadViaFrameJs(view, target, params.file || '', tid);
+        const r = await this._uploadViaFrameJs(view, target, file, tid);
         if (r) return r;
       } catch (e) { /* fall through */ }
       // 无 CDP 时 preload 无法真正赋值文件（受安全限制），返回失败让 agent 感知。
@@ -2250,7 +3418,7 @@ class PageManager {
     let pending = false;
     try {
       const view = this._getView(mine.id);
-      const live = view && view.webContents.getURL();
+      const live = isAlive(view) ? view.webContents.getURL() : null;
       if (live && live !== 'about:blank') url = live;
       // 仍然没有真实地址（占位页还没被导航）→ 明说 pending，而不是回一个
       // 看起来像"空白页"的 about:blank。
@@ -2280,7 +3448,7 @@ class PageManager {
     const view = this._getView(tid);
     // 快路径 2：本 tab 已经开始原地导航 —— 站内跳转不会同时开新标签，别等。
     // 这一类（点链接跳走）是最高频的点击，跳过它等于让绝大多数点击零额外成本。
-    if (view && view.webContents.isLoading()) {
+    if (isAlive(view) && view.webContents.isLoading()) {
       return this._consumeOpenedTab(tid, keep, startedAt);
     }
     // 快路径 3：目标不是链接 → 不等。
@@ -2364,7 +3532,7 @@ class PageManager {
 
     return new Promise((resolve, reject) => {
       const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject });
+      this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'action' });
       view.webContents.send('ai:action', { action, target, params, id });
       setTimeout(() => {
         if (this._pendingRequests.has(id)) {
@@ -2416,18 +3584,27 @@ class PageManager {
           + ' — the ref may be stale (page re-rendered). Re-read the tree and retry.');
       }
     }
-    // Preferred path: CDP Runtime.evaluate. It runs on the DevTools protocol
-    // channel and is NOT subject to the page's CSP code-generation (eval)
-    // restrictions, so it works on strict sites (Bing, Gmail, ...) where the
-    // in-page `eval()` used by the preload bridge is blocked. It runs in the
-    // page's main world, identical privilege to the page's own JS (no Node:
-    // nodeIntegration:false + contextIsolation:true are unchanged).
+    // 只有一条路：CDP Runtime.evaluate（页面的主世界，与页面自己的 JS 同权限）。
+    //
+    // ⚠️ 2026-10-31 删掉了原来的 `catch { return this._evaluateViaPreload(...) }`。
+    // 那个 catch 把**页面脚本自己抛的异常**当成"CDP 不可用"，于是任何会抛错的
+    // 表达式都会被拿到 preload 用 Node 的 eval 重跑一次。实测
+    //   Function('return globalThis["pro"+"cess"].version')()
+    // 拿到 "v20.18.3" —— 页面 → 宿主代码执行。guards.js 的正则只是字面量黑名单，
+    // 拆词拼接即可绕过，所以"留一条降级路"不是安全选项。
     try {
       return await this._evaluateViaCdp(view, js);
     } catch (e) {
-      // Fallback: the original preload (ai:evaluate) path, for views without a
-      // usable CDP debugger (and for the vitest unit tests that mock IPC).
-      return await this._evaluateViaPreload(view, js);
+      // 分类后**如实**抛出：脚本错就说脚本错（调用方该改脚本），环境错才说环境错。
+      // 判据在 shared/eval_route.cjs（纯函数，表驱动单测钉住每种消息）。
+      const r = evalRoute.evalFailureResult(e);
+      const err = new Error(
+        r.error.code === 'script-error' ? r.error.message : r.error.message + ' — ' + r.error.hint
+      );
+      err.code = r.error.code;
+      err.hint = r.error.hint;
+      err.retryable = r.error.retryable;
+      throw err;
     }
   }
 
@@ -2463,20 +3640,6 @@ class PageManager {
     const r = res && res.result;
     if (r && r.subtype === 'error') throw new Error(String(r.description || 'evaluate error').slice(0, 300));
     return r ? r.value : undefined;
-  }
-
-  _evaluateViaPreload(view, js) {
-    return new Promise((resolve, reject) => {
-      const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject });
-      view.webContents.send('ai:evaluate', { js, id });
-      setTimeout(() => {
-        if (this._pendingRequests.has(id)) {
-          this._pendingRequests.delete(id);
-          reject(new Error('evaluate timeout'));
-        }
-      }, 5000);
-    });
   }
 
   // === CDP 受信输入（通用化，无框架特判）===
@@ -3598,10 +4761,36 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     );
     const want = norm(text);
     const got = norm(after && after.text);
+    // 收尾：主动失焦。这是"人一定会做、脚本不会做"的那个动作。
+    //
+    // 实测（阿里巴巴商品发布页，SellOInput 表单层，2026-11-29）：标题这类字段
+    // 在输入过程中只更新**内层草稿**，要等 blur 才提交给表单数据源。不 blur 就
+    // 点保存 → 提交上去的是旧标题，而且页面随后把输入框回滚成旧值 —— 用户看到
+    // 的就是"agent 明明改了，保存的还是改之前的内容"。
+    // 证据：type 打进 128 字符后，内层 Input/Config 三层都是 128，外层 SellOInput
+    // 还停在 125；手动 blur 一下，整条链立刻全部变成 128。
+    //
+    // 只处理 input/textarea：contenteditable 编辑器的提交机制不同（多为实时
+    // onChange），blur 可能打断正在进行的组稿，不动它。
+    const blurAfterInput = async () => {
+      try {
+        const r = await run(
+          `var el=${findRefExpr(JSON.stringify(String(aiId)))};if(!el)return false;` +
+          `var ed=el;if(ed.querySelector){var inner=${findDescExpr('ed', JSON.stringify('input,textarea'))};if(inner)ed=inner;}` +
+          `if(ed.tagName!=='INPUT'&&ed.tagName!=='TEXTAREA')return false;` +
+          `if(document.activeElement!==ed)return false;` +
+          `ed.blur();return true;`
+        );
+        return r === true;
+      } catch (e) {
+        return false; // 收尾只是加分项，失败不改写已经核实过的结果
+      }
+    };
     // clear（空目标）：允许残留空块外壳 —— 编辑器永远乐于留下一个空 <p>。
     const ok = want ? got.includes(want) : skeletal(got) === '';
     if (ok) {
-      return { success: true, method: 'cdp-input', chars: (after && after.text) ? after.text.length : 0 };
+      const blurred = await blurAfterInput();
+      return { success: true, method: 'cdp-input', chars: (after && after.text) ? after.text.length : 0, committed_by_blur: blurred };
     }
     // 焦点复核：**焦点不等于我们写的那个编辑器**。
     //
@@ -3621,11 +4810,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const tText = norm(tgt && tgt.text);
       const okTgt = tgt && tgt.ok && (want ? tText.includes(want) : skeletal(tText) === '');
       if (okTgt) {
+        const blurred = await blurAfterInput();
         return {
           success: true,
           method: 'cdp-input',
           verified_by: 'target-element',
           chars: (tgt && tgt.text) ? tgt.text.length : 0,
+          committed_by_blur: blurred,
           note: 'verified against the target element because focus moved away after the input (common in block editors after clear).',
         };
       }
@@ -3713,7 +4904,27 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   // 编辑器（Draft/ProseMirror/Quill…）会按当前光标处的行内样式应用格式。
   async _typeChars(send, text) {
     for (const ch of Array.from(text)) {
-      const base = { key: ch, code: '', windowsVirtualKeyCode: 0, modifiers: 0 };
+      // 每个字符都要带**真实键盘的 code / virtualKeyCode**。
+      //
+      // 曾经这里硬编码 `code:'', windowsVirtualKeyCode:0` —— 事件本身能落进
+      // input（DOM 值确实变了），所以长期没被发现。但页面里凡是"判断这次输入
+      // 是不是真人敲的"逻辑都会因此走另一条分支：
+      //   实测（阿里巴巴商品发布页，SellOInput 表单层，2026-11-29）：
+      //   标题框 DOM 改成 StairsB、内层 Input 组件的 value 也跟着变了，但
+      //   SellOInput（外层表单）的 value 纹丝不动 → 点保存提交的是旧标题，
+      //   页面随后还把输入框回滚成旧值。事件序列（keydown/beforeinput/input/
+      //   keyup，全 isTrusted）与真人一致，唯一差别就是 code='' 和 keyCode=0。
+      // 用 keySpec 补齐后与真实键盘同形：KeyA/65、Digit1/49、Space/32…
+      const spec = keySpec(ch);
+      const base = spec
+        ? {
+            key: spec.key,
+            code: spec.code || '',
+            windowsVirtualKeyCode: spec.vk || 0,
+            nativeVirtualKeyCode: spec.vk || 0,
+            modifiers: spec.mod || 0,
+          }
+        : { key: ch, code: '', windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0, modifiers: 0 };
       await send('Input.dispatchKeyEvent', { ...base, type: 'rawKeyDown' });
       await send('Input.dispatchKeyEvent', { ...base, type: 'char', text: ch, unmodifiedText: ch });
       await send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
@@ -3732,9 +4943,23 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *   agent 侧由 ws_server 显式传 false（见 shared/tab_route.cjs 的说明）。
    */
   newTab(url = null, opts = {}) {
+    // 缺 preload 的症状是"每一条读树都超时"，而没有一条错误信息指向它。
+    // 这里做一次性自检并落盘：宁可多一条 error_log，也不要让人从超时反推。
+    if (this._preloadReported !== true) {
+      let ok = false;
+      try { ok = !!this._preloadPath && fs.existsSync(this._preloadPath); } catch (_e) { ok = false; }
+      if (!ok) {
+        this._preloadReported = true;
+        console.error('[page_manager] preload missing:', this._preloadPath);
+        recordError('preload_missing', {
+          path: String(this._preloadPath),
+          hint: 'Views will load but no bridge is injected — every get_tree/evaluate/act will time out. Check that src/preload/bridge.cjs is packaged.',
+        });
+      }
+    }
     const tabId = ++this.tabCounter;
     const self = this;
-    const view = new BrowserView({
+    const view = createView({
       webPreferences: {
         preload: this._preloadPath,
         contextIsolation: true,
@@ -3755,14 +4980,39 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       },
     });
     this.tabs.set(tabId, view);
+    // ⚠️ 表面必须不透明 —— "谁可见"不能只靠 z 序（2026-11-02 根因修复）。
+    //
+    // 所有标签页的视图都常驻窗口、叠在**同一块 bounds** 上（为什么不"不显示就不挂"
+    // 见下面 2026-10-28 那段：没挂进窗口的视图没有合成表面，ui.screenshot 直接
+    // 0 字节），可见与否只由 `_raiseView` 的置顶决定。但 z 序只决定
+    // **谁在上面**，不保证**上面那张不透**：视图的默认背景是透明的，于是
+    // 一个根背景透明的页面作为顶层文档打开时，透明像素会把**下面那张视图**照出来 ——
+    // 也就是另一个标签页的内容。实测现场（auth.smartedu.cn/uias/login，按 iframe
+    // 浮层设计、html/body 都是 rgba(0,0,0,0)）：活动标签页自己截出来的帧是
+    // RGBA、86.3% 的像素 alpha<255，用户看到的就是"点登录，背景成了百度"，
+    // 而透出来的正是上一次可见的那个百度标签页（它自己的帧是 RGB，0% 透明）。
+    //
+    // 设一个不透明底色 = 把真实浏览器的语义补回来：顶层页面背景透明时显示画布白，
+    // 由这一张自己填白，下面那张永远不参与成像。判据见 e2e paint 的"活动标签页的
+    // 帧不许有透明像素"。
+    try { view.setBackgroundColor('#FFFFFF'); } catch (_) { /* 老版本没有这个方法 */ }
     // 归属在最早的这一刻定下来：后面所有涉及"组"的判断（上限、标签栏、关闭
     // 后清理空组）都读这一条，晚设一步就会出现"页已经在了、但没人认领"的窗口期。
     this._tabGroup.set(tabId, opts.group || tabGroup.HUMAN_GROUP);
     this._tabUsedAt.set(tabId, Date.now());
+    // 组最近什么时候被用过：收养（ensureGroup ③）靠它挑"最可能还想接着干"的那一组。
+    {
+      const g = opts.group ? this._groups.get(opts.group) : null;
+      if (g) g.lastUsedAt = Date.now();
+    }
     // 每个标签页、从出生起就关掉后台节流。以前只在 setActive 里设，于是"从没
     // 被显示过"的标签页永远带着节流：定时器被拉长到 1s、rAF 停摆，站点的轮询/
     // 动画/自动保存全部变慢，而 agent 看起来只是"这一页有点慢"。
     try { view.webContents.setBackgroundThrottling(false); } catch (_) { /* 老版本没有这个方法 */ }
+    // 声音在**出生的这一刻**就定下来。放在这里而不是等 setActive：agent 在后台开一页
+    // 视频，从 newTab 到"人点开它"之间可能隔几分钟，晚设一步就是先响几分钟。
+    // 如果这一页马上要顶到人眼前，下面的 setActive 会把它放开。
+    this._applyMute(tabId);
 
     // Tabs created after a subscribe should inherit the CDP domains already
     // active, so network_response / js_error keep flowing without re-subscribing.
@@ -3775,8 +5025,14 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // window.open 垫片不在这里调：它返回的 Promise 要被下面的首次导航等
     // （见文件末尾 navWhenShimReady），在这里提前调会消耗掉首次注入。
 
-    // Mask automation fingerprint: remove Electron from UA
-    view.webContents.setUserAgent(config.userAgent);
+    // 身份：先按 Electron 的方式设 UA（覆盖 CDP 就绪之前的请求），再把
+    // UA-CH 元数据交给内核。两步用的是**同一个** config.identity，
+    // 所以 UA、sec-ch-ua、navigator.userAgentData 不会各说一套。
+    // AI_BROWSER_IDENTITY=0 时整层跳过，内核用自己那份身份（二分定位用）。
+    if (config.identityEnabled) {
+      view.webContents.setUserAgent(config.userAgent);
+      this._applyIdentity(tabId, view);
+    }
 
     // beforeunload：Electron 侧的等价物。**不处理它会静默拦住导航** —— 既没有
     // 对话框、也没有报错，表现成"点了链接/调了 navigate，页面就是不动"。
@@ -3786,8 +5042,36 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       if (dialogPolicy.allowUnload({ policy })) e.preventDefault();
     });
 
+    // 主框架换了一份文档 = 页面上那份草稿已经不存在了（提交走了，或者人重新加载）。
+    // 只认这一条，不认页内导航：SPA 发私信、发评论走的是 pushState，那时候草稿
+    // 还在（或者刚变成"提交出去的内容"），跟着清等于保护从来没生效过。
+    view.webContents.on('did-navigate', (_e, navUrl) => {
+      this._setDraft(tabId, false);
+      // 这一页现在真的打开了 → 从"失败名单"里划掉，下次返回可以落在它上面
+      // （比如站点恢复了、用户点重试成功了）。
+      try {
+        const failed = this._failedNav.get(tabId);
+        if (failed && navUrl) failed.delete(String(navUrl));
+      } catch (_) { /* 记账失败不许影响导航 */ }
+    });
+    // 风控墙的导航侧记录 + "上一页"追踪（判据要拿这一发对差，见 _recordCaptchaWall）。
+    // 用 did-frame-navigate 而不是只挂 did-navigate：百度的验证经常藏在**子帧**里，
+    // 主框架 URL 一个字都不变。
+    view.webContents.on('did-frame-navigate', (_e, navUrl, httpCode, _statusText, isMainFrame) => {
+      try {
+        const u = String(navUrl || '');
+        // 只看真实的网络导航：我们自己的 loading.html 占位页把目标 URL 塞在 query 里，
+        // 拿它匹配会记一条"自己撞了自己"的假现场。
+        if (!/^https?:/i.test(u)) return;
+        if (CAPTCHA_WALL_RE.test(u)) {
+          this._recordCaptchaWall('nav', tabId, { url: u, status: httpCode, main_frame: !!isMainFrame });
+        }
+        if (isMainFrame) this._lastMainUrl.set(tabId, u);
+      } catch (_) { /* 记录不许影响导航 */ }
+    });
+
     // Intercept window.open / new-window → create new tab instead
-    view.webContents.setWindowOpenHandler(({ url: urlToOpen }) => {
+    view.webContents.setWindowOpenHandler(({ url: urlToOpen, features }) => {
       // 派生标签页跟**打开它的那一个**走：可见页里弹出来的照旧弹到人眼前
       // （浏览器惯例），后台页里弹出来的留在后台 —— agent 流程里登录/预览/
       // 下载这类弹窗极多，每弹一个就抢一次视野等于人没法用电脑。
@@ -3807,9 +5091,18 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
           self.closeTab(victim);
         }
       }
+      // 站点在 window.open 第三参数里请求的几何（width/height/left/top）以前被整份丢掉
+      // —— 于是 420×520 的登录浮层长成整号标签页。判据、缺省、夹取全在纯函数里
+      // （shared/popup_geometry.cjs），这里只负责"对着哪个可用区夹"。
+      let popupRect = null;
+      if (popupGeometry.wantsPopup(features)) {
+        try { popupRect = popupGeometry.popupRect(features, self._expectedBounds(null)); }
+        catch (_) { /* 内容区拿不到（窗口正在销毁）就按整号标签页处理 */ }
+      }
       const childId = self.newTab(urlToOpen, {
         show: shouldShowChildTab({ openerIsVisible: tabId === self.activeTab }),
         group: parentGroup,
+        ...(popupRect ? { popupRect } : {}),
       });
       // Track which source tab opened a new tab so `executeAction` can report the
       // resulting tab and auto-follow it. Generic (any target=_blank / window.open).
@@ -3819,13 +5112,20 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
 
     // 可见与否由调用方决定，但**所有**标签页都挂进窗口、用 z 序决定谁在上面。
     //
-    // 为什么不"不显示就不挂"（2026-10-28 实测）：没挂进窗口的 BrowserView 根本
+    // 为什么不"不显示就不挂"（2026-10-28 实测）：没挂进窗口的视图根本
     // 没有合成表面 —— 读树/点击/输入/导航全都正常（那走的是渲染进程和 CDP 输入），
     // 但 ui.screenshot 拿到 0 字节、ui.paint_check 直接 no-frame。也就是说
     // "后台标签页"会变成一个**看不见也拍不到**的黑盒，而 agent 恰恰靠截图判断
     // "这一页到底画出什么了"。
     // 挂上去、把可见的那个置顶，就同时得到：真实表面（可截图/可自检）+ 人只看到
     // 他该看的那一页。
+    // 弹窗（站点在 window.open 里写了 width/height）：请求来的矩形要在**挂视图之前**
+    // 记下来 —— setActive / _layoutView 都按 _expectedBounds 摆位置，晚记一步就是先按
+    // 整屏铺一次再缩回，那一下用户看得见。
+    // 已经对着当前内容区夹过（setWindowOpenHandler / ai:window_open 那两条入口做的），
+    // 这里只存，不再判特性 —— 判据有一份就够，两处判会判出两种结果。
+    if (opts.popupRect) this._popupRects.set(tabId, opts.popupRect);
+
     const show = opts.show !== false;
     this._attachView(view);
     if (show || this.activeTab === null) {
@@ -3840,13 +5140,15 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     }
 
     // canvas 绘制记录必须在**首个真实导航之前**装好，否则页面早画完了什么都录不到。
-    // 但它又必须在 setActive 之后：BrowserView 还没被加进窗口时，debugger 通道
+    // 但它又必须在 setActive 之后：视图还没被加进窗口时，debugger 通道
     // 不响应（实测 Runtime.enable 直接挂死）。
     // newTab 仍同步返回 tabId（调用方依赖），导航推迟到 hook 装完；安装失败或超时
     // 也照常导航 —— 绝不能因为要录 canvas 就把 tab 卡死。
-    // hook 关闭时（当前默认）走原来的同步导航：把导航推迟成异步会引入时序抖动
-    // （实测 richtext 偶发 110/111），这个代价不值得为一个未验证通过的功能付。
-    if (isCanvasHookEnabled(process.env.AI_BROWSER_CANVAS_HOOK)) {
+    //
+    // 默认不装（见 canvas_monitor.isCanvasHookEnabled）：hook 替换的是页面可见的
+    // 原生 getContext，站点一次 toString 就能发现。只有 AI_BROWSER_CANVAS_HOOK
+    // 命中这个 host、或这个 tab 被 ui.canvas_configure 显式点名过，才付这个代价。
+    if (this._canvasHookWanted(tabId, url)) {
       // CDP 的 await 命令在页面加载**之后**才可用（刚创建的 tab 上会挂死），
       // 所以装 hook 的时机放在首次加载完成。代价是首屏已经画完的内容拿不回来
       // （configure({reload:true}) 可以补齐）。
@@ -3877,7 +5179,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const proceed = () => {
         if (proceeded) return;
         proceeded = true;
-        Promise.resolve(this._ensureWindowOpenShim(tabId, view)).finally(() => {
+        Promise.resolve(this._ensureWindowOpenShim(tabId, view, targetUrl))
+          .finally(() => {
           // 失败也放行：宁可这个 tab 没有垫片，也不能把它卡在占位页。
           signalReady();
           if (targetUrl && wc0 && !wc0.isDestroyed()) {
@@ -3895,9 +5198,23 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
             // 让"正在加载"可被观测：白屏最贵的地方不是慢，是慢得无法和
             // "开错了"区分（见 listTabs 的 state 字段）。
             this._tabNavState.set(tabId, 'loading');
-            wc0.once('did-finish-load', () => {
+            this._pendingNavUrl.set(tabId, targetUrl);
+            // 三个出口，和 navigate() 对称：did-finish-load / did-fail-load / 超时兜底。
+            // 只有第一个的话，这一发 loadURL 一旦失败（域名不存在、连接超时、被我们
+            // 的错误页接管），state 就永久停在 'loading' —— pendingNavUrl() 的闸门是
+            // "仍在 loading"，跟着一起失效，地址栏于是永远挂着一个不会 commit 的目标
+            // （2026-11-02 补，这是既有状态机的洞，pending_url 只是继承了它）。
+            // 每个出口先确认"这一发还是我的导航"：被别的导航盖掉时（did-fail-load 的
+            // -3 ERR_ABORTED 就是这么来的）不能替后来的那次把状态改掉。
+            const settle = () => {
+              if (this._pendingNavUrl.get(tabId) !== targetUrl) return;
+              this._pendingNavUrl.delete(tabId);
               if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
-            });
+            };
+            wc0.once('did-finish-load', settle);
+            wc0.once('did-fail-load', settle);
+            const fallback = setTimeout(settle, 20000);
+            if (fallback.unref) fallback.unref();
             wc0.loadURL(targetUrl).catch(() => {});
           } else {
             // 无目标 URL 的占位 tab（window.open("") 的老站模式）：它本来就
@@ -3916,7 +5233,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       // 这段等待原本是纯白的 about:blank。快站约 4s，慢站实测 70s（GitHub
       // OAuth 直到 ERR_CONNECTION_TIMED_OUT 才切到错误页）—— 用户和 agent
       // 看到的都是"弹出来一个空白页面"，和"垫片没把导航发出去"那个老 bug
-      // （超星"进入学习"）在现象上完全一样，无法区分。
+      // （某教学平台"进入学习"）在现象上完全一样，无法区分。
       // loading.html 只做展示（目标地址 + 转圈），不发请求不跳转，真实导航
       // 仍由上面的 proceed 发起。无目标 URL 的占位 tab（window.open("") 的
       // 老站模式）保持 about:blank：它本来就要停在这里等 location 赋值。
@@ -3924,27 +5241,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       wc0.once('did-finish-load', () => { clearTimeout(guard); proceed(); });
     }
 
-    // Force repaint after load — BrowserView content can be loaded but not
-    // painted by the compositor. Remove + re-add forces a full repaint.
-    //
-    // Hook every navigation signal, not just the two load events. Reported
-    // symptom: page HAS navigated to the new view (agent reads the new DOM /
-    // canvas through the tree and evaluate) but the window keeps showing the
-    // previous one until you click tabs back and forth — clicking a tab is
-    // exactly what calls removeBrowserView + addBrowserView + setBounds, i.e.
-    // it is the only thing that forces the compositor to repaint.
-    //
-    //   did-navigate-in-page — SPA route changes (history.pushState / hash).
-    //     Fires on every router push, which is how canvas-style apps swap views.
-    //   did-frame-finish-load — a sub-frame finished loading. ComfyUI-style
-    //     editors boot inside an iframe long after the top document finished,
-    //     so did-finish-load has already fired and repainted an empty shell.
-    //   did-navigate — any cross-document navigation, including programmatic
-    //     location.href assignment the app does on its own.
     // ⚠️ 导航事件**不挂任何重绘**（2026-10-25 修）。
     //
     // 历史：这条钩子是为了对付"页面已导航但窗口还显示旧画面"，手段是
-    // removeBrowserView + addBrowserView（后来换成 invalidate）。但两者都有代价：
+    // removeChildView + addChildView（后来换成 invalidate）。但两者都有代价：
     // remove/add 会闪一帧白；invalidate() 更麻烦 —— 它强制整页重新栅格化，
     // 而在导航刚开始的那一刻，图层的尺寸还是初始值，于是合成器会先把新页面画进
     // 一个小尺寸 surface 再缩放显示：用户看到的就是"先缩成左上角一小块，闪一下，
@@ -3961,6 +5261,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // （以前只打一行日志，用户看到的是永久白屏）。
     this._attachPaintHook(tabId, view);
     this._attachCrashRecovery(tabId, view);
+    // 对话框盯梢要"渲染器就绪"那一刻才补得上（attach 时往往还太早）—— 钩子挂在
+    // dom-ready / did-navigate 上，见 _attachDialogWatchHook。
+    this._attachDialogWatchHook(tabId, view);
     return tabId;
   }
 
@@ -4009,6 +5312,25 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         code: String(errorCode),
         text: String(errorDescription || ''),
       });
+
+      // 记下"这个地址刚失败过"。
+      //
+      // 为什么必须单独记（2026-11-29，用 ui.history 读真栈得出的结论）：
+      // Chromium 会把失败的那一发留在历史里，条目 url 就是**原始地址**；
+      // 我们再把错误页 loadURL 进去，一次失败就让栈多出两条：
+      //   3  http://127.0.0.1:59999/        ← 失败导航自己占的
+      //   4  file:///…/error_page.html?…    ← 我们追加的
+      // 而 Electron 既没有"删除某条历史"的 API，`loadURL(url,{replace:true})`
+      // 对失败条目也**不生效**（实测：fail_snapshot 里 replace=true，栈里照样
+      // 多一条）。所以只能在返回时把这两条跳过 —— 见 back()。
+      try {
+        let failed = this._failedNav.get(tabId);
+        if (!failed) { failed = new Set(); this._failedNav.set(tabId, failed); }
+        if (validatedURL) failed.add(String(validatedURL));
+        // 上限 50：一张页反复失败会往里灌，但"跳过"这件事只需要最近的一批
+        if (failed.size > 50) failed.delete(failed.values().next().value);
+      } catch (_) { /* 记账失败不许影响错误页 */ }
+
       try {
         if (!target) throw new Error('bad page path');
         view.webContents.loadURL(target);
@@ -4033,38 +5355,22 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         error: String(errorDescription || ''),
         error_page: 'shown',
       });
-      // 错误页本身加载成功后清掉防重入标记，否则同 tab 后续失败都不显示。
+      // 错误页加载完成之后，把"失败的那一发"从历史里**真的删掉**。
+      //
+      // Chromium 会给失败的导航留一条目录（url 就是打不开的地址），加上我们这张
+      // 错误页，一次失败让栈多两条；点返回落回前者 → 重新请求 → 又失败 → 又加一条。
+      // `loadURL(url,{replace:true})` 对失败条目**不生效**（实测 fail_snapshot 里
+      // replace=true，栈照样 +2），但 navigationHistory.removeEntryAtIndex() 可以删
+      // （不能删当前激活的那条 —— 所以放在错误页加载完成之后做，那时激活的是错误页）。
       view.webContents.once('did-finish-load', () => {
         if (this._failureGuard) this._failureGuard.delete(tabId);
+        this._dropFailedEntry(tabId, String(validatedURL || ''));
       });
     });
   }
 
   /**
-   * Attach compositor-repaint hooks to a tab's webContents.
-   * Idempotent per tab: re-registering would schedule redundant remove/add
-   * cycles, so a WeakSet of hooked views guards it.
-   */
-  /**
-   * 已废弃：以前用来给"后来才导航的 tab"补挂重绘钩子。现在导航事件一律不重绘
-   * （原因见 newTab 里的长注释），这里只留一个空实现，避免调用点报错。
-   */
-  _attachRepaintHooks() {}
-
-  _scheduleRepaint(tabId, delay = 120) {
-    const prev = this._repaintTimers.get(tabId);
-    if (prev) clearTimeout(prev);
-    const t = setTimeout(() => {
-      this._repaintTimers.delete(tabId);
-      const view = this._getView(tabId);
-      if (view) this._forceRepaint(view);
-    }, delay);
-    if (t && typeof t.unref === 'function') t.unref();
-    this._repaintTimers.set(tabId, t);
-  }
-
-  /**
-   * Remove + re-add the BrowserView to force the compositor to paint it.
+   * Remove + re-add the view to force the compositor to paint it.
    * Safe for a non-active tab too: the view is re-added in the same position
    * (only the active view is normally attached, so re-adding an inactive one
    * would show it — guard by re-asserting the active view afterwards).
@@ -4114,8 +5420,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *       重新栅格化**（尺寸不变时 setBounds 被 Chromium 直接忽略）。
    *
    * 为什么要分档（2026-10-25 用户报"一闪一闪、大一下小一下"）：
-   * 1px 微调必然触发两次重排，文字会肉眼可见地跳一下；再叠 removeBrowserView /
-   * addBrowserView 还会闪一帧白。把这套放在"每次导航完成 / 每次窗口焦点变化"
+   * 1px 微调必然触发两次重排，文字会肉眼可见地跳一下；再叠 removeChildView /
+   * addChildView 还会闪一帧白。把这套放在"每次导航完成 / 每次窗口焦点变化"
    * 这种高频路径上，就变成了用户看到的抽搐。
    * 所以高频路径一律 soft；只有"确认 surface 尺寸脱节"（scale-mismatch、白屏阶梯）
    * 才付 hard 的代价。
@@ -4196,8 +5502,20 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { ok: false, error: 'no-such-tab', tab: tid };
+    // ⚠️ 视图失效（webContents 悬空/destroyed）以前直接 `return {ok:false, error:'tab-destroyed'}`
+    // —— 而 _auditPaintNow 对 !ok 直接返回，等于**放弃自救**：渲染进程死后用户看到
+    // 永久白屏，日志里却什么都没有（2026-10-30 白屏盲区）。现在把它作为可判定的
+    // view-dead 结论返回，交给 _auditPaintNow 的重建分支处理。
+    if (!isAlive(view)) {
+      const rec = {
+        ok: true, tab: tid, blank: true, verdict: 'view-dead',
+        reason: 'view has no usable webContents (' + liveness(view) + ') — renderer is gone',
+        view_liveness: liveness(view),
+      };
+      this._paintState.set(tid, { ...rec, at: Date.now(), action: 'none' });
+      return rec;
+    }
     const wc = view.webContents;
-    if (!wc || wc.isDestroyed()) return { ok: false, error: 'tab-destroyed', tab: tid };
     const startedAt = Date.now();
 
     let bounds = null;
@@ -4208,13 +5526,17 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     let expected = null;
     let layoutOk = null;
     try {
-      const cb = this.window.getContentBounds();
-      expected = {
-        width: cb.width,
-        height: Math.max(0, cb.height - config.tabBarHeight - (this._bottomInset || 0)),
-      };
+      // 问 _expectedBounds，不是"整号内容区"：弹窗的"该占的地方"就是它请求的那块，
+      // 拿全屏尺寸判它，每一个弹窗都会被记成 layout_mismatch。
+      const exp = this._expectedBounds(tid);
+      expected = { width: exp.width, height: exp.height };
       if (bounds) {
-        layoutOk = bounds.width >= expected.width - 2 && Math.abs(bounds.height - expected.height) <= 2;
+        // 整号页面允许"至少铺满"（宽度可能因夹取略大）；弹窗必须**正好**是那一块 ——
+        // 它变宽了就是"又被谁纠正回整屏"，那正是本条判据要能看见的事。
+        const popup = this._popupRects.has(tid);
+        layoutOk = popup
+          ? Math.abs(bounds.width - exp.width) <= 2 && Math.abs(bounds.height - exp.height) <= 2
+          : bounds.width >= exp.width - 2 && Math.abs(bounds.height - exp.height) <= 2;
       }
     } catch (_) { /* 窗口已销毁 */ }
 
@@ -4278,7 +5600,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       frameError = e && e.message ? e.message : String(e);
     }
 
-    let cls = blankPage.classifyPaint({ stats, dom, bounds });
+    // view_alive 让 classifyPaint 能把"截图为空"分成两种：视图真死（view-dead，要救）
+    // 和只是被遮挡/隐藏（no-frame，不动）。这里 isAlive 一定为 true（开头已挡掉死视图），
+    // 传它是为了口径统一 + 未来若读取路径变化时仍正确。
+    let cls = blankPage.classifyPaint({ stats, dom, bounds, view_alive: isAlive(view) });
     // 渲染口径与视图几何必须相等。不等只有两种原因：用户主动缩放（合法）或
     // **合成器把旧尺寸的 surface 缩进了新 bounds**（就是"内容缩成左上角一小块"）。
     // 用 zoomFactor 把两者分开：页面缩放有明确的 zoom 值，surface 脱节时 zoom 仍是 1。
@@ -4363,26 +5688,30 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const view = this._getView(tabId);
     if (!view || !view.webContents || view.webContents.isDestroyed()) return null;
     let expected;
-    try {
-      const cb = this.window.getContentBounds();
-      expected = {
-        x: 0,
-        y: config.tabBarHeight,
-        width: cb.width,
-        height: Math.max(0, cb.height - config.tabBarHeight - (this._bottomInset || 0)),
-      };
-    } catch (_) { return null; }
+    try { expected = this._expectedBounds(tabId); } catch (_) { return null; }
     let actual;
     try { actual = view.getBounds(); } catch (_) { return null; }
-    const bad = actual.width < expected.width - 2
-      || Math.abs(actual.height - expected.height) > 2
-      || actual.x !== expected.x
-      || actual.y !== expected.y;
-    if (!bad) return { ok: true, expected, actual };
+    if (!this._layoutIsBad(tabId, actual)) return { ok: true, expected, actual };
     // 不一致时先复核一次再动手：窗口刚变化的那一两百毫秒里，getContentBounds 与
     // 视图 bounds 会短暂对不上，此刻"纠正"等于把视图改成中间尺寸 —— 那正是
     // "页面缩成左上角一小块"的成因之一。宁可晚 120ms 修，也不要修错。
     return this._confirmAndFixLayout(tabId, expected, actual);
+  }
+
+  /**
+   * 视图几何和"它该占的地方"对不上吗。
+   * 整号页面历史判据是"宽度至少铺满"（略宽不算错），弹窗反过来必须**正好**是它请求
+   * 的那一块：变宽就是被谁纠正回整屏了，那正是这条审计要能看见的形态。
+   */
+  _layoutIsBad(tabId, actual) {
+    if (!actual) return false;
+    let exp;
+    try { exp = this._expectedBounds(tabId); } catch (_) { return false; }
+    const wBad = this._popupRects.has(tabId)
+      ? Math.abs(actual.width - exp.width) > 2
+      : actual.width < exp.width - 2;
+    return wBad || Math.abs(actual.height - exp.height) > 2
+      || actual.x !== exp.x || actual.y !== exp.y;
   }
 
   _confirmAndFixLayout(tabId, expected, actual) {
@@ -4391,21 +5720,12 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const t = setTimeout(() => {
       try {
         const v = this._getView(tabId);
-        if (!v || !v.webContents || v.webContents.isDestroyed()) return;
-        let cb;
-        try { cb = this.window.getContentBounds(); } catch (_) { return; }
-        const exp = {
-          x: 0,
-          y: config.tabBarHeight,
-          width: cb.width,
-          height: Math.max(0, cb.height - config.tabBarHeight - (this._bottomInset || 0)),
-        };
+        if (!isAlive(v)) return;
+        let exp;
+        try { exp = this._expectedBounds(tabId); } catch (_) { return; }
         let act;
         try { act = v.getBounds(); } catch (_) { return; }
-        const stillBad = act.width < exp.width - 2
-          || Math.abs(act.height - exp.height) > 2
-          || act.x !== exp.x || act.y !== exp.y;
-        if (!stillBad) return;   // 只是中间态，已经自己好了
+        if (!this._layoutIsBad(tabId, act)) return;   // 只是中间态，已经自己好了
         try {
           this._layoutView(v);
           v.webContents.invalidate();
@@ -4415,15 +5735,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       } catch (_) { /* 忽略 */ }
     }, 120);
     if (t.unref) t.unref();
+    // 只返回 deferred：真正的修正在上面的 setTimeout 里做（延迟确认，避免在窗口
+    // 刚变化的中间态把视图改成错尺寸）。曾经这里 return 之后还留着一段"立即修正"
+    // 的旧代码 —— 永远不可达的死代码，2026-10-30 清理。
     return { ok: false, expected, actual, fixed: 'deferred' };
-    try {
-      this._layoutView(view);
-      view.webContents.invalidate();
-    } catch (_) { /* 视图正在销毁 */ }
-    const info = { tab: tabId, expected, actual };
-    recordError('layout_mismatch', info);
-    this._broadcast('layout_mismatch', info);
-    return { ok: false, expected, actual, fixed: true };
   }
 
   /**
@@ -4490,7 +5805,38 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       if (action === 'none') return rec;
 
       const view = this._getView(tabId);
-      if (!view || !view.webContents || view.webContents.isDestroyed()) return rec;
+
+      // view-dead：视图的 webContents 已悬空/销毁。reload() 对它还活着（进程崩溃但
+      // wc 对象还在）的情形有效；对真正悬空（wc === undefined）的情形无效 —— 那种
+      // 情况下**不盲目重建整个 tab**（会丢导航历史/分组/登录态，代价远大于收益，
+      // 用户的页面不是我们的重建试验场），而是如实上报 paint_blank 让人可见。
+      // 无论哪种，都只走一次，绝不成死循环（decidePaintAction 对 view-dead 只有
+      // reload → give-up 两级）。
+      if (res.verdict === 'view-dead') {
+        const why = liveness(view);
+        recordError('paint_view_dead', { tab: tabId, liveness: why, steps });
+        if (action === 'reload' && isAlive(view)) {
+          this._paintSteps.set(tabId, steps + 1);
+          this._paintSelfReload.add(tabId);
+          try {
+            view.webContents.reload();
+            await this._waitFinishLoad(tabId, 10000);
+            await new Promise((r) => { const t = setTimeout(r, 450); if (t.unref) t.unref(); });
+            return this._auditPaintNow(tabId);
+          } catch (_) {
+            this._paintSelfReload.delete(tabId);
+          }
+        }
+        // 悬空或 reload 无效 → give-up，广播出去让人知道（不再静默放过白屏）。
+        const info = { tab: tabId, verdict: 'view-dead', liveness: why, attempts: steps,
+          reason: res.reason, note: 'view cannot be repainted; renderer may need the tab reopened' };
+        this._paintState.set(tabId, { ...res, action: 'give-up', at: Date.now() });
+        recordError('paint_blank', info);
+        this._broadcast('paint_blank', info);
+        return { ...rec, action: 'give-up' };
+      }
+
+      if (!view || !isAlive(view)) return rec;
       if (action === 'repaint') {
         this._paintSteps.set(tabId, steps + 1);
         // 这里必须 hard：被判成白屏/scale-mismatch 时，surface 很可能就是旧尺寸，
@@ -4592,10 +5938,26 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     this._crashHooked.add(view);
     view.webContents.on('render-process-gone', (_e, details) => {
       const reason = (details && details.reason) || 'unknown';
+      const exitCode = details && details.exitCode;
       let url = null;
       try { url = view.webContents.getURL(); } catch (_) {}
-      recordError('render_process_gone', { tab: tabId, reason, exit_code: details && details.exitCode, url });
-      if (reason === 'clean-exit') return;
+      recordError('render_process_gone', { tab: tabId, reason, exit_code: exitCode, url });
+      this._noteRenderDeath(tabId, reason, exitCode);
+
+      // ⚠️ 判据是"**这一页还在不在我们手里**"，不是 reason。
+      //
+      // 2026-11-09 事故：GPU 的 command buffer 失效（stderr:
+      // `command_buffer_proxy_impl ... GPU state invalid`）之后，Chromium 把
+      // 全部渲染进程按 `clean-exit`（exit_code=1）结束掉 —— 9 个标签在同一
+      // 毫秒走这条路。旧代码 `if (reason === 'clean-exit') return;` 于是
+      // **一个都没重载**，用户看到的是永久白屏；而 list_tabs 还报 ready、
+      // paint_check 还报 blank:false（视图对象没销毁，只是渲染进程没了）。
+      //
+      // "真正正常的退出"只有一个特征：tab 已经被 closeTab 从 this.tabs 摘掉，
+      // 或者 webContents 已销毁。剩下的都是非自愿终止，都得救。
+      if (this.tabs.get(tabId) !== view) return;
+      if (view.webContents.isDestroyed()) return;
+
       const last = this._crashReloadAt.get(tabId) || 0;
       if (Date.now() - last < 15000) return;
       this._crashReloadAt.set(tabId, Date.now());
@@ -4607,35 +5969,72 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   /**
+   * 记一次渲染进程退出，并在"几秒内多个一起退出"时落一条 `render_cascade` 汇总。
+   *
+   * 单页崩溃是常态（死法五花八门）；而**多个渲染进程在同一瞬间退出**只有一类
+   * 原因 —— GPU / 网络服务这类共享子进程出问题。2026-11-09 那次只留下 19 条
+   * 各自独立的 render_process_gone（还因为两处监听各记一遍而×2），最后是靠
+   * stderr.log 里的 `command_buffer_proxy_impl` 才认出来是级联，而 stderr 会滚动。
+   * 这里主动汇总一次，"同时死了几个、什么 reason、哪些 tab"一眼可见。
+   *
+   * 不参与 tab 生命周期（只有一个 3 秒窗口），所以不进 shared/tab_state.cjs。
+   */
+  _noteRenderDeath(tabId, reason, exitCode) {
+    const now = Date.now();
+    this._renderDeaths = this._renderDeaths.filter((d) => now - d.at < 3000);
+    this._renderDeaths.push({ tab: tabId, at: now, reason, exit: exitCode });
+    if (this._renderDeaths.length < 2 || this._cascadeTimer) return;
+    // 等 1 秒再汇总：级联里后面的进程往往晚几十到几百毫秒才报，立刻落会把
+    // "9 个"写成"2 个"。
+    this._cascadeTimer = setTimeout(() => {
+      this._cascadeTimer = null;
+      const burst = this._renderDeaths.filter((d) => Date.now() - d.at < 5000);
+      if (burst.length < 2) return;
+      recordError('render_cascade', {
+        count: burst.length,
+        window_ms: 5000,
+        tabs: burst.map((d) => d.tab),
+        reasons: [...new Set(burst.map((d) => d.reason))],
+        exit_codes: [...new Set(burst.map((d) => d.exit))],
+        hint: '多个渲染进程同时退出 = 不是单页崩溃；先看 GPU / 网络服务（stderr.log 的 command_buffer_proxy_impl / network_service_instance_impl）',
+      });
+    }, 1000);
+    if (this._cascadeTimer.unref) this._cascadeTimer.unref();
+  }
+
+  /**
    * Repaint on demand (ui.repaint). The "page shows stale content" case has
    * no observable state to detect it from — the DOM and evaluate already report
    * the NEW page while the compositor shows the OLD one — so the agent needs an
    * explicit "I know this window looks wrong, redraw it" call rather than a
    * heuristic.
+   *
+   * 这次调用就是全部：没有任何地方给重绘排队（曾经的 `_scheduleRepaint` /
+   * `_repaintTimers` / 回执里的 `was_pending` 一起删了 —— 导航事件不挂重绘之后
+   * 就没有调用方，见 newTab 里那段 2026-10-25 的注释），所以也不存在"浏览器本来
+   * 就排了一次，你不用问"这种状态。要确认重绘真的发生了看 `repaint_count`。
    */
   repaint(tabId, opts = {}) {
     const tid = tabId !== undefined && tabId !== null ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { ok: false, error: 'no-such-tab', tab: tid };
-    // Cancel any queued repaint so this one is the last word.
-    const pending = this._repaintTimers.get(tid);
-    // `was_pending` is how a caller tells whether the navigation hooks are
-    // alive: right after a navigation there is normally a queued repaint; once
-    // it has drained, there is none. It also tells the agent "you did not need
-    // to ask, the browser already scheduled one" — i.e. the window was stale
-    // for ~120ms and has since caught up on its own.
-    if (pending) { clearTimeout(pending); this._repaintTimers.delete(tid); }
     const ok = this._forceRepaint(view, { hard: opts && opts.hard === true });
-    return { ok, tab: tid, was_active: tid === this.activeTab, was_pending: !!pending, repaint_count: this._repaintCount || 0 };
+    return { ok, tab: tid, was_active: tid === this.activeTab, repaint_count: this._repaintCount || 0 };
   }
 
   closeTab(tabId) {
     const view = this._getView(tabId);
     if (!view) return false;
-    this.window.removeBrowserView(view);
-    if (view.webContents && !view.webContents.isDestroyed()) {
-      try { view.webContents.debugger.detach(); } catch(e) {}
-      view.webContents.close();
+    // 黑匣子：摘视图 + 销毁 webContents 是另一处"主进程动原生对象"的地方。
+    const flight = flightBegin('native:closeTab', { tab: tabId });
+    try {
+      detach(this.window, view);
+      if (view.webContents && !view.webContents.isDestroyed()) {
+        try { view.webContents.debugger.detach(); } catch(e) {}
+        view.webContents.close();
+      }
+    } finally {
+      flightEnd(flight);
     }
     this.tabs.delete(tabId);
     this._forgetTab(tabId);
@@ -4644,18 +6043,14 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     for (const [token, entry] of this._windowOpenTokens) {
       if (entry.tabId === tabId) this._windowOpenTokens.delete(token);
     }
-    this._windowOpenShimTabs.delete(tabId);
-    this._windowOpenShimReady.delete(tabId);
-    this._tabNavState.delete(tabId);
-    // 对话框状态跟着 tab 走：留着会让下次同 id 的 tab 继承一个不存在的对话框。
-    this._lastDialog.delete(tabId);
-    this._openDialogs.delete(tabId);
-    this._dialogWatched.delete(tabId);
-    // Release per-tab network resources so a closed tab can never leak its
-    // debugger attachment or cached request entries / stale monitors.
+    // per-tab 纯容器的清理由 shared/tab_state.cjs 的 PER_TAB 表统一执行
+    // （唯一清单）。这里不再逐行 delete：两处清单一定会分叉 —— Bug 5 与
+    // 2026-10-30 评估各漏一次，就是这么漏的。有副作用的步骤（detach 调试器、
+    // 释放抓包内存、canvas 账本）也在同一个函数里，但**晚于**纯删除。
     this._cleanupTabResources(tabId);
+
     if (this.activeTab === tabId || this.activeTab === null) {
-      // switch to first remaining tab — must re-addBrowserView
+      // switch to first remaining tab — must re-attach the view
       const first = this.tabs.keys().next();
       this.activeTab = first.done ? null : first.value;
       // 上面是直接改 activeTab（没走 setActive），monitor 不会自己知道；
@@ -4663,12 +6058,17 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       this.networkMonitor.setActiveTab(this.activeTab);
       if (!first.done) {
         const nextView = this._getView(this.activeTab);
-        this.window.addBrowserView(nextView);
+        // 走 _attachView 而不是裸 contentView.addChildView：窗口正在销毁时后者会抛，
+        // 而这一抛会把后面的重排、_syncMute 全跳过 —— 结果 activeTab 已经换了，
+        // 视图和声音却还停在刚关掉的那一页上。
+        this._attachView(nextView);
         this._layoutView(nextView);
         // Force repaint
         nextView.webContents.setBackgroundThrottling(false);
       }
     }
+    // 关掉的如果是"人眼前那一页"，activeTab 已经换人，声音的归属要跟着重算。
+    this._syncMute();
     return true;
   }
 
@@ -4677,6 +6077,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   //    unaffected — each tab owns its own webContents debugger)
   //  - drop cached request entries made on that tab
   _cleanupTabResources(tabId) {
+    // 第一件事：把纯数据容器全部清掉。
+    // 放在最前面是因为它是**纯删除、不会抛**，而后面几步都有副作用（detach 调试器、
+    // 释放抓包内存）——万一哪一步抛了，至少 tabId 不会带着上一任的状态被复用。
+    // 清单只有一份：shared/tab_state.cjs 的 PER_TAB（新增 per-tab 容器必须登记，
+    // 否则 tests/test_tab_state_reset.js 的完整性闸门会红）。
+    tabState.clearPerTab(this, tabId);
+
     const entry = this._cdpTabs.get(tabId);
     if (entry) {
       try { entry.wc.debugger.detach(); } catch(e) {}
@@ -4699,14 +6106,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // tabId 会被复用，媒体文档记录跟着一起清 —— 否则新 tab 一打开就带着
     // 上一个 tab 的「下载」按钮状态（地址对不上时 recordOf 会兜住，但别依赖兜底）。
     if (this.mediaInline) this.mediaInline.forget(tabId);
-    // 白屏自检 / 崩溃自救的 per-tab 状态。不清的话 tabId 会被新 tab 复用，
-    // 新 tab 一开就继承上一任的"已经救过两步"，白屏时直接被判定成 give-up。
-    this._paintState.delete(tabId);
-    this._paintSteps.delete(tabId);
-    this._paintSelfReload.delete(tabId);
-    this._crashReloadAt.delete(tabId);
-    const pt = this._paintTimers.get(tabId);
-    if (pt) { clearTimeout(pt); this._paintTimers.delete(tabId); }
+    // canvas 抓取状态有自己的配额账本与 hook 句柄，需要连带释放；用 forget 而不是
+    // clear —— clear 是"重记"（canvas_configure{clear:true} 用），会保留 mode/hook，
+    // 关 tab 要的是连那个空壳一起删，否则 tabs Map 无界累积（没有淘汰上限）。
+    this.canvasMonitor.forget(tabId);
   }
 
   /** 白屏相关的"值得报出去的结论"；正常页面返回 null（listTabs 不带这个字段）。 */
@@ -4730,10 +6133,18 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     for (const [id, view] of this.tabs) {
       const gid = this.groupOfTab(id);
       const g = this.groupMeta(gid);
+      const state = this._tabNavState.get(id) || 'ready';
+      // url 这一列必须是**已 commit** 的地址 —— agent 拿它判断"到了没有"。把"正在
+      // 请求的地址"写进 url，它会在页面还是上一页的 DOM 时就开始读树/截图。
+      // 加载目标另用 pending_url 说明（判据见 pendingNavUrl）。
+      // isAlive 守卫不是洁癖：视图在遍历这一圈时被销毁，getURL/getTitle 会抛，
+      // 一条抛错会让整个 list_tabs 失败，等于别的 tab 也一起消失。
+      const live = isAlive(view);
+      const pending = this.pendingNavUrl(id);
       list.push({
         id,
-        url: view.webContents.getURL(),
-        title: view.webContents.getTitle(),
+        url: live ? view.webContents.getURL() : '',
+        title: live ? view.webContents.getTitle() : '',
         active: id === this.activeTab,
         // 归属：'human' = 人的页，'agent:<session>' = 某个 agent 的工作区。
         // agent 靠它判断"这一页是不是我的"，人靠它在标签栏归拢。
@@ -4747,13 +6158,24 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         //             是"正在打开"而不是"开错了"，等它，不要重试
         // 'blank'   = window.open("") 的占位 tab，在等站点赋 location
         // 'ready'   = 已就绪（没有记录时也按就绪处理）
-        state: this._tabNavState.get(id) || 'ready',
+        state,
         // 只有 manual 策略下才会长期存在。auto 模式下对话框在打开的瞬间就被
         // 应答了，所以正常情况这个字段不出现 —— 出现即意味着"有人需要点它"。
         ...(this._openDialogs.has(id) ? { dialog: this._openDialogs.get(id) } : {}),
         // 白屏只在与众不同时出现：正常页面不带这个字段（省 token，也不给
         // 调用方制造"每次都要判"的噪音）。出现即"这一页没画出来"。
         ...(this._paintProblem(id) ? { paint: this._paintProblem(id) } : {}),
+        // 加载中时把 pending URL 也暴露给 agent，方便它判断"正在打开的是哪个地址"。
+        ...(pending ? { pending_url: pending } : {}),
+        // 站点用 window.open 的 width/height 请求的浮层（登录框、二维码）。带上矩形
+        // 是因为它**不铺满窗口**：agent 按整屏去理解这一页就会打空。
+        // 取的是视图**当前实际**的矩形，不是当初请求的那份 —— 窗口缩小后浮层被夹过，
+        // 报旧数字等于让 agent 按一块已经不存在的地方行动；getBounds 也会随视图一起
+        // 销毁，所以套在 live 之外再兜一层（list_tabs 不能因为一个 tab 抛错而整发失败）。
+        ...(this._popupRects.has(id) ? { popup: this._livePopupRect(view) } : {}),
+        // 这一页被我们按住了声音。**必须说出来**：截图里视频在动、喇叭却没声，或者人
+        // 反馈"这页没声音"，唯一的判据就是这个字段，不能靠猜。没静音时不给字段。
+        ...(this._mutedTabs.has(id) ? { muted: true } : {}),
       });
     }
     return list;
@@ -4766,29 +6188,60 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   _attachView(view) {
     if (!view || !this.window) return;
     try {
-      const attached = this.window.getBrowserViews ? this.window.getBrowserViews() : [];
-      if (attached.indexOf(view) < 0) this.window.addBrowserView(view);
+      if (!isAttached(this.window, view)) {
+        // 黑匣子：addChildView 是"把一个 NSView 挂进窗口"，AppKit 这边一旦拿到
+        // 失效对象就是 native 段错误，JS 侧什么都记不到。
+        const flight = flightBegin('native:addChildView');
+        try { attach(this.window, view); } finally { flightEnd(flight); }
+      }
     } catch (_) { /* 窗口正在销毁 */ }
   }
 
-  /** 把某个视图提到最上层（= 人看到它）。老版本没有 setTopBrowserView 时退回 remove+add。 */
+  /**
+   * 把某个视图提到最上层（= 人看到它）。
+   *
+   * 实测（Electron 45）：对已在 contentView.children 里的 view 再调
+   * addChildView，它会移到末尾 = 最上层，且**不重建合成表面**。
+   * 所以这里一次调用就够，不要 remove+add —— 那会闪一帧白。
+   */
   _raiseView(view) {
     if (!view || !this.window) return;
-    try {
-      if (typeof this.window.setTopBrowserView === 'function') {
-        this.window.setTopBrowserView(view);
-        return;
-      }
-    } catch (_) { /* 落到下面的兼容路径 */ }
-    try {
-      this.window.removeBrowserView(view);
-      this.window.addBrowserView(view);
-    } catch (_) { /* 已销毁 */ }
+    try { raise(this.window, view); } catch (_) { /* 已销毁 */ }
   }
 
   /** 「人眼前还是启动页」这个判断只对**没被动过**的启动页成立（见 shouldShowNewTab）。 */
   _spendStartupPrivilege() {
     this.startupTab = null;
+  }
+
+  /**
+   * 按 shared/tab_audio.cjs 的判据把这一页的声音按住 / 放开。
+   *
+   * 只在**状态真的变化**时调 setAudioMuted。状态取本进程记的那份，不读
+   * webContents.isMuted()：页面自己也能把 <video> 关掉，那个值会把"我们按住的"和
+   * "页面本来就静音的"混成一件事，而回执里的 `muted` 必须是前者。
+   * 抛错静默 —— 视图正在销毁时这一步本来就没有意义。
+   */
+  _applyMute(tabId) {
+    const view = this._getView(tabId);
+    if (!isAlive(view)) return;
+    const mute = tabAudio.shouldMute({
+      tabId,
+      activeTab: this.activeTab,
+      group: this.groupOfTab(tabId),
+    });
+    if (this._mutedTabs.has(tabId) === mute) return;
+    try { view.webContents.setAudioMuted(mute); } catch (_) { /* 视图正在销毁 */ }
+    if (mute) this._mutedTabs.add(tabId);
+    else this._mutedTabs.delete(tabId);
+  }
+
+  /**
+   * 全表重算。切标签页 / 关标签页之后调 —— 这两件事改变的正是"谁在人眼前"，
+   * 也就是判据里的 activeTab。新建标签页只算自己那一条（见 newTab 里的 _applyMute）。
+   */
+  _syncMute() {
+    for (const tabId of this.tabs.keys()) this._applyMute(tabId);
   }
 
   setActive(tabId) {
@@ -4802,15 +6255,23 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     this.networkMonitor.setActiveTab(tabId);
     const view = this._getView(tabId);
     if (view) {
-      // 只调 z 序：以前是"把所有视图 remove 掉、再 add 一个"，那等于每次切标签页
-      // 都让其余标签页失去合成表面（截图/自检全失效），而且 remove+add 本身会
-      // 闪一帧白。
       this._attachView(view);
       this._raiseView(view);
       this._layoutView(view);
+      // 旧画面残留的可疑路径就是这条：view 被摘下来过（切去别的 tab）时它的 surface
+      // 像素停在最后那一刻，切回来时合成器可能直接复用那张图。默认**不**在这里重绘
+      // —— 切标签页是最高频的动作之一，挂上 1px 微调就变成用户看到的抽搐。
+      // 真的遇到"切回来还是上一页"再开 AI_BROWSER_HOT_REPAINT=hard（判据见 _hotRepaintHard）。
+      if (this._hotRepaintHard()) {
+        try { this._forceRepaint(view, { hard: true }); } catch (_) { /* 视图正在销毁 */ }
+      }
       this._focusWebContents(view);
       view.webContents.setBackgroundThrottling(false);
     }
+    // "谁在人眼前"变了，声音的归属也就变了：新顶上来的一页放开，被顶下去的
+    // agent 页按住（人的页照旧响）。放在 if (view) 外面是因为 view 拿不到时
+    // activeTab 也已经改了，全表重算比"只动这一页"更诚实。
+    this._syncMute();
     return true;
   }
 
@@ -4981,7 +6442,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const out = { ok: true };
       try { out.bounds = this.window.getBounds(); } catch (_) { /* 窗口已销毁 */ }
       try { out.content = this.window.getContentBounds(); } catch (_) { /* 窗口已销毁 */ }
-      out.repaints = { soft: this._repaintCount || 0, hard: this._hardRepaintCount || 0 };
+      // hot_mode 是**当前档位**，soft/hard 两个数是**已经发生过几次**。
+      // 报旧画面问题时先看档位，否则"没生效"和"没开"看起来一模一样。
+      out.repaints = {
+        soft: this._repaintCount || 0,
+        hard: this._hardRepaintCount || 0,
+        hot_mode: this._hotRepaintHard() ? 'hard' : 'soft',
+      };
       const views = {};
       for (const [id, view] of this.tabs) {
         try { views[id] = view.getBounds(); } catch (_) { /* 视图已销毁 */ }
@@ -5012,14 +6479,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   _layoutView(view) {
-    const bounds = this.window.getContentBounds();
-    const inset = this._bottomInset || 0;
-    view.setBounds({
-      x: 0,
-      y: config.tabBarHeight,
-      width: bounds.width,
-      height: Math.max(0, bounds.height - config.tabBarHeight - inset),
-    });
+    // 弹窗按它请求的矩形，其余铺满 —— 判据只在 _expectedBounds 一处，别再抄第二份。
+    view.setBounds(this._expectedBounds(this._tabIdForView(view)));
   }
 
   addSubscription(sessionId, events) {
@@ -5086,6 +6547,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   // are reference-counted so the shared debugger is detached only when the last
   // network AND runtime subscriber both leave.
   _cdpTabs = new Map();            // tabId -> { wc, domains:Set<'Network'|'Runtime'> }
+  _identityApplied = new Set();    // 已通过 CDP 下发 UA-CH 元数据的 tab（供 server_info 观测）
+  // 被 ui.canvas_configure 显式点名的 tab：不受全局开关影响。
+  // "默认关"必须留一条**当前这一页**就能打开的路，否则能力等于没了。
+  _canvasHookForced = new Set();
   _networkSubscribers = new Set(); // sessionIds currently using network events
   _runtimeSubscribers = new Set(); // sessionIds currently using js_error events
 
@@ -5101,9 +6566,30 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   //    截不到页面代码的调用。
   // 2. 用 Runtime.addBinding 安装上报通道（binding 名每 tab 随机，避免跨 tab 串台），
   //    回传在 CDP 的 Runtime.bindingCalled 里收取。
+  /**
+   * 这个 tab 该不该装 canvas hook。两种命中：
+   *   · 被 ui.canvas_configure 显式点过名（本 tab 生命周期内一直算点名）；
+   *   · AI_BROWSER_CANVAS_HOOK 的域名列表命中这个 URL 的 host。
+   * 判据只看"这一页要不要"，不看"agent 有没有在读" —— 读 canvas 之前必须先
+   * configure，那条就是显式点名，不需要在这里再猜一次。
+   */
+  _canvasHookWanted(tabId, url) {
+    if (this._canvasHookForced.has(tabId)) return true;
+    let host = '';
+    try { host = new URL(url).hostname; } catch (_) { /* 相对地址 / about:blank：按未命中 */ }
+    return isCanvasHookEnabled(process.env.AI_BROWSER_CANVAS_HOOK, host);
+  }
+
   async _ensureCanvasHook(tabId, view) {
-    if (!isCanvasHookEnabled(process.env.AI_BROWSER_CANVAS_HOOK)) {
-      this.canvasMonitor.markHook(tabId, false, ['canvas hook disabled via AI_BROWSER_CANVAS_HOOK']);
+    const currentUrl = (() => {
+      try { return view.webContents.getURL(); } catch (_) { return ''; }
+    })();
+    if (!this._canvasHookWanted(tabId, currentUrl)) {
+      this.canvasMonitor.markHook(tabId, false, [
+        'canvas hook 未启用：默认关闭（改的是页面可见的原生 getContext）。'
+        + '要读这一页的 canvas 语义就调 ui.canvas_configure，它会强制装到当前 tab；'
+        + '要长期开启某类站点用 AI_BROWSER_CANVAS_HOOK=host1,host2',
+      ]);
       return false;
     }
     const DEBUG = process.env.AI_BROWSER_CANVAS_DEBUG === '1';
@@ -5122,7 +6608,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         mode: 'semantic',
       });
 
-      // ⚠️ 实测结论：在**刚创建的 BrowserView** 上，await dbg.sendCommand('Runtime.enable')
+      // ⚠️ 实测结论：在**刚创建的视图**上，await dbg.sendCommand('Runtime.enable')
       // 永远不返回（试过 20 秒、8 次重试，全部挂死），而同样"发了不等"的
       // Network.enable 却是生效的。也就是说：命令能送达，但响应在这个阶段回不来。
       // 因此这里一律 **fire-and-forget**，改用 Runtime.evaluate 去**验证**是否真的装上。
@@ -5200,14 +6686,24 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *
    * AI_BROWSER_FOCUS:
    *   auto   (默认) **完全不碰窗口状态**：不 show、不 moveTop、不 focus。
-   *                  CDP 受信输入（Input.dispatchKeyEvent / dispatchMouseEvent）在窗口
-   *                  非前台、最小化、甚至隐藏时依然生效（加上已有的
-   *                  disable-backgrounding-occluded-windows / disable-renderer-backgrounding /
-   *                  disable-background-timer-throttling，后台窗口不会被降频或丢事件）。
+   *                  改的是**页面侧**：给这一页一发 CDP 焦点伪造，让 document 的
+   *                  焦点态与可见性自认正常（见 _focusWebContents）。
+   *                  ⚠️ 这里原先写的是"CDP 受信输入在窗口隐藏时依然生效，后台窗口
+   *                  不会被丢事件" —— 那句话 2026-11-03 被逐杠杆实测**证伪**：被丢的
+   *                  正是模拟输入，条件是那一份文档自报 hidden。不 show 窗口这件事
+   *                  依然成立（而且是不变量），但"输入送得进去"靠的是下面那一招，
+   *                  不是窗口状态。判据与补救见 _inputGate / shared/input_routing.cjs。
+   *                  降频那一半仍然是真的：disable-backgrounding-occluded-windows /
+   *                  disable-renderer-backgrounding / disable-background-timer-throttling
+   *                  让后台窗口不降频 —— 定时器与 rAF 照跑，被丢弃的只有模拟输入。
    *                  这是"无头式运行"的前提：窗口隐藏必须是**稳定状态**，而不是
    *                  "下一次操作就弹回来"。
    *   always        旧行为：每次都 show + moveTop + focus（需要抢焦点时用）。
-   *   never         与 auto 相同（保留这个名字是为了兼容老配置）。
+   *   never         窗口照旧完全不碰（这一条与 auto 相同，保留名字是为兼容老配置）。
+   *                 但页面侧那一招**一并关掉**，代价有实测那么实在：隐藏窗口里
+   *                 每一页都自报 hidden，于是 ui.act 的受信输入结构性地送不进去 ——
+   *                 那种组合下 _inputGate 一律如实失败（e2e/input_routing_ws.cjs 的
+   *                 [B] 阶段钉的就是这个），而不是假装成功。
    *
    * ⚠️ 2026-10-28 之前 auto 会"窗口被最小化/隐藏就 restore + showInactive"，
    * 依据是当时的产品不变量"窗口必须真实可见"。多 agent 并用之后这条不变量反过来
@@ -5243,6 +6739,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     if (opts.clear) this.canvasMonitor.clear(tid);
     const view = this._getView(tid);
     if (view) {
+      // canvas_configure 就是"显式点名"：这一页要读 canvas 语义，所以即便全局
+      // 开关关着（默认）也给这个 tab 装上。
+      this._canvasHookForced.add(tid);
       await this._ensureCanvasHook(tid, view);
       // 只有调用方显式要求才重载：hook 对"安装之前已经画完"的内容无能为力，
       // 重载是唯一能拿到完整绘制历史的办法 —— 但它会丢掉用户当前状态，
@@ -5307,19 +6806,82 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   //
   // 应答走 CDP `Page.handleJavaScriptDialog`：该命令由浏览器进程处理，不需要
   // 渲染器，所以对话框阻塞页面时它照样生效。
-  _ensureDialogWatch(tabId, view) {
-    if (this._dialogWatched.has(tabId)) return;
-    this._dialogWatched.add(tabId);
-    const wc = view && view.webContents;
-    if (!wc || wc.isDestroyed()) { this._dialogWatched.delete(tabId); return; }
+  /**
+   * 给这个 tab 装上"对话框盯梢"，并且**只有确认 Page 域真的启用了才算装上**。
+   *
+   * 为什么必须确认：`Page.javascriptDialogOpening` 只在 Page 域启用之后才广播，而
+   * alert/confirm 是浏览器进程画的原生 sheet —— 它一打开就把渲染器冻住，此后任何要
+   * 排队的命令都进不去，只能由浏览器进程应答（`Page.handleJavaScriptDialog`）。
+   * 收不到事件 = 解不开 = 这条 tab 从此每条命令都超时。
+   *
+   * 旧实现是 attach 那一刻发一条 `Page.enable` **不等回执**、并且当场把 tab 记成
+   * "已盯梢"。而 attach 恰恰最常发生在导航中/渲染器还没就绪的时候（本文件好几处都
+   * 踩过：那时 Page.enable 会挂住或被拒），于是这条 tab 永远不会再试第二次。
+   * 以前 background_ws 的 B2 是绿的，靠的是截图的 CDP 档顺手又发了一次 enable ——
+   * 2026-11-03 把取帧档位改成 surface 优先之后，那层巧合没了，缺陷当场暴露：
+   * 一个 alert 把整条 tab 冻到测试结束（act 超时 → get_tree 超时 → navigate 超时 →
+   * 窗口连最小化都做不动）。
+   *
+   * 现在：回执成功才记账，失败就留给下一个时机（文档就绪、动作之前）再补。
+   * 幂等，且同一 tab 同时只发一条 enable。
+   *
+   * @returns {Promise<boolean>} 这条 tab 现在有没有被盯住
+   */
+  async _armDialogWatch(tabId, view) {
+    if (this._dialogWatched.has(tabId)) return true;
+    const v = view || this._getView(tabId);
+    if (!v || !v.webContents || v.webContents.isDestroyed()) return false;
+    if (this._dialogWatchArming.has(tabId)) return false;
+    this._dialogWatchArming.add(tabId);
     try {
-      // 只有 Page 域启用后才会收到 javascriptDialogOpening。空文档上这条命令
-      // 可能挂住，所以不 await（挂住也无害：只是这个 tab 收不到事件，动作超时
-      // 时还有 recoverBlockedTab 的兜底探测）。
-      wc.debugger.sendCommand('Page.enable').catch(() => {});
-    } catch (_e) {
-      this._dialogWatched.delete(tabId);
+      // 复用 _ensureCdp 的 attach 与域记账：它自己就规定"enable 失败要撤销记账"
+      // （2026-10-31），盯梢要的是同一份事实，不该另立一套状态。
+      const p = this._ensureCdp(tabId, v, 'Page');
+      if (!p) {
+        // 没 promise = 要么 Page 早就启用过，要么压根没挂上调试器。用域账本分清这两者，
+        // 绝不能把"没 attach"记成"已经盯住"。
+        const entry = this._cdpTabs.get(tabId);
+        const armed = !!(entry && entry.domains.has('Page'));
+        if (armed) this._dialogWatched.add(tabId);
+        return armed;
+      }
+      try {
+        await withDeadline(p, this._dialogArmBudgetMs(), 'page_enable_dialog_watch');
+      } catch (_) {
+        return false;             // 渲染器没接单：不算装上，下一个时机再补
+      }
+      this._dialogWatched.add(tabId);
+      return true;
+    } finally {
+      this._dialogWatchArming.delete(tabId);
     }
+  }
+
+  /**
+   * 导航后补装盯梢（幂等钩子）。
+   *
+   * attach 的那一刻往往是这条 tab 最不具备"命令能被接单"条件的时刻；文档就绪之后才
+   * 是该发 Page.enable 的时候。所以除了 attach 时顺手试一次，每次主文档导航完成都再
+   * 试一次 —— 已经盯住了就只有集合查一次，不发消息。
+   */
+  _attachDialogWatchHook(tabId, view) {
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    if (!this._dialogWatchHooked) this._dialogWatchHooked = new WeakSet();
+    if (this._dialogWatchHooked.has(wc)) return;
+    this._dialogWatchHooked.add(wc);
+    const retry = () => { this._armDialogWatch(tabId, view); };
+    wc.on('dom-ready', retry);
+    wc.on('did-navigate', retry);
+    // 文档没了 = 这条 tab 的 Page 域状态没了（调试器也随之失效）—— 账本跟着清，
+    // 否则"已盯梢"变成一句没人能验证的谎。
+    wc.on('destroyed', () => { this._dialogWatched.delete(tabId); });
+  }
+
+  /** 补装盯梢时给 Page.enable 的预算（毫秒）。env 可调是为了在单测里不真的等 1.5s。 */
+  _dialogArmBudgetMs() {
+    const v = Number(process.env.AI_BROWSER_DIALOG_ARM_MS);
+    return Number.isFinite(v) && v >= 50 ? v : 1500;
   }
 
   /** 当前策略（实例字段优先，便于测试/诊断；否则读环境变量）。 */
@@ -5431,12 +6993,32 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
         // 任何 tab 一旦挂上 CDP，就顺手盯住对话框：漏掉一个 alert 会让整条 tab
         // 永久卡死（渲染器被阻塞，后续每条命令都超时）。
-        this._ensureDialogWatch(tabId, view);
+        // 不等回执：attach 常常正赶上渲染器没就绪，那次 enable 多半落空 ——
+        // 落空不算装上，由 dom-ready / did-navigate / 动作之前各补一次（见 _armDialogWatch）。
+        this._armDialogWatch(tabId, view);
       }
       const entry = this._cdpTabs.get(tabId);
       if (!entry.domains.has(domain)) {
-        wc.debugger.sendCommand(domain + '.enable');
+        // ⚠️ 记账必须能被撤销（2026-10-31 复核）。
+        // 原实现是 `sendCommand(...); domains.add(domain)` —— 发出即算启用。
+        // 一旦 enable 被 reject（导航中 / 域不可用），domains 里就**永久**留着
+        // 一个没启用的域，之后所有依赖它的命令（Runtime.evaluate / Network.*）
+        // 都以"看起来可用"的姿态失败，查起来像是工具本身坏了。
+        // 这里返回 promise 并挂拒绝处理：失败就删掉记账、落盘一条原因，下次重试。
         entry.domains.add(domain);
+        const p = wc.debugger.sendCommand(domain + '.enable');
+        if (p && typeof p.then === 'function') {
+          p.catch((e) => {
+            try { entry.domains.delete(domain); } catch (_e) {}
+            recordError('cdp_enable_failed', {
+              tab: tabId,
+              domain,
+              message: String((e && e.message) || e).slice(0, 300),
+              note: 'CDP 域启用失败，已撤销记账（下次调用会重试）',
+            });
+          });
+        }
+        return p;
       }
     } catch (e) { /* mid-navigation / already-attached elsewhere; skip this tab */ }
   }
@@ -5461,7 +7043,28 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     return placeholder.placeholderUrlFor(path.join(__dirname, '../renderer/loading.html'), targetUrl);
   }
 
-  _ensureWindowOpenShim(tabId, view) {
+  /**
+   * 这个 URL 的站点要不要 window.open 垫片（AI_BROWSER_POPUP_SHIM）。
+   *
+   * 默认**关**：垫片替换的是页面可见的原生 `window.open`，站点一次 toString
+   * 就看得见；而它服务的只是一个很窄的老站写法（`window.open("")` 之后
+   * 给返回的窗口赋 location）。把全站付的指纹代价换成按域开，值。
+   * 老站模式在原生路径下的表现回到垫片出现之前：window.open 返回 null。
+   */
+  _popupShimWanted(url) {
+    const policy = identityUtil.parseHostSwitch(process.env.AI_BROWSER_POPUP_SHIM);
+    if (policy.mode === 'all') return true;
+    if (policy.mode === 'off') return false;
+    let host = '';
+    try { host = new URL(url).hostname; } catch (_) { /* 空 url / 相对地址：按未命中 */ }
+    return identityUtil.hostMatches(host, policy.hosts);
+  }
+
+  _ensureWindowOpenShim(tabId, view, url) {
+    const targetUrl = url || (() => {
+      try { return view && view.webContents ? view.webContents.getURL() : ''; } catch (_) { return ''; }
+    })();
+    if (!this._popupShimWanted(targetUrl)) return Promise.resolve(false);
     if (this._windowOpenShimTabs.has(tabId)) return Promise.resolve(true);
     this._windowOpenShimTabs.add(tabId);
     // async IIFE：注入要 await（Page.enable → addScript 有序），但函数本身
@@ -5502,6 +7105,95 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         return false;
       }
     })();
+  }
+
+  /**
+   * 把浏览器身份交给内核：UA + UA-CH 元数据 + Accept-Language 一次下发。
+   *
+   * 为什么不能只靠 webContents.setUserAgent：那条改的**只有 UA 字符串**，
+   * 内核的 client hints 仍按自己那一套算。实测（2026-11-01，postman-echo）：
+   * 文档导航请求里 sec-ch-ua 三个头**一个都不发**，而同页 fetch 却发
+   * `"Chromium";v="130"`（没有 Google Chrome 品牌），UA 却写着
+   * `Macintosh … Chrome/130.0.0.0` —— UA / 头 / 页面 JS 三处各说一套。
+   * CDP 这条带上 userAgentMetadata，由内核同时供给 header 与
+   * navigator.userAgentData，不需要往页面 world 注入任何脚本。
+   *
+   * 时序：命令在 renderer 刚就绪时**响应回不来**（本文件多处踩过），所以
+   * 发了不等；生效与否由 ui.server_info 的 identity 字段暴露，不靠猜。
+   */
+  _applyIdentity(tabId, view) {
+    try {
+      const wc = view.webContents;
+      if (!wc || wc.isDestroyed() || typeof wc.debugger?.sendCommand !== 'function') return false;
+      if (!this._cdpTabs.has(tabId)) {
+        wc.debugger.attach('1.3');
+        const entry = { wc, domains: new Set() };
+        this._cdpTabs.set(tabId, entry);
+        wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
+        // 不等回执：attach 常常正赶上渲染器没就绪，那次 enable 多半落空 ——
+        // 落空不算装上，由 dom-ready / did-navigate / 动作之前各补一次（见 _armDialogWatch）。
+        this._armDialogWatch(tabId, view);
+      }
+      let locale = '';
+      try { locale = app.getLocale(); } catch (_) { /* app 未就绪：Accept-Language 走内核默认 */ }
+      const p = wc.debugger.sendCommand('Network.setUserAgentOverride', {
+        userAgent: config.identity.userAgent,
+        acceptLanguage: identityUtil.acceptLanguageOf(locale),
+        userAgentMetadata: config.identity.metadata,
+      });
+      if (p && typeof p.catch === 'function') {
+        p.catch((e) => recordError('identity_override_failed', {
+          tab: tabId,
+          message: String((e && e.message) || e).slice(0, 300),
+          note: 'UA-CH 元数据未生效，页面读到的 navigator.userAgentData 会与 UA 不一致',
+        }));
+      }
+      this._identityApplied.add(tabId);
+      return true;
+    } catch (e) {
+      recordError('identity_override_failed', {
+        tab: tabId,
+        message: String((e && e.message) || e).slice(0, 300),
+        note: 'CDP 会话没建起来，身份只落到 webContents.setUserAgent 那一层',
+      });
+      return false;
+    }
+  }
+
+  /**
+   * 当前身份 + 已下发到内核的 tab 列表。ui.server_info 用它回答
+   * "这一版到底有没有把 UA-CH 送进去"，而不是让人去猜 UA 与 hints 是否同源。
+   */
+  identityInfo() {
+    const md = config.identity.metadata;
+    return {
+      user_agent: config.identity.userAgent,
+      // 身份层是否真的挂上了（AI_BROWSER_IDENTITY=0 时是 false，内核用自己的那份）。
+      // 二分定位时必须先看这一行，否则"关掉身份再试"会被读成"身份没生效"。
+      identity_override: config.identityEnabled === true,
+      chrome_version: config.identity.chromeVersion,
+      // 声称版本与真实内核版本**分开报**：二分实验（AI_BROWSER_CHROME_VERSION）
+      // 改了前者，诊断口必须让人一眼看出这一发是"声称 156、内核还是 130"。
+      claimed_version: config.identity.claimedVersion,
+      // 'chromium' = 只报 Chromium（线上默认）；'chrome' = 冒名 Google Chrome（只用于对照实验，
+      // 这个形状下 Google 登录必被拒，见 identityInfo 上面那段与 shared/browser_identity.cjs）。
+      brands_mode: config.identity.brands_mode,
+      // UA 里的产品 token。空串意味着这条 UA 是一条"纯 Chrome"——Google 登录会按
+      // Chrome 的自证标准判（rrk=46）。这一行让"UA 被自定义掉了 token"一眼可查。
+      product_token: config.identity.product || '',
+      platform: md.platform,
+      platform_version: md.platformVersion,
+      // brands 可能是 undefined（内核大版本不在 GREASE 表里就不下发），诊断口不许因此抛错。
+      brands: (md.brands || []).map((b) => `${b.brand};v="${b.version}"`),
+      override_applied_tabs: Array.from(this._identityApplied),
+      // 导航请求的 sec-ch-ua* 由 webRequest 出口补（内核不发，见 uaClientHintsOf
+      // 注释）。这两条让"补没补上、补了多少次"可查，不靠猜。
+      navigation_hints_bridge: this._clientHintBridge === true,
+      navigation_hints_added: this._clientHintAdded || 0,
+      // 高熵头按授权发：这一条报"哪些 origin 被服务端授权过"，配合
+      // tools/_oneoff/wire_product.cjs（读服务器收到的头）能直接看出补没补上。
+      accept_ch_origins: (this._acceptChGrants && this._acceptChGrants.keys()) || [],
+    };
   }
 
   // 抓包用的 Network 域：默认在 tab 创建后、首个导航前启用。
@@ -5579,7 +7271,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
 
   _onCdpMessage(tabId, method, params) {
     // 浏览器级对话框：**必须在最前面处理**，且不能受任何订阅条件限制 ——
-    // 它决定这条 tab 会不会被永久冻结（见 _ensureDialogWatch 注释）。
+    // 它决定这条 tab 会不会被永久冻结（见 _armDialogWatch 注释）。
     if (method === 'Page.javascriptDialogOpening') {
       this._handleDialogOpening(tabId, params).catch(() => {});
       return;
@@ -5748,13 +7440,11 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       try { pending.reject(new Error('PageManager closing')); } catch (e) {}
     }
     this._pendingRequests.clear();
-    // Same reasoning as closeTab: baselines and queued repaints belong to tabs
-    // that are about to stop existing.
+    // Same reasoning as closeTab: baselines belong to tabs that are about to
+    // stop existing.
     this._snapshots.clear();
     this.downloadMonitor.clearAll();
     if (this.mediaInline) this.mediaInline.clearAll();
-    for (const t of this._repaintTimers.values()) clearTimeout(t);
-    this._repaintTimers.clear();
     for (const [id, view] of this.tabs) {
       if (view.webContents && !view.webContents.isDestroyed()) {
         view.webContents.close();
@@ -5763,8 +7453,6 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     this.tabs.clear();
     ipcMain.removeAllListeners('ai:tree');
     ipcMain.removeAllListeners('ai:action_result');
-    ipcMain.removeAllListeners('ai:evaluate_result');
-    ipcMain.removeAllListeners('ai:diff');
     ipcMain.removeAllListeners('ai:event');
   }
 }

@@ -9,8 +9,8 @@
 
 | 项 | 值 |
 |---|---|
-| 架构 | Electron 33 + ESM；主进程 = WS JSON-RPC 服务 + CDP 网络监控；渲染端 preload = 语义提取/动作执行/事件观测 |
-| 对外入口 | ① MCP server（`browse_*` 工具，stdio）② WS JSON-RPC（`ui.*`，`ws://127.0.0.1:9223`）③ Skills（read-webpage / web-network-monitor / content-publish） |
+| 架构 | Electron 45 + ESM；主进程 = WS JSON-RPC 服务 + CDP 网络监控；渲染端 preload = 语义提取/动作执行/事件观测 |
+| 对外入口 | ① MCP server（`browse_*` 工具，stdio）② WS JSON-RPC（`ui.*`，`ws://127.0.0.1:9223`）③ Skills（ai-browser / read-webpage / content-publish） |
 | 单测 | `npm test`（Vitest，jsdom 环境） |
 | 集成真实层 | `npm run smoke`（真实 Electron + 本地 CSP 页，自包含，失败退出码非零） |
 | 真实站点 E2E | `node e2e/e2e_realsites.cjs`（需已登录态，外网） |
@@ -47,7 +47,7 @@
 | 执行动作 | `ui.act` / `browse_act` | click/type/setContent/select/clear/focus/hover/scroll_to/submit/toggle | DOM 按真实期望变化（计数/值/焦点/禁用态） | U(部分)/S |
 | 页面求值 | `ui.evaluate` / `browse_evaluate` | 任意 JS 表达式/函数 | 返回 JSON 值（含 CSP 严格站） | S |
 | 事件订阅 | `ui.subscribe` / `browse_subscribe` | 订阅 dom_change/state_changed/captcha/message/js_error/network_response | 页面变化时收到对应事件 | 手动 |
-| 抓包 | `browse_network_body`/Skill `web-network-monitor` | 触发行 {{a}} 接口 | 拿到请求/响应体 | 手动 |
+| 抓包 | `browse_network`（配方见 `skills/ai-browser/references/network.md`） | 触发行 {{a}} 接口 | 拿到请求/响应体 | 手动 |
 | 等待 | `ui.wait` | 动态元素出现/消失 | 条件满足后返回 | 手动 |
 | 滚动 | `ui.scroll` / `browse_scroll` | 长页面 | `scroll_y` 变化、树 relayout | 手动 |
 | 标签 | `ui.{new,list,set_active,close}_tab` / `browse_*` | 多标签 CRUD + 切换 + 上下文切换 | 计数/活动态/`document.title`/URL 正确 | S |
@@ -102,7 +102,7 @@
 
 白盒 = 按实现分支设计用例，保证每个模块/关键分支被测。逐模块列**已覆盖**与**缺口(GAP)**。
 
-### 3.1 协议与消息 `src/shared/protocol.js` —（Vitest 已覆盖，`U`）
+### 3.1 协议与消息（`src/shared/protocol.js` 已于 2026-10-31 删除：只被它自己的单测引用，生产从未用它校验。见 docs/AUDIT-VERIFY-2026-10-31.md）
 Request/Response/Error/Event 构造、非法 JSON/版本校验、方法白名单、错误码（标准 + 自定义）。**GAP**：无——已达分支充分。
 
 ### 3.2 语义提取 `src/preload/extractor.cjs` —（`U` + 部分 `S`）
@@ -138,7 +138,7 @@ tab CRUD、request-id 并发匹配、`_pendingRequests` 清理、closeTab `_clea
 
 | 资产 | 位置 | 覆盖 | 运行 | 状态 |
 |---|---|---|---|---|
-| 协议单测 | `tests/test_protocol.js` (14) | 协议/错误码 | `npm test` | U |
+| 协议单测 | （已随 `protocol.js` 删除） | 协议/错误码改由 `test_ws_handlers` / `test_ws_auth` 覆盖 | `npm test` | U |
 | 提取单测 | `tests/test_semantic_extractor.js` (16) | extractor | `npm test` | U |
 | 动作单测 | `tests/test_action_binder.js` (10) | actions | `npm test` | U |
 | 观测单测 | `tests/test_state_tracker.js` (5) | watcher | `npm test` | U |

@@ -75,6 +75,33 @@ describe('normalizeAxTree() — semantic layer fusion', () => {
   });
 });
 
+  // Chromium 156 起，focusable 的属性类型是 `booleanOrUndefined`（disabled 仍是
+  // `boolean`）。旧判据只认 `boolean`，于是整层的 focusable 被静默丢掉 ——
+  // 读树的人看不出"这个容器能不能聚焦/是不是控件"，agg 也跟着失效。
+  // 2026-11-29 wrapper 套件就是被这条打红的。
+  it('AX-013: booleanOrUndefined 的 focusable 也要进 states（内核换了类型名）', () => {
+    const rawBoolOrUndef = [
+      node(1, 'generic', '', {
+        props: [{ name: 'focusable', value: { type: 'booleanOrUndefined', value: true } }],
+        childIds: [2],
+      }),
+      node(2, 'StaticText', '整段预览文字', { props: [] }),
+    ];
+    const t = normalizeAxTree(rawBoolOrUndef);
+    const n = byId(t, 'ax-1');
+    expect(n.states).toContain('focusable');
+  });
+
+  it('AX-014: 值为 false / undefined 的 booleanOrUndefined 不许当成 state', () => {
+    const rawFalse = [
+      node(1, 'generic', '', { props: [{ name: 'focusable', value: { type: 'booleanOrUndefined', value: false } }] }),
+      node(2, 'generic', '', { props: [{ name: 'focusable', value: { type: 'booleanOrUndefined' } }] }),
+    ];
+    const t = normalizeAxTree(rawFalse);
+    expect(byId(t, 'ax-1').states).not.toContain('focusable');
+    expect(byId(t, 'ax-2').states).not.toContain('focusable');
+  });
+
 describe('modalsFromAx()', () => {
   it('AX-008: derives modal + its buttons from AX role=dialog, no class lookup', () => {
     const raw = [
@@ -137,7 +164,7 @@ describe('mergeFrameTrees() — OOPIF down-drill (P0)', () => {
 
   it('AX-015: 只读内容节点（heading/listitem/cell）必须被保留 —— 否则正文整片消失', () => {
     // 事故：lift() 只留 `actions.length > 0` 的节点，于是跨进程帧里的标题/列表/
-    // 表格单元被丢掉第二次（第一次是采集端选择器）。泛雅章节列表就是这样消失的。
+    // 表格单元被丢掉第二次（第一次是采集端选择器）。某教学平台章节列表就是这样消失的。
     const textTree = {
       id: 'frame-1', role: 'generic', label: 'frame', states: [], actions: [],
       bounds: { x: 0, y: 0, width: 0, height: 0 },
@@ -158,10 +185,10 @@ describe('mergeFrameTrees() — OOPIF down-drill (P0)', () => {
   it('AX-016: 门节点带上绝对 src（树里出现的东西要能直接打开）', () => {
     const subTree = { id: 'frame-2', role: 'generic', label: 'f', children: [] };
     const merged = mergeFrameTrees(mainTree, [{
-      key: 'frame-2', label: 'f', src: 'https://mooc2-ans.xidian.edu.cn/mooc2-ans/mycourse/studentcourse?x=1', tree: subTree,
+      key: 'frame-2', label: 'f', src: 'https://course.example.com/app/course/list?x=1', tree: subTree,
     }]);
     const gate = merged.children.find((c) => c.id === 'frame-2');
-    expect(gate.src).toBe('https://mooc2-ans.xidian.edu.cn/mooc2-ans/mycourse/studentcourse?x=1');
+    expect(gate.src).toBe('https://course.example.com/app/course/list?x=1');
   });
 });
 

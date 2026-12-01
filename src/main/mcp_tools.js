@@ -11,14 +11,14 @@ export const MCP_TOOLS = [
   {
     name: 'browse_navigate',
     title: 'Navigate tab',
-    description: 'Navigate your tab to a URL. Returns at the requested milestone (default: DOM ready) — it does not wait for load, which SPAs often never fire.',
+    description: 'Use when the user wants to open a page or reach a URL in your tab, before reading or acting. Returns at the milestone (default: DOM ready), not load, which SPAs never fire.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: 'URL to navigate to.' },
         tab: { type: 'integer', description: 'Tab id; omit → session default.' },
-        wait_until: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'How far to wait. commit = navigation committed (fastest, content may not be painted); domcontentloaded = DOM ready (default, safe for SPAs); load = also subresources (can hang forever on pages that never fire load).' }
+        wait_until: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'commit=fastest, unpainted; domcontentloaded=default; load=may hang on SPAs.', }
       },
       required: ['url']
     }
@@ -26,7 +26,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_get_tree',
     title: 'Read semantic tree',
-    description: 'Return the page semantic tree (roles, labels, actions, bounds). Root adds editors (primary) when 2+ editable.',
+    description: 'Use to read the page: every element as a node with role, label, id and its actions. This is how you see the screen and find click targets. subset:"interactive" saves tokens.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -42,7 +42,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_act',
     title: 'Act on element',
-    description: 'Act on a data-ai-id element. type appends at caret, setContent replaces all. page_changed:false = dispatched but page unchanged (wrapper).',
+    description: 'Use to click, type, fill, select, upload or press keys — the act that does the work. target = an id from browse_get_tree, never visible text. type appends at caret; setContent replaces all.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -123,6 +123,20 @@ export const MCP_TOOLS = [
     }
   },
   {
+    name: 'browse_fill',
+    title: 'Fill a field by name',
+    description: 'Use to fill a form field by name — real keys, blur, readback. Prefer over DOM assignment; does not save.',
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        field: { type: 'string', description: 'Field label from browse_get_tree.' },
+        value: { type: 'string', description: 'Replacement text.' }
+      },
+      required: ['field', 'value']
+    }
+  },
+  {
     name: 'browse_evaluate',
     title: 'Run page JavaScript',
     description: 'Run a JS expression in the page context and return its value. Promises are awaited (async IIFEs return their resolved value, not {}).',
@@ -155,7 +169,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_wait',
     title: 'Wait for condition',
-    description: 'Poll the page until a condition holds or timeout. Conditions: button_enabled, modal_appeared, text_contains, url_contains.',
+    description: 'Poll until a condition holds or timeout.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -172,7 +186,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_auth_state',
     title: 'Check login / auth-wall state',
-    description: 'Is this tab still logged in, or bounced to a login wall? auth_wall.detected=true means stop debugging and re-authenticate first. logged_in is heuristic; auth_wall is the signal to trust.',
+    description: 'Still logged in, or bounced to a wall? auth_wall.detected=true → re-authenticate, stop debugging.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -184,7 +198,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_screenshot',
     title: 'Screenshot the viewport',
-    description: 'Screenshot the viewport (base64). Use FIRST when an action misbehaves: the tree cannot show overlays, canvas, occlusion or glitches. Warns about visible password inputs.',
+    description: 'Screenshot the viewport (base64). Use FIRST when an action misbehaves — the tree cannot show overlays, occlusion or glitches. Warns about password inputs.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -195,7 +209,7 @@ export const MCP_TOOLS = [
         fullPage: { type: 'boolean', description: 'Capture the full scrollable page, not just the viewport. Cannot be combined with clip.' },
         clip: {
           type: 'object',
-          description: 'Capture a rectangle in CSS pixels: {x, y, width, height, scale?}. Use to zoom into one element when the viewport shot is too small to read.',
+          description: 'CSS-pixel rectangle {x,y,width,height,scale?}; zoom into one element.',
           properties: {
             x: { type: 'number' },
             y: { type: 'number' },
@@ -203,6 +217,11 @@ export const MCP_TOOLS = [
             height: { type: 'number' },
             scale: { type: 'number', description: 'Device scale factor, 0-4. Default 1.' }
           }
+        },
+        source: {
+          type: 'string',
+          enum: ['auto', 'surface', 'cdp'],
+          description: 'auto|surface|cdp; receipt echoes source.',
         }
       }
     }
@@ -210,7 +229,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_tabs',
     title: 'Tabs',
-    description: 'Tabs: list/new/close/switch/window. Yours are grouped and capped. switch = default; add show:true. new never steals the view unless show:true. window = hide/show.',
+    description: 'Tabs: list/new/close/switch/window. Yours are grouped and capped; new never steals the view unless show:true.',
     // 合并前是 4 个工具（list / new / close / set_active），每个只承载一个动词。
     // 合并后 destructiveHint 只能是 false —— 否则 op=list 也会被标成破坏性操作；
     // close 的破坏性写在 description 里。这是合并的唯一语义代价，接受。
@@ -218,7 +237,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list = every tab; new = open; close = close; switch = default; window = hide/show.' },
+        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list/new/close/switch/window; switch = default.' },
         tab: { type: 'integer', description: 'close / switch: the target tab id; omit → session default.' },
         url: { type: 'string', description: 'new: open at this URL (default about:blank).' },
         show: { type: 'boolean', description: 'new: bring it to the front (default: background); switch: same (default: false).' },
@@ -230,7 +249,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_network',
     title: 'Inspect network',
-    description: 'Query captured HTTP requests: list/get/clear/configure. Captures headers and POST bodies; sensitive headers redacted. Each op reads its own group: filters / include / body_offset / configure.',
+    description: 'Query captured HTTP requests: list/get/clear/configure. Headers and POST bodies captured; sensitive headers redacted. Each op reads its own group.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -289,7 +308,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_canvas',
     title: 'Read canvas',
-    description: 'Read <canvas> via captured draw calls (not pixels): list, read texts/regions, configure, or capture a PNG fallback. 2D text comes from fillText, so no OCR; WebGL is opaque.',
+    description: 'Read <canvas> from captured draw calls, not pixels: list/read/configure/capture. 2D text comes from fillText, so no OCR; WebGL is opaque.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -301,7 +320,8 @@ export const MCP_TOOLS = [
         since_seq: { type: 'integer', description: 'read: cursor from pagination.next_seq.' },
         limit: { type: 'integer', description: 'read: page size (default 200, max 1000).' },
         mode: { type: 'string', enum: ['off', 'semantic', 'trace'], description: 'configure: recording mode.' },
-        clear: { type: 'boolean', description: 'configure: drop retained calls.' }
+        clear: { type: 'boolean', description: 'configure: drop retained calls.' },
+        reload: { type: 'boolean', description: 'configure: reload to record earlier draws.' }
       },
       required: ['operation']
     }
@@ -328,13 +348,14 @@ export const MCP_TOOLS = [
   {
     name: 'browse_capabilities',
     title: 'Probe capabilities',
-    description: 'Probe what a page affords and which route to take: DOM vs canvas, same-origin iframes, app objects on window, JSON endpoints, plus a recommended plan with evidence.',
+    description: 'Probe how to operate a page: DOM vs canvas, iframes, window objects, JSON endpoints, plus a plan. deep=true also probes closure-hidden models.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         include_network: { type: 'boolean', description: 'Include observed JSON-ish endpoints (default true).' },
         network_limit: { type: 'integer', description: 'How many captured requests to scan.' },
+        deep: { type: 'boolean', description: 'Probe closure-hidden models too.' },
         tab: { type: 'integer', description: 'Tab id; omit → session default.' }
       }
     }
@@ -342,7 +363,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_repaint',
     title: 'Force repaint',
-    description: "Force the compositor to redraw a tab's BrowserView when the window shows a stale page; returns repaint_count so the repaint is provable.",
+    description: "Force the compositor to redraw a tab's view when the window shows a stale page; returns repaint_count.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -354,7 +375,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_downloads',
     title: 'List downloads',
-    description: 'List a tab\'s downloads with on-disk paths. Downloads are async: poll this after clicking export/download instead of expecting the path in the click response.',
+    description: 'List a tab\'s downloads with on-disk paths. Downloads are async: poll this after clicking export, not in the click response.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -366,7 +387,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_errors',
     title: 'Read error log',
-    description: 'Read the main-process error log: uncaught exceptions, crashes, failed navigations, RPC errors. Each entry includes recent calls as context. Returns the on-disk JSONL path.',
+    description: 'Read the main-process error log: uncaught exceptions, crashes, failed navigations, RPC errors. Returns the on-disk JSONL path.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',

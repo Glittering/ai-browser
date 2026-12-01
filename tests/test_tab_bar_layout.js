@@ -1,9 +1,13 @@
 // tests/test_tab_bar_layout.js — 标签栏分组布局的判据。
 //
-// 为什么为这点 UI 逻辑写单测：它决定"哪一页是谁的、点开看谁的、组满了怎么提示"。
+// 为什么为这点 UI 逻辑写单测：它决定"哪一页是谁的、标签条上露不露、点开看谁的"。
 // 挂在界面上时，唯一的验证方式是人把鼠标移上去 —— 那种验证不会在 CI 里发生，
 // 也不会在改别的代码时提醒你它坏了。把判据抽成纯函数（renderer/tab_bar_layout.js）
 // 就能在这里钉死。
+//
+// 2026-12-01 模型换过一次：组不再"就地横向摊开"，而是悬停出竖向浮层 / 点击出
+// 缩略图宫格。所以 TBL-3/4/5/7/8 的断言跟着改了 —— 这里锁的是新契约：
+//   标签条上永远只有 pill + **当前正在看的那一页**，其余都在浮层里。
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 
@@ -35,68 +39,75 @@ describe('TBL 归组与顺序', () => {
     expect(v.items.map((i) => (i.type === 'group' ? i.id : 'tab'))).toEqual(['agent:b', 'tab', 'agent:a']);
   });
 
-  it('TBL-3 展开的组把自己的页摊在 pill 后面，并标 inGroup + 组色', () => {
+  it('TBL-3 面板开着也不会把整组摊进标签条（摊开会把标签条挤满，正是要修的问题）', () => {
     const tabs = [human(1, { active: true }), agent(2, 'agent:a'), agent(3, 'agent:a')];
-    const v = L.build(tabs, { expanded: ['agent:a'], pinned: [] });
+    const v = L.build(tabs, { open: 'agent:a', mode: 'list' });
     expect(v.items.map((i) => (i.type === 'group' ? 'pill:' + i.open : 'tab:' + i.tab.id)))
-      .toEqual(['tab:1', 'pill:true', 'tab:2', 'tab:3']);
-    const t = v.items[2];
-    expect(t.inGroup).toBe(true);
-    expect(t.color).toBe('#7c6cf0');
+      .toEqual(['tab:1', 'pill:true']);
   });
 
-  it('TBL-4 正在看的那一页属于某个组 → 那个组强制展开（否则人找不到自己在看什么）', () => {
-    const tabs = [human(1), agent(2, 'agent:a', { active: true })];
+  it('TBL-4 正在看的那一页属于某个组 → 标签条上只多"那一页"，不是整组', () => {
+    const tabs = [human(1), agent(2, 'agent:a'), agent(3, 'agent:a', { active: true }), agent(4, 'agent:a')];
     const v = L.build(tabs, L.empty());
     expect(v.activeGroup).toBe('agent:a');
-    expect(v.state.expanded).toContain('agent:a');
-    expect(v.items.some((i) => i.type === 'group' && i.open)).toBe(true);
+    expect(v.items.map((i) => (i.type === 'group' ? 'pill' : 'tab:' + i.tab.id)))
+      .toEqual(['tab:1', 'pill', 'tab:3']);
+    const shown = v.items[2];
+    expect(shown.inGroup).toBe(true);
+    expect(shown.color).toBe('#7c6cf0');
+  });
+
+  it('TBL-4b 活跃页在人的标签里时，agent 组一个都不露页', () => {
+    const tabs = [human(1, { active: true }), agent(2, 'agent:a'), agent(3, 'agent:a')];
+    const v = L.build(tabs, L.empty());
+    expect(v.items.map((i) => (i.type === 'group' ? 'pill' : 'tab'))).toEqual(['tab', 'pill']);
   });
 });
 
-describe('TBL 悬停 / 钉住 / 收起', () => {
-  it('TBL-5 悬停展开，重复悬停幂等', () => {
+describe('TBL 悬停 / 点击 / 收起', () => {
+  it('TBL-5 悬停开竖向列表；重复悬停同组不再改动（否则会把宫格打回列表）', () => {
     let s = L.hover(L.empty(), 'agent:a');
-    expect(s.expanded).toEqual(['agent:a']);
-    s = L.hover(s, 'agent:a');
-    expect(s.expanded).toEqual(['agent:a']);
+    expect(s).toEqual({ open: 'agent:a', mode: 'list' });
+    s = L.hover({ open: 'agent:a', mode: 'grid' }, 'agent:a');
+    expect(s).toEqual({ open: 'agent:a', mode: 'grid' });   // 宫格保持
   });
 
-  it('TBL-6 悬停人的组没有任何作用（人的页没有可折叠的东西）', () => {
-    expect(L.hover(L.empty(), 'human')).toEqual({ expanded: [], pinned: [] });
-    expect(L.toggle(L.empty(), 'human')).toEqual({ expanded: [], pinned: [] });
+  it('TBL-6 悬停人的组没有任何作用（人的页没有浮层）', () => {
+    expect(L.hover(L.empty(), 'human')).toEqual({ open: null, mode: 'list' });
+    expect(L.grid(L.empty(), 'human')).toEqual({ open: null, mode: 'list' });
   });
 
-  it('TBL-7 点击 pill = 钉住；再点一次放开并收起', () => {
-    let s = L.toggle(L.empty(), 'agent:a');
-    expect(s).toEqual({ expanded: ['agent:a'], pinned: ['agent:a'] });
-    s = L.toggle(s, 'agent:a');
-    expect(s).toEqual({ expanded: [], pinned: [] });
+  it('TBL-7 点击 pill = 开宫格；同一组再点 = 收起', () => {
+    let s = L.grid(L.empty(), 'agent:a');
+    expect(s).toEqual({ open: 'agent:a', mode: 'grid' });
+    expect(L.grid(s, 'agent:a')).toEqual({ open: null, mode: 'list' });
   });
 
-  it('TBL-8 鼠标离开：收起没钉住的；钉住的与"正在看的那组"留着', () => {
-    let s = L.hover(L.empty(), 'agent:a');      // 悬停未钉住
-    s = L.toggle(s, 'agent:b');                  // 钉住 b
-    s = L.hover(s, 'agent:c');                   // 悬停未钉住
-    const after = L.leave(s, 'agent:c');         // 人正在看 c
-    expect(after.expanded).toEqual(['agent:b', 'agent:c']);
-    expect(after.pinned).toEqual(['agent:b']);
+  it('TBL-8 从列表点一下 → 升级成宫格；换组直接开宫格', () => {
+    expect(L.grid({ open: 'agent:a', mode: 'list' }, 'agent:a'))
+      .toEqual({ open: 'agent:a', mode: 'grid' });
+    expect(L.grid({ open: 'agent:a', mode: 'grid' }, 'agent:b'))
+      .toEqual({ open: 'agent:b', mode: 'grid' });
   });
 
-  it('TBL-9 离开时如果一个组都不该留，expanded 清空', () => {
-    const s = L.hover(L.empty(), 'agent:a');
-    expect(L.leave(s, null).expanded).toEqual([]);
+  it('TBL-9 close() 收回到空状态', () => {
+    expect(L.close()).toEqual({ open: null, mode: 'list' });
   });
 });
 
 describe('TBL 结构签名', () => {
-  it('TBL-10 标签/归属/展开态任何一项变化都会换签名（否则界面不更新）', () => {
-    const tabs = [human(1), agent(2, 'agent:a')];
-    const base = L.signature(tabs, { expanded: [] });
-    expect(L.signature(tabs, { expanded: [] })).toBe(base);
-    expect(L.signature(tabs, { expanded: ['agent:a'] })).not.toBe(base);
-    expect(L.signature([...tabs, agent(3, 'agent:a')], { expanded: [] })).not.toBe(base);
+  it('TBL-10 标签 / 归属 / 活跃页变化会换签名；浮层开合**不会**', () => {
+    const tabs = [human(1, { active: true }), agent(2, 'agent:a')];
+    const base = L.signature(tabs);
+    expect(L.signature([...tabs, agent(3, 'agent:a')])).not.toBe(base);   // 增删页
+    expect(L.signature([{ ...tabs[0] }, { ...tabs[1], group: 'agent:b' }])).not.toBe(base); // 换组
+    // 活跃页变了 → 标签条上挂出来的那一页也变，必须重建
+    const other = [{ ...tabs[0], active: false }, { ...tabs[1], active: true }];
+    expect(L.signature(other)).not.toBe(base);
     // 只是标题变了不算结构变化（标题走轻量更新，重建会把滚动位置冲掉）
-    expect(L.signature([{ ...tabs[0], title: '新标题' }, tabs[1]], { expanded: [] })).toBe(base);
+    expect(L.signature([{ ...tabs[0], title: '新标题' }, tabs[1]])).toBe(base);
+    // 浮层开合也不算 —— 算了就会重建 DOM，把鼠标底下那个 pill 换掉，
+    // 于是"点开宫格"变成"点开又被自己关掉"（2026-12-01 的闪烁 bug）。
+    expect(L.signature(tabs, { open: 'agent:a', mode: 'grid' })).toBe(base);
   });
 });

@@ -14,10 +14,11 @@
 //   build_dmg.cjs 的 icon 选项只读 build/icon.icns；icon.svg 是母版；
 //   其余 png/iconset 都是本脚本的再生产物，改了 SVG 重跑本脚本即可。
 //
-// # 用法（必须在 Electron 下运行，不是 node；本沙箱还要 --no-sandbox --disable-gpu）
-//   env -u ELECTRON_RUN_AS_NODE \
-//     node_modules/electron/dist/Electron.app/Contents/MacOS/Electron \
-//     --no-sandbox --disable-gpu scripts/render_icon.cjs
+// # 用法（必须在 Electron 下运行，不是 node）
+//   npm run icons
+//   等价于 node scripts/render_icon.cjs —— 脚本检测到自己在普通 node 下，
+//   会用 require('electron') 返回的二进制路径把**自己**重新拉进 Electron 跑，
+//   所以 macOS / Windows / Linux 同一条命令，不写死 *.app 路径。
 'use strict';
 
 const fs = require('node:fs');
@@ -63,19 +64,30 @@ const SIZES = [
   [1024, 'icon_512x512@2x.png'],
 ];
 
-// 在普通 node 下 require('electron') 拿到的是二进制路径字符串，提前拦掉给出提示
+// 普通 node 下 require('electron') 拿到的是**二进制路径字符串**（三平台一致）。
+// 用它把本脚本重新拉进 Electron：这样入口不再依赖 macOS 的 Electron.app 结构。
 let electron;
 try {
   electron = require('electron');
 } catch (_) {
   electron = null;
 }
+if (typeof electron === 'string') {
+  const env = { ...process.env };
+  // 只要这个变量存在（哪怕空串），Electron 都会按 node 模式启动，必须删掉。
+  delete env.ELECTRON_RUN_AS_NODE;
+  const r = spawnSync(electron, ['--no-sandbox', '--disable-gpu', __filename], {
+    stdio: 'inherit',
+    env,
+  });
+  process.exit(r.status ?? 1);
+}
 if (!electron || typeof electron.app === 'undefined') {
-  console.error('[icon] 本脚本必须在 Electron 下运行（见文件头用法），node 直接跑不了。');
+  console.error('[icon] 找不到 Electron 运行时（node_modules/electron 没装好？）。');
   process.exit(2);
 }
 
-const { app, BrowserWindow } = electron;
+const { app, BrowserWindow, nativeImage } = electron;
 
 app.commandLine.appendSwitch('disable-gpu'); // 无头环境没有 GL，别让 GPU 进程拖后腿
 
@@ -86,8 +98,15 @@ function run(cmd, args) {
   }
 }
 
+// 用 Electron 自带的 nativeImage 缩放，替代 macOS 专属的 sips —— 三平台同一套。
+function resizedPng(img, size) {
+  return img.resize({ width: size, height: size, quality: 'best' }).toPNG();
+}
+
 app.whenReady().then(async () => {
-  // 窗口 1024，capturePage 在 Retina 下返回 2x（2048×2048）——这就是母版位图
+  // 窗口 1024，capturePage 在 Retina 下返回 2x（2048×2048）——这就是母版位图。
+  // offscreen: 离屏渲染不受"窗口不能大于屏幕可用高度"的限制；否则在 1080p
+  // 笔记本上 1024×1024 会被裁成 1024×1001，图被纵向拉伸（实测）。
   const SIZE = 1024;
   const win = new BrowserWindow({
     width: SIZE,
@@ -96,7 +115,7 @@ app.whenReady().then(async () => {
     transparent: true,
     backgroundColor: '#00000000',
     useContentSize: true,
-    webPreferences: { offscreen: false },
+    webPreferences: { offscreen: true },
   });
 
   try {
@@ -108,23 +127,31 @@ app.whenReady().then(async () => {
     if (img.isEmpty()) throw new Error('capturePage returned an empty image');
 
     const png = img.toPNG();
-    fs.writeFileSync(PNG_2X, png);
     const w = img.getSize().width;
     const h = img.getSize().height;
+    // 非正方形说明截取被窗口约束裁过，再缩放会把图形拉变形 —— 宁可失败。
+    if (w !== h) throw new Error(`capturePage 返回 ${w}x${h}，不是正方形（窗口被屏幕尺寸限制？）`);
+    fs.writeFileSync(PNG_2X, png);
+    const master = nativeImage.createFromBuffer(png);
     console.log(`[icon] ${path.relative(ROOT, SVG)} -> ${path.relative(ROOT, PNG_2X)} (${w}x${h}, ${png.length} bytes)`);
 
-    // ---- 以下三步是 macOS 自带工具，不联网、不加依赖 ----
-    // 1) 1024 预览图
-    run('sips', ['-Z', '1024', PNG_2X, '-o', PNG]);
-    // 2) 10 个 icns 尺寸
-    fs.rmSync(ICONSET, { recursive: true, force: true });
-    fs.mkdirSync(ICONSET, { recursive: true });
-    for (const [size, name] of SIZES) {
-      run('sips', ['-Z', String(size), PNG_2X, '-o', path.join(ICONSET, name)]);
+    // 1) 1024 预览图 / Windows·Linux 窗口图标源（三平台都要）
+    fs.writeFileSync(PNG, resizedPng(master, 1024));
+
+    // 2) icns 只有 macOS 打包读；Windows 读 build/icon.ico，Linux 直接读 png。
+    if (process.platform === 'darwin') {
+      fs.rmSync(ICONSET, { recursive: true, force: true });
+      fs.mkdirSync(ICONSET, { recursive: true });
+      for (const [size, name] of SIZES) {
+        fs.writeFileSync(path.join(ICONSET, name), resizedPng(master, size));
+      }
+      fs.rmSync(ICNS, { force: true });
+      run('iconutil', ['-c', 'icns', ICONSET, '-o', ICNS]);
+      const icnsSize = fs.statSync(ICNS).size;
+      console.log(`[icon] iconset: ${SIZES.length} sizes -> ${path.relative(ROOT, ICNS)} (${icnsSize} bytes)`);
+    } else {
+      console.log(`[icon] 跳过 icns（${process.platform} 打包不读它；Windows 用 build/icon.ico）`);
     }
-    // 3) 打 icns
-    fs.rmSync(ICNS, { force: true });
-    run('iconutil', ['-c', 'icns', ICONSET, '-o', ICNS]);
 
     // 4) Dock 专用图：同一个图形按系统图标网格缩到 DOCK_CONTENT，透明居中
     const stage = path.join(ROOT, 'build', '.dock_stage.html');
@@ -140,7 +167,7 @@ app.whenReady().then(async () => {
       const dockWin = new BrowserWindow({
         width: SIZE, height: SIZE, show: false, transparent: true,
         backgroundColor: '#00000000', useContentSize: true,
-        webPreferences: { offscreen: false },
+        webPreferences: { offscreen: true },
       });
       await dockWin.loadFile(stage);
       await new Promise((r) => setTimeout(r, 300));
@@ -151,14 +178,10 @@ app.whenReady().then(async () => {
     } finally {
       fs.rmSync(stage, { force: true });
     }
-    fs.writeFileSync(path.join(ROOT, 'build', 'icon-dock@2x.png'), dockPng);
-    run('sips', ['-Z', String(SIZE), path.join(ROOT, 'build', 'icon-dock@2x.png'), '-o', DOCK_PNG]);
-    fs.rmSync(path.join(ROOT, 'build', 'icon-dock@2x.png'), { force: true });
+    fs.writeFileSync(DOCK_PNG, resizedPng(nativeImage.createFromBuffer(dockPng), SIZE));
     console.log(`[icon] dock 图: ${path.relative(ROOT, DOCK_PNG)}（内容占 ${(DOCK_CONTENT * 100).toFixed(1)}%，与系统图标同尺寸）`);
 
-    const icnsSize = fs.statSync(ICNS).size;
-    console.log(`[icon] iconset: ${SIZES.length} sizes -> ${path.relative(ROOT, ICNS)} (${icnsSize} bytes)`);
-    console.log('[icon] done. build_dmg.cjs 会读取 build/icon.icns');
+    console.log('[icon] done.');
     app.exit(0);
   } catch (e) {
     console.error(`[icon] FAILED: ${e.message}`);

@@ -17,8 +17,8 @@ CDP / 应用自己的数据模型。
 
 | 组件 | 选择 | 说明 |
 |---|---|---|
-| 浏览器内核 | Electron 33（Chromium 130+） | BrowserView 承载每个标签页 |
-| 运行时 | Node.js 22+（Electron 自带） | 主进程为 ESM，preload 为 CommonJS |
+| 浏览器内核 | Electron 45（Chromium 156） | WebContentsView 承载每个标签页 |
+| 运行时 | Node.js 24（Electron 45 自带） | 主进程为 ESM，preload 为 CommonJS |
 | 传输 | `ws` — JSON-RPC 2.0 子集，`ws://localhost:9223` | 见 `src/shared/protocol.js` |
 | agent 接入 | `@modelcontextprotocol/sdk`（stdio） | `src/main/mcp_server.js` |
 | 测试 | Vitest（单测）+ 自建 Electron e2e 套件 | jsdom 用于无头 DOM 断言 |
@@ -165,6 +165,12 @@ input"这类位置猜测** —— 猜出来的对应关系比没有更糟。
 
 1. **L1 结构化数据 / API** —— 应用挂在 window 上的数据模型（ComfyUI 的
    `iframe[0].graph`）、或页面已在调用的 JSON 接口。读整张图、写完回读比对。
+   模型**不在 window 上**时（画布应用常把实例关在闭包里）用
+   `ui.capabilities{deep:true}`：它按库指纹认出 fabric / Konva / paper /
+   Excalidraw / CodeMirror / Monaco，在原型某个方法上挂一个只记 `this` 的 tee，
+   再派发一条合成 mousemove 让页面自己走一趟 —— 实例就回来了。返回的
+   `app_model.libs[].read_expr` 可直接喂 `ui.evaluate`，但只在**当前文档**有效
+   （导航后失效，那时它返回 `null` 而不是抛错）。
 2. **L2 语义树** —— 按 role/label 找目标，用 `data-ai-id` 操作，**不用坐标**。
    懒渲染的面板要先点开才进树里（两段式：先点选 → 再 `get_tree` → 再操作其控件）。
 3. **L3 坐标手势** —— 只在没有结构化通路时用（拖节点、拖连线、滚轮平移缩放），
@@ -222,6 +228,26 @@ input"这类位置猜测** —— 猜出来的对应关系比没有更糟。
 `ui.window_bounds` 回执带 `repaints:{soft,hard}`；`npm run layout` 的 G4 断言
 "导航期间几何恒定 + hard 增量为 0"——hard 一旦漏进高频路径，回归先红。
 
+### 活动标签页必须是一张不透明表面（2026-11-02 根因修复）
+
+"每个标签页互相独立"这句话在渲染层**并不自动成立**：所有标签页的视图都常驻窗口、
+叠在**同一块 bounds** 上（为什么不"不显示就不挂"见 `page_manager.js` 里 2026-10-28
+那段 —— 没挂进窗口的视图没有合成表面，截图直接 0 字节），谁可见只由 `setTopBrowserView`
+的 z 序决定。而 **z 序只决定"谁在上面"，不保证"上面那张不透"**。
+
+实测现场（xiaofu.eduyun.cn 点登录"背景错乱"）：登录页 `auth.smartedu.cn/uias/login`
+是按 iframe 浮层设计的，`html`/`body` 都是 `rgba(0,0,0,0)`；它被当成顶层文档打开时，
+自己那张帧是 RGBA、**86.3% 的像素 alpha<255**，于是把 z 序里紧挨在它下面的那个
+**百度标签页**（它自己的帧是 RGB，0% 透明）整个照了出来。也就是说漏进画面的不是
+"这一页的旧画面"，而是**另一个标签页** —— 这正是"给某个网站打补丁"永远治不好它的原因。
+
+修复只有一句：视图创建时 `setBackgroundColor('#FFFFFF')`，把真实浏览器的语义补回来
+（顶层页面背景透明时显示画布白）。透明像素由这一张自己填白，下面那张永远不参与成像。
+
+判据：`npm run paint` 的 **P6** —— 本地 fixture 一个根背景透明的页面，让它当活动标签页，
+截帧里**不许有一个 alpha<255 的像素**（解 PNG 用 `e2e/_png_alpha.cjs`；抽掉那行底色，
+P6 立刻报 `transparent:775504`）。单元侧 **PM-21** 钉"每个新建标签页都拿到不透明底色"。
+
 ### resize 收敛（afterGeometryChange）
 
 窗口缩放后实测会出现 **视图 800 而页面 `innerWidth` 还是 1280**（渲染器没应用尺寸变化），
@@ -248,9 +274,11 @@ input"这类位置猜测** —— 猜出来的对应关系比没有更糟。
 | DOM 事实 | 白得对不对 | 空文档白是正确结果；有 397 字还白才是缺陷 |
 
 阈值：`white ≥ 99% 且 unique ≤ 32` 才算"像素纯白"，再看 DOM 决定是不是故障。
-判据是 `verdict` 七态：`ok / empty-legit / not-ready / collapsed / blank-with-text /
-blank-with-dom / no-frame`；只有两个 `blank-*` 算缺陷，`no-frame`（我们没看到画面）
-明确**不**算 —— 把诊断失败说成页面故障是最坏的一种谎。
+判据是 `verdict` 八态：`ok / empty-legit / not-ready / collapsed / blank-with-text /
+blank-with-dom / view-dead / no-frame`；`blank-*` 与 `view-dead` 算缺陷（要救），
+`no-frame`（拿不到位图、但视图**还活着**，只是被遮挡/隐藏）明确**不**算 —— 把诊断失败
+说成页面故障是最坏的一种谎。`view-dead` 与 `no-frame` 的分界就是"视图还在不在"，
+见下面的「视图生命周期」。
 
 **取帧两条铁律**（2026-10-25 用肉眼可见的闪烁换来的）：
 
@@ -270,8 +298,72 @@ blank-with-dom / no-frame`；只有两个 `blank-*` 算缺陷，`no-frame`（我
 缩，输出尺寸与语义不变。**`clip.scale > 1` 仍交给 Chromium** —— 本地放大得不到像素，
 糊掉的放大图比"偶尔一帧"更糟；且它只在调用方显式要放大值时发生，不在任何自动路径上。
 
+### 截图取帧的两种档位（2026-11-02）
+
+事故：agent 在百度 / dumate 的**后台**标签页上截图，各拿到一句
+`captureScreenshot timeout after 20000ms — the page main thread is likely blocked`，
+而屏幕上是一张正常画面。那句错误文案是**误诊** —— 对照实测四种组合：
+
+| 组合 | `webContents.capturePage()` | CDP `Page.captureScreenshot` |
+| --- | --- | --- |
+| 屏幕上是这一页 + 空闲 | 20ms ✓ | 61ms ✓ |
+| 被兄弟视图盖住 + 空闲 | 9ms ✓ | >12s ✗（页面没忙，照样不返回） |
+| 屏幕上是这一页 + 主线程占死 | >20s ✗ | 等主线程松手才答（e2e S1 实测 13.4s） |
+| 被兄弟视图盖住 + 主线程占死 | 18ms ✓ | >12s ✗ |
+
+`Page.captureScreenshot` 带 `fromSurface:true` 只改变"像素从哪来"，**接单仍然在渲染进程
+主线程**；它答不出两种情况：视图被同窗口另一张视图整个盖住（永远等不到帧）、屏幕上那一页
+的主线程被脚本占死（要等松手）。`capturePage()` 拷的是那张视图自己的合成表面，被盖住时
+十几毫秒就回，而且是**活帧**（每 300ms 换底色的页面，隔 1.5s 再取颜色跟着变）。
+
+于是规则是：
+
+1. **档位由「屏幕上现在是不是这一帧」决定**，判据是纯函数 `screenshot_opts.pickShotTiers`：
+   `windowOnScreen === true` **且** 它是 `activeTab` → CDP 优先、surface 兜底；**其余全部
+   surface 优先**（被盖住、窗口隐藏、最小化、可见性问不到）。
+   分水岭的尺子换过一次（2026-11-03 隐藏窗口那一格实测）：旧判据 `_isCoveredByOtherTab`
+   把"窗口不在屏幕上"算成"没被盖住"，于是隐藏时先去排 CDP 那条 20s 的队，而那一格
+   surface 57–107ms 就给出视图自己的合成帧，CDP 只有**正在重绘**的页面答得出来
+   （1.1–2.1s），静态页一直等到 deadline —— 旧判据在最该快的那一格里选了慢的。
+   可见性问不到（返回 `null`）按"不确定"办、走 surface：surface 两种情况都只花几毫秒，
+   CDP 还留在第二档兜底，代价不对称。
+2. **`clip` / `fullPage` / `webp` 只能由 CDP 应答**（要视口外的布局、文档坐标或额外编码器），
+   见 `screenshot_opts.canUseSurface` —— 那一发就真的会继续等，这是语义要求不是缺陷。
+3. **点名单一档不许偷偷换档**：`source=surface` 拿不到位图就如实报 `no-surface-frame`，
+   `source=cdp` 等不到帧就报超时。换档等于给调用方一张他没要的图。回执带 `source` 字段。
+4. **两档都失败时，每一档的理由都要进回执**（`joinShotFailures` + `tiers_tried`）：
+   旧实现两档往同一个 `lastError` 里写，后一档把前一档覆盖掉，那一发（surface 2ms 没帧 +
+   CDP 20s 超时）只剩一句"这一页从来没画过"，调用方既看不到白等的 20 秒，也分不清
+   "根本没帧"和"有帧但取不到"。现在回 `[surface] … | [cdp] …`，两个 token 都保留。
+5. **附属请求不许把已经到手的帧拖成挂住**：探密码框 / 读 dpr 的那次 `evaluate` 和
+   `Page.getLayoutMetrics` 都要排主线程的队，所以两者都有短预算（1.5s / 3s，
+   `AI_BROWSER_SURFACE_SHOT_MS`、`AI_BROWSER_SHOT_METRICS_MS` 可调），并且**放在截图之后**。
+   探不到就如实标 `password_probe=skipped` + "这一帧可能含已输入的密码"，尺寸/dpr 改用
+   几何算（视图边界 = CSS 尺寸，位图宽 / 视图宽 = dpr）。没探成 ≠ 没有密码框。
+
 自救阶梯**有上限**：`repaint`（soft：只 `invalidate()`）→ `reload`（丢页面临时状态，
 所以排第二）→ `give-up`（落 `error.jsonl` 的 `paint_blank` + 广播，不再折腾）。
+
+### Electron 45 迁移补记（2026-11-29）
+
+视图层从 `BrowserView` + `window.addBrowserView/setTopBrowserView` 换成了
+`WebContentsView` + `window.contentView.addChildView/removeChildView`
+（适配层见 `src/main/view_layer.js`）。三件与截图/读树有关的行为差异，都是实测的：
+
+1. **"从没被顶上来的"视图可能还没有合成表面**：第一次 `capturePage()` 拿到空图，
+   而这次调用本身会把它踢着画一帧 —— 同一个视图 55ms 那发返回空、50ms 后再发就有图。
+   所以 surface 档改成有界重试（每次 1.5s 上界、隔 120ms、总计仍受
+   `AI_BROWSER_SURFACE_SHOT_MS` 约束），而不是一发定生死。
+2. **截图 PNG 带 iCCP（宽色域 profile）**：同一块 CSS `#ff00ff`，裸读像素是 `#ea33f7`；
+   用 `sips` 转成 sRGB 后首像素仍是 `(255,0,255)`。**图没变色**，只是数值在另一个色空间里，
+   按 profile 渲染的查看器（浏览器 / 预览）看到的是纯品红。像素级分析要按 profile 解释，
+   不要拿 CSS 值直接比 Hex（`e2e/shot_ws.cjs` 的 `isMagentaLike/isWhiteLike` 就是这么判的）。
+3. **AX 层两处内核变化**：`generic` 角色按 ARIA 1.2 不再从子内容算 accessible name
+   （容器 label 变空，文字只剩在子 `StaticText` 上）；`focusable` 的属性类型从 `boolean`
+   变成 `booleanOrUndefined`。前者若不补，`ax:true` 读同一页就退回到"树里有、点不动"且没有
+   `agg` 信号；后者若不认，整层 `states` 会静默丢掉 `focusable`。
+   修法：只对**控件形状**的容器（focusable / 带 click）用子节点文字合成 label 并标
+   `label_synthesized:1`，同时让布尔判定认两种类型名（`src/main/axExtractor.js`）。
 到了最后一步才允许 `hard` 重绘（1px 微调，见「三条重绘铁律」）。
 上限是硬要求：CSS 把文字刷成白的页面 reload 一万次也还是白，无上限重试会变成一个
 看不见的死循环。自己发起的 reload 不清零步数（否则又是无限重载）。
@@ -284,6 +376,17 @@ Promise（不返回 null）。`ui.paint_check {tab, heal?}` 供调用方按需�
 顺带补的两处：
 - `ui.navigate` 现在维护 `_tabNavState`（`loading`→`ready`）。此前只有 `new_tab` 的
   占位流程会写它，于是导航期间 `list_tabs` 一直报 `ready`，agent 看到 ready 就去读树。
+- **两条发起导航的路径都有三个出口**：`did-finish-load` / `did-fail-load` / 超时兜底。
+  少后两个的话，一次失败（域名解析不了、连接超时、被我们的错误页接管）就让 state
+  永久停在 `loading`，`pending_url` 跟着挂在一个永远不会 commit 的地址上（2026-11-02
+  补的正是 `new_tab` 占位流程这个洞）。出口写回前先判"这一发还是不是我的导航"——
+  被别的导航接管时那发会带 `-3 ERR_ABORTED` 失败，不许替后来者改状态。
+- 加载窗口期地址栏显示的是**目标**地址（`pageManager.pendingNavUrl(tab)`），而
+  `ui.list_tabs` 的 `url` 仍是已 commit 的旧页：Chromium 的 `getURL()` 只认已提交的，
+  直接把 pending 覆盖上去会让 agent 把"正在请求"当成"已经到达"。目标另走一列
+  `pending_url`，且只在 `state === 'loading'` 时出现。回归：`npm run nav` 的 NV-D3/D4
+  （加载中目标另报一列）与 NV-D5a/b（新建标签页导航失败后必须放开 loading ——
+  前置那条先证明"确实发出过导航并失败"，否则"没卡在 loading"可能只是空过）。
 - 地址栏 `nav:go` 改走 `pageManager.navigate`。原先裸 `loadURL` 没有状态机、没有失败
   错误页、没有完成后重绘 —— 地址栏是最常用的一条路，缺这三样的代价就是"有时白屏"。
 
@@ -292,6 +395,40 @@ Promise（不返回 null）。`ui.paint_check {tab, heal?}` 供调用方按需�
 永久白屏，而日志里只有一行。
 
 `AI_BROWSER_PAINT_AUDIT=0` 可关闭自检（唯一用途：精确测量导航时延）。
+
+### 视图生命周期（2026-10-30 白屏事故：22 次崩溃 + 标签栏消失 + 横幅挂死）
+
+「视图对象还在」≠「它还能碰」。真 Electron 探针实测三事实：
+
+1. **`webContents.close()` / `destroy()` 之后，BrowserView 对象还在，但 `view.webContents`
+   变成 `undefined`** —— 裸写 `view.webContents.isDestroyed()` 当场抛
+   `Cannot read properties of undefined (reading 'isDestroyed')`。
+2. **渲染进程崩溃（`forcefullyCrashRenderer` / `render-process-gone`）后 webContents 还在、
+   `isDestroyed()` 为 false，但内容不再渲染**、视图区域空白，`reload()` 能救。
+3. **`BrowserWindow.capturePage()` 对含 BrowserView 的窗口返回 `empty`** —— 抓不到 view 的
+   合成结果，所以"窗口层像素自检"在 Electron 内置 API 上走不通（Quartz 需录屏权限）。
+
+这次事故的链条：某个视图 webContents 悬空 → `setInterval(pushNavState, 1500)` 每 1.5s 崩一次
+→ `uncaughtException → reportFatal → showErrorBanner → layoutWithBanner` 又碰悬空视图二次崩溃
+→ 进程半死（端口 listen 但 WS 握不上手）；`tabBarView` 无 `render-process-gone` 监听、无重建
+→ 标签栏永久空白；横幅挂上只能人点 × 收起，底部深红条占掉 34px。约定：
+
+- `src/shared/view_liveness.cjs` 的 `isAlive(view)` / `liveness(view)` 是**唯一判定口径**，
+  覆盖四种失效形态（`null` / `.webContents` 悬空 / `isDestroyed` / getter 抛异常），**任何情况
+  都不抛**。所有判定型裸访问收敛到它。⚠️ `.cjs` 共享模块一律**默认导入**：`tests/test_imports.js`
+  只识别 ESM `export`，对 `module.exports` 做具名导入会被静态检查判红（运行时虽可用）。
+- chrome 视图（标签栏、横幅）是**我们自己的**、可安全重建：`pushNavState` 推送前先
+  `ensureTabBarAlive` 体检（死了就重建，节流 ≥1.5s、上限 8 次防 GPU 连崩死循环）；另挂
+  `render-process-gone` 主动触发，不必等 1.5s 轮询。
+- **页面 tab 的 webContents 悬空不盲目重建**（会丢导航历史/分组/登录态），只 `reload` 一次或
+  如实上报 `paint_blank` —— 用户的页面不是重建试验场。阶梯仅 `reload → give-up`，有上限不循环。
+- 主进程兜底 `reportFatal` 跑在 `uncaughtException` 里，**自己绝不能抛**（整段 try/catch）；
+  横幅挂上后 `BANNER_AUTO_HIDE_MS`（默认 15s，可用 `AI_BROWSER_BANNER_AUTOHIDE_MS` 调）自动收敛，
+  stack 永久保留在 `ui.errors`。
+
+回归：`e2e/lifecycle_ws.cjs`（`AI_BROWSER_SELFTEST=chrome-gone` 主动置悬空）——断言无
+`uncaught_exception`、有 `tabbar_rebuilt`（真重建，不是"恰好没崩"）、WS 仍可握、横幅自动收敛
+（`error_banner_autohide`）。这些在 jsdom 里写不出来，只有真 Electron 能证伪"视图失效后主进程还活不活"。
 
 ## 几何脱节（内容缩成左上角一小块）
 
@@ -303,7 +440,8 @@ bounds。`setBounds` 只改几何、不改 surface；`removeBrowserView + addBro
 同样不保证重栅格化。真正的重栅格化只有 `webContents.invalidate()`（再叠一次 1px
 微调，因为尺寸没变时 `setBounds` 会被直接忽略，不会重算 surface）。
 
-三条可判定等式（`e2e/layout_ws.cjs`，`npm run layout`，25 断言）：
+三条可判定等式（`e2e/layout_ws.cjs`，`npm run layout`，25 断言；下面的"内容区"对**整号**
+标签页成立，弹窗见下一节）：
 
 ```
 view.bounds            == 窗口内容区 - 标签栏
@@ -323,6 +461,39 @@ window.devicePixelRatio ∈ {1,2}
 
 `ui.window_bounds`：读窗口 bounds / content bounds / 每个视图实际 bounds；
 带 `set` 可改尺寸（布局类缺陷此前无法复现也无法回归，就是因为没有这个入口）。
+
+### 弹窗请求的几何：写了尺寸才叫浮层（2026-11-02）
+
+站点写 `window.open(url, name, 'width=420,height=520,left=120,top=80')` 请求的是**一个盖在
+父页上的 420×520 浮层**（登录框、支付二维码、选择器都这么写）。本项目的模型里没有独立窗口
+（`setWindowOpenHandler` 一律 deny → 自建 tab），而这条请求里的几何**以前被整份丢掉**：
+handler 只解构了 `url`，页面侧垫片把第三参数接了却不用（形参名就叫 `_features`）。
+于是每个 420×520 的登录框都长成整号标签页 —— 用户看到的"弹窗一片白 / 整屏换了一页"就是这么来的。
+丢掉的不只是观感：弹窗页自己会读 `window.innerWidth` 排版（实测修复前 1280、修复后 420）。
+
+判据在 `shared/popup_geometry.cjs`（纯函数，`tests/test_popup_geometry.js` 31 条钉住），照 Chrome，
+不自创：
+
+- 只有**显式请求尺寸**（`width`/`height`）或 `popup=yes|1` 才算弹窗。`noopener` / `noreferrer` /
+  `_blank` 不是尺寸，Chrome 也照样开新标签页 —— 把它们当弹窗会把所有外链弹成小窗，那是另一种错。
+  e2e `[GEO]` 因此把"没写尺寸仍铺满"的负对照放在**同一次运行**里跑：只测缩小的那个，
+  "把所有弹窗都缩成小窗"这种过头修法照样能绿。
+- 下限 100（Chrome 不允许弹窗小于此，站点写 `width=50` 多半是笔误），上限就是能给出的内容区；
+  `left/top` 缺省时居中（Chrome 用级联偏移，我们只有一个窗口，居中更稳定也可复现）。
+- 特性串现在一路送到主进程：垫片第 5 个参数 → 桥（arity 4→5）→ `ai:window_open` 的
+  `payload.features`。`tests/test_bridge_surface.js` 的 B8 是**跨文件**用例 —— 真的把垫片源码
+  跑起来、调 bridge.cjs 暴露的那个函数、再看落到 IPC 上的 payload。两岸各自单测都能绿，
+  而少一个参数 / 键名写错 / features 没丢给主进程只有串起来才看得见（历史上就是这么静默的）。
+
+**几何判据只有一个出口**：`_expectedBounds(tabId)`。布局（`_layoutAllViews` / `_layoutView`）、
+`_auditLayout`、白屏自检的"该占多大"全都问这里。以前它们各抄一份"整号内容区"，于是弹窗一定
+会被布局看门狗判成 `layout_mismatch` 并被"纠正"回整屏 —— **判据分叉才是这个 bug 修不掉的机制**，
+所以补代码的地方不是加一处判据，而是把三处抄的合并成一处。方向也因此相反：整号页允许"至少铺满"
+（宽度略大不算错，历史 bug 是缩成一小块），浮层必须**正好**那么大（变宽就是被人纠正回去了）。
+
+窗口缩小浮层跟着夹（否则跑到窗口外，用户看到一个"打不开的弹窗"），放大**不**把它撑回去 ——
+它请求的就是那个尺寸。`ui.list_tabs` 对浮层多带一个 `popup` 矩形：agent 按整屏去点/截图会打空，
+不告诉它这一页占哪一块，等于让它对一个可见的东西反复失败。
 
 ## 渲染路径：硬件合成 vs 软件合成
 
@@ -491,6 +662,71 @@ MCP 层（`src/main/mcp_server.js` 的 tool handler）必须把这个执行期�
 `ui.list_tabs` 的 `evicted`（回采一次即清空）—— 不说的话 agent 会以为那页自己消失了。
 没有候选就允许超限：宁可多一页，不吞正在用的页。
 
+**牺牲品的两条排除条件**（2026-11-03 补）。上面那句清单里再加两样：**这一页有没提交的
+输入**、**这一页有进行中的下载**。理由不是"Chrome 有"，是我们淘汰的方式比它狠 —— Chrome
+的 discard 之后表单还在、回来能填，我们一关是全没。判据在 `tab_group.pickEvictable`
+（`t.dialog || t.draft || t.downloading` 三条都不进候选）。
+草稿的账只记在主进程，不需要探 DOM：人能打字的只有置顶那一页（它本来就不进候选），而
+agent 的打字全部经过 `executeAction` —— 所以账是全的。`type`/`setContent`/`paste` 记上，
+`clear` 和**主框架** `did-navigate` 清掉；页内导航（pushState / hash）**不清**，SPA 发评论、
+发私信走的正是后者，跟着清等于这条保护从来没生效过。下载只认 `progressing`，`interrupted`
+不算保护 —— 否则一次失败的下载把那页永久钉住。
+拒绝清单同样带上这两样（`data.tabs[].draft` / `.downloading`）：agent 自己挑页关掉时，
+这是它唯一能用的信息。
+
+**声音**。所有标签页挂在同一个窗口上，"谁在人眼前"是 z 序决定的，而**音频没有 z 序**：
+agent 在后台开的视频页会一路响，人找不到那个喇叭去关它。所以除两种情况之外一律按住
+（`webContents.setAudioMuted(true)`）：
+
+```
+① 人眼前那一页（activeTab）   ② 人的组（人开几页是他的事，Chrome 也只按住别人的后台）
+其余 = agent 的后台页 → 从出生就按住；上限、组、会话都无关
+```
+
+判据在 `shared/tab_audio.cjs`（纯函数，`tests/test_tab_audio.js` 钉住），`AI_BROWSER_BG_MUTE=0`
+整体关掉，`ui.list_tabs` 里被按住的页多带 `muted: true`（不带 = 没按住）。
+
+按住的是**输出，不是播放**：Chromium 只改增益，`currentTime` 照旧前进。写成 pause 就把
+"听不见"变成了"这一页没在播"，而后者是站点故障 —— agent 会照着它去判断页面坏了。这一条
+由 M10 钉住：agent 的音频页出生即 muted → 顶到人眼前点开播放 → 回后台 → 断言仍然 muted
+且 `currentTime` 仍在走（顺带钉住"静音 ≠ 暂停"和"手势真的进了那一页"）。
+
+**受信输入的路由**。窗口从未显示过时，一份文档自报 `document.visibilityState:'visible'`
+的**唯一条件**是它拿到过 CDP 的 `Emulation.setFocusEmulationEnabled` —— 产品平时只给
+"人眼前那一页"（那就是 `AI_BROWSER_FOCUS=auto` 的本体）。其余页一律 hidden，而 Chromium
+对 hidden 文档**丢弃**模拟输入：不报错、不排队、也不改投给别的标签页，事件就是没了。
+旧形态最坏的地方不是丢，是丢完 `ui.act` 还回 `{success:true, clicked_via:'cdp-click'}`
+—— 回执在说谎，agent 只能原地重试。
+
+所以受信输入动作（`click`/`hover`/`drag`/`wheel`/`type`/`setContent`/`clear`/`press`/`paste`）
+投递之前多一道闸：**问一句 → 收不到就把那一招补给这一页 → 再问一句 → 还不行就如实失败**。
+
+```
+量到 visible      → 直接投递（活动页走的还是这一条，一次往返都不多）
+量到 hidden       → 补一发焦点伪造，再量一次；翻成 visible 就投递
+补完还是 hidden    → 事件一发都不投，回 success:false + input_blocked:true + visibility
+量不到（无 CDP 会话 / 探针超时 800ms）→ 放行：观测能力不足不许反过来让一个动作失败
+```
+
+补的那一招**不是新机制**，是产品每天都在用的 `_focusWebContents`，这里给到"要操作但收不到"
+的那一页。它不动 z 序、不显示窗口、不改 `activeTab`、不改声音归属，也**不做恢复** —— 那一招
+是粘的，来回开关会让每个动作都把页面推一遍 visible→hidden→visible，而站点正拿它决定要不要
+暂停视频。`upload` 不在名单里（走 `DOM.setFileInputFiles`，JS 路径收得到），只读与控制类
+动作也不问。
+
+判据在 `shared/input_routing.cjs`（纯函数，`tests/test_input_routing.js` 钉），执行侧是
+`page_manager._inputGate`（PM-51..59），真实 Chromium 上的正反两面各有套件：`npm run
+multiagent` 的 **M11**（没顶到人眼前的一页点得动、键得进，而对照页与 `activeTab` 一动不动）、
+`npm run input_routing`（关掉补救 / `AI_BROWSER_FOCUS=never` 时**如实失败**，页面也说没发生）。
+
+同一次实测顺手证伪了两条一直被当成常识的推断，都写进了代码注释：
+① 置顶（`setTopBrowserView`）、`webContents.focus()`、摘了重挂、`setBounds`、
+`setBackgroundThrottling(false)`、`Page.setWebLifecycleState{active}` 全都**不能**让一份
+hidden 文档收到输入（`Emulation.setPageVisibilityOverride` 在 Chromium 130 里根本不存在）；
+② **"活动页一定 visible"是假的** —— `AI_BROWSER_FOCUS=never` 下活动页自己也是 hidden，
+那种组合里 `ui.act` 的受信输入结构性地送不进去，只能失败，不能假装成功。因此这道闸对
+**每一个**受信输入动作都要问一次（包括自己那一页），代价是一发 800ms 上限的 CDP 读。
+
 **看 ≠ 拥有**。人点开 agent 的页只是"看"（`activeTab` 变了，会话目标不变）；用户的标签页
 也不因为有 agent 在跑而变得只读。要让用户接管（登录/扫码/支付），agent 用
 `ui.set_active_tab {show:true}` 把页面顶到人眼前。
@@ -502,14 +738,15 @@ MCP 层（`src/main/mcp_server.js` 的 tool handler）必须把这个执行期�
 往下弹会被裁掉，要能弹就得每次悬停把标签栏长高、把页面下推，那正是本文件另一头
 "渲染三宗罪"的来源。
 
-回归：`npm run multiagent`（46 断言，M7–M9 覆盖自动工作区 / 上限 / 组间隔离）。
+回归：`npm run multiagent`（80 断言，M7–M11 覆盖自动工作区 / 上限 / 组间隔离 / 弹窗挤位时
+牺牲谁 / 声音只跟人眼前那一页 / 后台那一页也收得到受信输入）。
 
 ---
 
 ## 后台：窗口不显示时照样把活干完
 
 用户的要求：*"跟无头浏览器一样无感知运行，并且随时可以点开，使用它，还不影响 agent
-进行任何任务"*。这以前**做不到**，三处硬伤都在这一节里。
+进行任何任务"*。这以前**做不到**，四处硬伤都在这一节里（第四条 2026-11-03 才量出来）。
 
 ### 1. 隐藏必须是稳定状态
 
@@ -530,10 +767,15 @@ MCP 层（`src/main/mcp_server.js` 的 tool handler）必须把这个执行期�
 
 ### 2. 没有合成表面 = 截不到图（最隐蔽的一条）
 
-没挂进窗口的 `BrowserView` **没有合成表面**：读树 / 点击 / 输入 / 导航全部正常
-（走渲染进程和 CDP 输入），但 `ui.screenshot` 拿 **0 字节**、`ui.paint_check` 直接
+没挂进窗口的 `BrowserView` **没有合成表面**：读树 / 导航全部正常（走渲染进程和 CDP），
+但 `ui.screenshot` 拿 **0 字节**、`ui.paint_check` 直接
 `no-frame`。而截图正是 agent 判断"这一页到底画出什么"的唯一手段 —— 于是"后台标签页"
 会变成一个看不见也拍不到的黑盒。
+
+⚠️ 这句话原先还包含"点击 / 输入也正常"，2026-11-03 逐杠杆实测**证伪**：挂进窗口只解决了
+**表面**，而模拟输入丢不丢取决于那一份文档自报 `visibilityState` 是不是 `visible` ——
+没拿到过页面焦点伪造的页一律 hidden，事件发出去就没了，回执却仍是 `success:true`。
+现在这一条由"受信输入的路由"那道闸负责（见上面标签页那一节），和表面无关。
 
 现在：**所有标签页都挂进窗口，用 z 序决定谁在上面**（`setTopBrowserView`，
 不再 `removeBrowserView` 全部再 add 一个）。代价是每个标签页都占一份合成资源
@@ -542,6 +784,9 @@ MCP 层（`src/main/mcp_server.js` 的 tool handler）必须把这个执行期�
 另外每个标签页**从出生起** `setBackgroundThrottling(false)`（以前只在 `setActive`
 里设，于是"从没被显示过"的标签页永远带着节流：定时器拉长到 1s、rAF 停摆）。
 
+对称的另一半在**窗口可见**时：被兄弟视图整个盖住的那一张，CDP 截图同样永远等不到帧
+（不是 0 字节，是不返回），得走 `capturePage()` —— 判据与档位见上面「截图取帧的两种档位」。
+
 ### 3. 窗口不可见时不做白屏判定
 
 `_schedulePaintAudit` 在窗口隐藏/最小化时直接返回：这时"屏幕上画出来没有"没有观测
@@ -549,20 +794,90 @@ MCP 层（`src/main/mcp_server.js` 的 tool handler）必须把这个执行期�
 重载风暴。人把窗口点开时（`ui.window visible:true`）反过来补一次自检（700ms 后），
 兜住"agent 在后台把页面搞白了、人一打开正好看到"。
 
+### 4. 隐藏窗口里，收不到输入的那一页会**吞掉事件**
+
+第四条和"表面"无关，是同一节里最隐蔽的一条：**Chromium 会丢弃发往
+`document.visibilityState = 'hidden'` 那份文档的 CDP 模拟输入**。窗口从未显示过时，一份文档
+自报 visible 的唯一条件是它拿到过 `Emulation.setFocusEmulationEnabled`，而产品平时只给活动页 ——
+于是"agent 在后台开的第二、第三页点不动"不是我们的实现坏了，是内核按规格办事。最坏的是旧形态
+下事件没了还回 `success:true`。
+
+那轮逐杠杆实测（结论记在 `shared/input_routing.cjs` 顶部）：置顶、
+`webContents.focus()`、摘了重挂、`setBounds`、`setBackgroundThrottling(false)`、`invalidate`、
+`Page.setWebLifecycleState{active}` 一律无效；`Emulation.setPageVisibilityOverride` 在
+Chromium 130 里不存在；`window.showInactive()` 有效但窗口真的出来。能用的只有产品本来就在用的
+那一招，所以修法是**把它给到要操作的那一页**，而不是发明新机制 —— 判据、补救与如实失败的完整
+说明在上面的"受信输入的路由"。
+
+顺带被证伪的还有"活动页一定 visible"：`AI_BROWSER_FOCUS=never` 下它自己也是 hidden。这一条
+是那条 env 的**已知边界** —— 那种组合里窗口隐藏时模拟输入做不到，`ui.act` 一律如实失败，
+而不是假装成功。
+
+### 5. 非活跃标签页要不要节流 / 冻结：三条路都实测过（2026-11-03）
+
+Chrome 会给后台标签页降频、内存压力大了还会冻结（freeze）整页。要不要吸收这一套，
+用同一份 fixture 把三种做法各量了一遍，没有一种站得住。
+
+fixture：6 个标签页 —— 1 个前台静态 + 1 个后台静态 + 4 个后台 busy
+（`setInterval(…,16)` 每拍做 25 万次 `Math.sqrt`，外加一个 rAF 自计数环）。
+节拍看 `iv/s`（请求 62.5/s），主线程占用看该页自己的 `Performance.ScriptDuration` 增量。
+
+| 做法 | 后台 busy 页的节拍 | 该页主线程 | 整机 RSS / 渲染进程 | 代价 |
+|---|---|---|---|---|
+| **今天**（三根 switch + `setBackgroundThrottling(false)`） | 62.5/s | 44–49ms/s ≈ 0.05 核 | 隐藏 1447MB / 8 个；可见 1515MB / 8 个 | 每页 ≈120MB 常驻；CPU 只有 0.05 核/页 |
+| 交回内核默认（把三根 switch 和那 4 处调用都去掉） | **1.0–1.4/s**（有一页直接 0.0） | 0.0–1.4ms/s | 隐藏 1432MB / 8 个；可见 1438MB / 8 个 | **内存一分没省**；可见窗口里后台页自报 `hidden`，`ui.screenshot` 当场失败 |
+| CDP `Page.setWebLifecycleState{state:'frozen'}` | 62.5/s（命令被接受，页没冻住） | 不变 | 不变 | 页面收不到 `freeze` 事件，副作用是把文档 `hidden → visible`，于是**开始产帧** |
+| 内核 `--process-per-site`（同站共享渲染进程） | 62.5/s | 不变 | 6 页时 **856MB / 3 个**（省 ≈590MB） | 关掉 4 页后 RSS 856→868MB、渲染进程仍 3 —— **关页不还内存**；每页指标变成同进程共享（六行 heap/task 一模一样），"这页吃多少 / 牺牲这一页"全部失去归因；同站命运共享，一页崩同站全没 |
+
+三条结论，按"为什么"记：
+
+1. **不吸收冻结**：Electron 33 时代实测（45 未复核）这条 CDP 命令只改生命周期状态字符串，定时器照跑、
+   内存照占，页面自己看不见 `freeze` 事件；它唯一的实际效果是把文档翻成 visible，
+   反而开始生产帧。省不到东西，还引入一个新状态要处理。
+2. **不吸收降频**：它省的是 CPU（每页 0.05 核），而这一格本来就不痛；痛的是每页
+   ≈120MB 的渲染进程常驻，而降频**一点内存都不还**（RSS 与渲染进程数完全不动）。
+   更关键的是那三根 switch 现在**是承重墙**：可见窗口里正是它们让被盖住的标签页
+   继续自报 visible，从而有合成表面、截得到图、点得动（见上面第 2、第 4 条）。
+   交回内核默认，等于把"后台标签页可截图、可自检、可录制 canvas"换成"后台页是黑的"。
+3. **不吸收共享进程**：省下的内存是真实的（≈100MB/页），但代价正好砸在产品不变量上 ——
+   每标签页独立、可单独牺牲（见「并发」一节的归属路由与「淘汰保护」），而且共享之后
+   关标签页不再还内存，回收只剩下显式淘汰这一条路。
+
+所以内存问题的真答案还是**卸载**：`tab_state` 的淘汰路径把不要的页丢掉（渲染进程随之退出），
+实测关掉 4 页从 1447MB 回到 963MB、渲染进程 8→4 —— 该还的都还了。要省内存就少留几页，
+不是给活着的页降频。未提交草稿与进行中的下载由「淘汰保护」挡住，不被牺牲。
+
+这条测量是拿 `tools/_oneoff/idle_probe.cjs`（gitignore 内的一次性探针）跑的：
+`node tools/_oneoff/idle_probe.cjs thin`，标签页全部由产品的 WS 面开，度量走
+`--remote-debugging-port` 与 Windows 进程计数器两条外通道。对照臂（交回内核默认）当时是
+临时把 `src/main/index.js` 那三根 switch 与 `page_manager.js` 里 4 处
+`setBackgroundThrottling(false)` 去掉跑的，量完就还原了 —— **不留 env 开关**，
+结论既然是否定，就不该给产品留一条没人走的路（那次的 diff 存在
+`tools/_oneoff/lever_idle_throttle.patch`，要复现按它打回去即可）。
+`--process-per-site` 那一臂不用改代码：`AIB_PROBE_SWITCHES=--process-per-site node …` 直接给内核。
+
 ### 已知边界（写下来，免得被当 bug 修）
 
 - **同一个标签页上的并发动作不协调**：两个 agent 同时往同一个输入框里打字，值校验会
   如实报 `input not verified`（append 语义 + 并发写本来就互相踩）。不同标签页之间
   完全并行，这一条有 `npm run multiagent` 钉住。
 - **标签页都是有表面的**：开 50 个标签页的显存/合成开销和 Chrome 同量级，不是"免费"。
-- 窗口隐藏时 `capturePage()` 仍会返回空（遮挡），截图走的是 CDP
-  `captureScreenshot({fromSurface:true})` 那条路 —— 见「取帧两条铁律」。
+- **从没被顶到人眼前、也从没重画过的后台页，在隐藏窗口里"谁先问"决定成败**（2026-11-03
+  连发同一档两次量出来的）：把 `ui.screenshot {source:'surface'}` 当作那一页的**第一个**取帧请求时，
+  它 3ms 就报 `no-surface-frame`，再问第二次还是 2ms 报同一句（不是迟到，是那一帧根本不存在），
+  `source:'cdp'` 等满 20s；可同一页紧接着问一次 `ui.paint_check`，回执是
+  `verdict:"ok"、98% white、33 colours` —— 自检拿到位图了。反过来先跑自检、再截图，surface 就
+  57–107ms 成功。**窗口一可见这一格整个消失**：同一形态 surface 65–69ms、cdp 1.4s，两档都有帧。
+  机制没证明（推测是自检那发取帧把合成器叫醒了），但现象可复现，所以记下：
+  隐藏窗口里"后台页截不到图"不是页面坏了，是那一帧还没人叫过它。
+  这一格**auto 档仍然会落 CDP**（surface 先 3ms 认输，CDP 兜底拿帧），只是不再先白等 20s；
+  `e2e/background_ws` B3 因此钉的是"整发不许超过 8s"而不是"必须回 surface"。
 
-回归：`npm run multiagent`（32 断言）、`npm run background`（37 断言），两个都在 `e2e:all` 里。
+回归：`npm run multiagent`（80 断言）、`npm run background`（40 断言），两个都在 `e2e:all` 里。
 
 ## 下载：显示还是存下来（"点证书下载卡在正在打开…"）
 
-事故（2026-10-27）：用户点沧州教师继续教育网的「证书下载」，标签页停在一句
+事故（2026-10-27）：用户点省级教师继续教育平台的「证书下载」，标签页停在一句
 **「正在打开…」** 加一长串 png 地址上，永远不动。文件其实下载成功了，落在
 `~/.ai-browser/downloads/<tab>/` 里 —— 界面上零回执，人只能判断成"卡住了"。
 
@@ -689,6 +1004,14 @@ sheet**，因此它既不在语义树里，也不受页面点击控制；**而�
   对话框保持打开，`ui.list_tabs` 的该 tab 上出现 `dialog:{type,message}`，由人点。
 - 回执：动作期间被应答的对话框会写进 `browse_act` 结果的 `dialog:{type,message,accept,auto}`，
   否则 agent 不知道"点击中间弹过确认框、被替它按了确定"。
+- **盯梢要拿到回执才算装上**（2026-11-03）：`Page.javascriptDialogOpening` 只在 CDP
+  真的应答过 `Page.enable` **之后**才广播。旧实现 attach 时把 `Page.enable` 发出去就
+  不 await，并且无论内核有没有回话都把这条 tab 记成"已盯梢" —— 而那条 enable 常常正好
+  落在渲染器接不了单的时刻，于是它其实没生效。alert 路径之所以看起来还是通的，是因为
+  截图的 CDP 档**顺带**又发了一次 enable，纯属运气。现在 `_armDialogWatch` 等 enable 的
+  回执（预算 `AI_BROWSER_DIALOG_ARM_MS`，默认 1500ms）才算装上，没装上就在 `dom-ready` /
+  `did-navigate` 上重试，并且每次 `browse_act` 派发之前先问一次"这条 tab 装上了吗"；
+  没 attach 成功和"装上了"是两种状态，不共用一个集合成员。
 - 兜底：动作超时时还会主动探测一次（`PageManager.recoverBlockedTab`）—— 事件监听
   依赖 `Page.enable` 成功，漏掉时不能让那条 tab 永久卡死。
 - Electron 侧的等价物是 `will-prevent-unload`（默认不处理会**静默**拦住导航），
@@ -698,6 +1021,150 @@ sheet**，因此它既不在语义树里，也不受页面点击控制；**而�
 
 ## 配置（环境变量）
 
+### 浏览器身份（UA / client hints）
+
+身份的**唯一来源**是 `src/shared/browser_identity.cjs`：UA 字符串、UA-CH 元数据
+（brands / platform / platformVersion / architecture）、Accept-Language 全部由
+`buildIdentity()` 按**真实运行时**算出来。两条规矩：任何两个字段不许互相打脸；
+**不许声称自己是 Google Chrome**（UA 带自家产品 token，品牌只报 Chromium ——
+理由与六臂实测见本节末"Google 登录"）。
+
+事故（2026-11-01）：UA 曾经写死成 macOS 的 `Chrome/130`，而 `navigator.platform`
+是 Win32、`sec-ch-ua-platform` 是 Windows、WebGL 报 Windows 的 D3D11。风控看到的
+不是"这是个 Mac 浏览器"，而是"这个浏览器的 UA 被改过"—— 藏指纹的操作自己成了
+最响的指纹，表现为百度频繁弹滑块验证、Google 登录页报"此浏览器可能不安全"。
+
+四层，各补各的，缺一不可：
+
+| 层 | 走哪条 API | 覆盖什么 | 实测 |
+|---|---|---|---|
+| UA 字符串 + UA-CH 元数据 | CDP `Network.setUserAgentOverride`（带 `userAgentMetadata`） | `navigator.userAgent`、`navigator.userAgentData.*`、XHR/fetch 的 `sec-ch-ua*` | 生效（`override_applied_tabs`）。元数据必须**给全**：`brandVersion/fullVersion/fullVersionList/architecture/bitness/platform/platformVersion/mobile/model/wow64/formFactors` 一项不缺，缺项的内核会把相应高熵头**整个不发**（`ERR:undefined` 不是"空值"，是"少一个头"） |
+| Accept-Language | 同一条 CDP 命令的 `acceptLanguage` | 请求头**和** `navigator.languages`（同一个字符串喂两处） | ⚠️ 不许带 `;q=0.9`：带了会产出 `zh;q=0.9` 这种假 BCP47 标签，且 header 叠成 `…;q=0.9;q=0.9`。首选列表只写 `zh-CN,zh`，q 值由内核补 |
+| 文档导航的 critical hints | `session.webRequest.onBeforeSendHeaders`（只在缺失时补，只挂 https/wss） | 导航请求的 `sec-ch-ua` / `-mobile` / `-platform` | **必须**在这一层补：Electron 33 时代实测导航请求根本不发这三个头（45 未复核），而同页 fetch 会发。只在缺失时补，所以内核将来开始发也不会重复。CDP 覆盖、`Emulation.setUserAgentOverride`、先 `Network.enable` 三条路都试过都无效；同机 Chrome 156 无头访问同一 echo 服务三个头齐全 |
+| 高熵 hints（按服务端授权补） | 同一出口钩子 + `onResponseStarted` 记授权（`src/shared/accept_ch.cjs`） | 被 `Accept-CH` / `Link: rel="accept-ch"` 授权过的 origin，其后续请求补 `-arch -bitness -full-version -full-version-list -model -platform-version -wow64`（**不含 `-form-factors`**：元数据给了它会发头，而页面 `getHighEntropyValues(['formFactors'])` 读回 `[]` —— 内核不把它供给 JS，头与 JS 打架比少一个头响，所以这一项宁缺） | 同机同内核（Chromium 156）对照：真 Chrome 拿到授权后带 **11** 个 `sec-ch-ua*`，Electron 45 无论 CDP 下发多完整的元数据都只带 **3** 个 —— 发高熵头的那段代码在 Chrome 的浏览器层（`components/embedder_support` 的 UA-CH 管理器 + Accept-CH 缓存），Electron 不带它，所以只能在请求出口自己实现授权语义 |
+
+补高熵头的三条硬规矩（写在这个模块里，改它之前先读）：
+1. **只对授权过的 origin 发**。没被授权的站点一个高熵头都不许多带 —— 多带和少带
+   一样是指纹，还把身份泄露给了没要求的站点。授权按 **origin**（scheme+host+port）
+   记，只在内存里，跟着 session 走；与真 Chrome 的差别只剩"持久化到磁盘"，即
+   重启后的第一发不带，方向一致。
+2. 值一律从 `config.identity.metadata` 算，与 UA、`navigator.userAgentData` 同源。
+3. **只在缺失时补**：内核自己会发的请求（XHR/fetch/子资源）保持内核的输出，不动。
+
+`uaClientHintsOf` 对算不出来的项**少发而不是发空值**：发一个空 `sec-ch-ua`
+比不发更响。`highEntropyClientHintsOf` 同理（`model` 未设置时是缺项，不是 `""`）。
+
+GREASE 品牌（`sec-ch-ua` 里第一项）不是算出来的，是 Chromium **每个大版本冻结的
+一对字面量**，抄错就等于自己造了一个"任何真 Chrome 都不存在"的 brands 集合。
+它同时出现在 UA major、`brands`、`fullVersionList` 三处，必须同源。写死过一次的
+事故（2026-11-05）：`Not?A_Brand;v=99` 是 Chromium 130 那一份，UA 声称 156 时
+真 Chrome 用的是 `Not:A-Brand;v=8` —— 现在按实测大版本查 `GREASE_BRANDS` 表；
+**表里没有的大版本不下发 brands**（`brands_overridden:false`），让内核自己算，
+它那份永远和 UA 同源。诊断字段：`ui.server_info` 的 `identity` 报
+`navigation_hints_bridge` / `navigation_hints_added` / `accept_ch_origins`，
+"补没补上"是查询出来的，不是猜的。
+
+⚠️ Electron `session.webRequest` 的**只观察**类监听（`onResponseStarted` /
+`onCompleted` / `onSendHeaders`）签名和 `onBeforeSendHeaders` 不一样 —— **只传
+`details`，不传 callback**。照拦截型的样子写 `callback({})`，每个响应抛一次
+`TypeError: callback is not a function`，2026-11-05 在 Google 登录那一发上实测
+把主进程日志刷满 uncaughtException，并把那一臂的请求整个卡住。另外每一处
+`onBeforeSendHeaders` 的回调必须**必达**：抛了又不调 `cb`，之后每一个请求永远挂住。
+
+还没修的已知差距（不影响一致性，影响的是"像不像新 Chrome"）：内核版本仍落后
+（130 vs 156，要靠升 Electron）、`window.chrome.loadTimes/csi` 仍为空、
+读树时写进真实 DOM 的 `data-ai-id` 属性站点可见。
+
+#### Google 登录"此浏览器或应用可能不安全"：判据与修法（2026-11-05 六臂实测）
+
+同一台机器、同一个账号、**只输邮箱不输密码**，看服务端把这一发送到哪一步
+（`/v3/signin/rejected?rrk=N` 还是 `/v3/signin/challenge/pwd`）：
+
+| 臂 | UA（关键部分） | `sec-ch-ua` 品牌 | 落地页 | 结果 |
+|---|---|---|---|---|
+| 真 Chrome 156 | `…Chrome/156.0.0.0 Safari/537.36` | Chromium + Google Chrome | 全量 Glif | 密码步 |
+| 本产品（旧） | `…Chrome/130.0.0.0 Safari/537.36` | Chromium + **Google Chrome** | 全量 Glif | **rrk=46** |
+| 只去品牌 | 同上（仍是纯 Chrome） | 只 Chromium | 全量 Glif | **rrk=46** |
+| 只加 Electron token | `…Chrome/130.0.0.0 … Electron/33.4.11` | Chromium + Google Chrome | WebLite | **rrk=47** |
+| 完全不覆盖身份（内核原生） | `… @glittering0717/ai-browser/2.5.2 Chrome/130.0.6723.191 Electron/33.4.11 …` | 内核自报（只 Chromium） | WebLite | **密码步** |
+| **现在的形状**（发布态） | `… ai-browser/2.5.2 Chrome/130.0.0.0 Safari/537.36` | 只 Chromium | 全量 Glif | **密码步** |
+
+判据读出来就一句话：**Google 对"自称是 Chrome 的浏览器"要 Chrome 浏览器层的自证**
+（`window.chrome` 那几个 Gaia 绑定 + 安装态），Electron 壳给不出，于是 rrk=46；
+而一个**明说自己不是 Chrome** 的浏览器走的是普通流程，能正常登录。
+冒名越像，判得越死 —— 这跟"字段互相打脸"是同一类错误的两个面：都是**说了一句
+自己兑现不了的话**。
+
+被这张表推翻的旧结论：2026-11-05 早先那四臂（含"引擎换成 Chrome 那一份、身份逐字段
+一致"的极限臂）全部 rrk=46，据此写过"这是宿主自证墙，任何 Electron 壳都给不出"。
+那句话在**"必须冒充 Chrome"这个前提下**是对的，而前提本身是错的 —— 那一圈实验改的
+全是"怎么更像 Chrome"，没有一臂改"要不要是 Chrome"。所以它们全部拒绝不构成
+"翻不过去"的证据，只构成"冒充这条路翻不过去"的证据。旧记录保留在第 3 臂起的四行里。
+
+落到代码上的两条不变量（`tests/test_browser_identity.js` ID-3 / `test_config.js` C-2 钉住）：
+
+1. **UA 必须带自家产品 token**（`ai-browser/<版本>`）。Edge 带 `Edg/`、Vivaldi 带
+   `Vivaldi/`，都是同一个道理：浏览器要自报家门。少了这一段，UA 就是"一个纯 Chrome"，
+   Google 会按 Chrome 的标准来验。
+2. **品牌列表默认只报 Chromium**，不许出现 `Google Chrome`。我们是 Chromium 内核，
+   这是真话；`Google Chrome` 是别人的品牌，也是 Google 判 rrk=46 的直接抓手。
+
+两个只用于对照实验的口子，**线上不许开**：`AI_BROWSER_BRANDS=chrome`（把品牌改回
+冒名形状）、`AI_BROWSER_IDENTITY=0`（整层不覆盖，回到内核原生身份）。诊断口
+`ui.server_info.identity` 会报 `identity_override` 与 `brands_mode`，别靠猜。
+
+没验证的部分要说清楚：**密码之后的步骤没有测**（不输入用户凭据）。到密码步为止
+是 Google 自己的正常流程，之后的验证码/设备确认属于常规风控，不是"浏览器不可信"。
+另一个已知差距仍在：内核落后（130 vs 156）、`window.chrome.loadTimes/csi` 为空 ——
+它们现在**不再**是登录的判据（否则发布态那一臂过不去），但仍是"像不像新 Chrome"的
+差距。
+
+
+#### 权限状态的形状也是身份的一部分（2026-11-06 实测）
+
+只装 `setPermissionRequestHandler` 时，页面里 `navigator.permissions.query({name})`
+对**每一项**都回 `granted`：notifications / geolocation / camera / microphone /
+clipboard-read 全是 granted。同机真 Chrome 156 全新 profile 全是 `prompt`。
+没有哪个真人浏览器会预授权摄像头和麦克风 —— 这个组合本身就是一句"我不是正常人"，
+和 UA 自相矛盾是同一类证据（`tools/_oneoff/caps_js.cjs` 复现，两侧同一份 JS）。
+
+现在两个 handler 共用**同一份白名单**：request 侧逻辑不变（`pointerLock` /
+`clipboard-sanitized-write` / `fullscreen` 放行；拒绝要广播 `permission_denied`），
+check 侧套同一判断。Electron 不实现 Chrome 的 permission store，查询状态只能由这个
+布尔回调决定（true → granted，false → denied），**给不出 `prompt`**；所以只能在
+"全 granted"和"没授权过的一律 denied"之间选后者 —— 后者是隐私设置严格时的常见形状，
+前者在现实中不存在。`AI_BROWSER_PERMISSIONS="*"` 时两侧一起放开，不许只放开一侧
+（只放开 request 会让"能用的能力"和"页面读到的状态"各说一套）。
+
+⚠️ 这条**不是**百度验证码的完整答案：修完之后直线搜索仍未复现验证码（见下节），
+它只是被单独测出来的一处异常。
+
+#### 百度验证码：实测进展（2026-11-06，未结案）
+
+用户报"这个浏览器在百度经常弹验证码，普通浏览器很罕见"。已经量过的：
+
+| 观测 | 我们 | 真 Chrome 156 | 结论 |
+|---|---|---|---|
+| 发往 `/s?wd=` 的整份请求头 | Accept / Accept-Language / Accept-Encoding / Sec-Fetch-* / sec-ch-ua* 齐全，值也一致 | 同 | 网络层没有差异（`tools/_oneoff/baidu_headers.cjs`） |
+| `navigator.permissions.query` 五项 | 全 `granted` | 全 `prompt` | **已修**（上一节） |
+| `window.chrome` | `{}`（0 个键） | `loadTimes` / `csi` / `app` | 已知差距，未补 |
+| 空 profile 直线搜 4 条 | 0/4 撞验证码 | — | 不复现 |
+| 真实 profile 直线搜 1 条 | 0/1 | — | 不复现 |
+| 读一次树之后 `data-ai-id` 属性数 | 70（不读树是 0） | 0 | 站点可见，但只在 agent 读树之后 |
+
+结论：**"从结果页直线进"这条路本身不复现**，判据不在这条路上。所以改成让现场自己
+留下来（`_recordCaptchaWall`）：两个入口都记 —— `kind=dom` 是页内盖层（preload 的
+`scanCaptcha` 扫到，URL 一个字不变），`kind=nav` 是跳到了验证页/验证帧
+（`did-frame-navigate` 命中 `CAPTCHA_WALL_RE`，子帧也算）。每条带 `url` / `status` /
+`prev_url` / `recent_requests`（同 tab 最近 10 条）—— 判据永远在"这一发之前发生过
+什么"里，只记一个验证页 URL 等于没记。读法：
+
+```bash
+node bin/ai-browser.cjs call ui.errors '{"limit":20}'   # 找 kind=captcha_wall 的条目
+```
+
+下一步就是拿真实的一发去比 `prev_url` 与 `recent_requests`，而不是继续猜。
+
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `AI_BROWSER_PORT` | 9223 | WS / MCP 探测端口 |
@@ -705,32 +1172,53 @@ sheet**，因此它既不在语义树里，也不受页面点击控制；**而�
 | `AI_BROWSER_ERROR_BANNER` | 开 | `0` 关闭主进程异常的窗口内横幅（日志照记；e2e 截图对比用，它会改变窗口布局） |
 | `AI_BROWSER_ERROR_DIALOG` | 关 | `1` 强制改用原生模态框（阻塞主进程 8 秒，只用于人工盯着看启动崩溃） |
 | `AI_BROWSER_SELFTEST` | 关 | `crash` 在就绪后注入一次未捕获异常，用于自检错误链路 |
-| `AI_BROWSER_UA` | Chrome 130 UA | 伪装 UA，去掉 Electron 指纹 |
-| `AI_BROWSER_FOCUS` | `auto` | `auto`=只伪造页面内焦点态，不抢真实窗口焦点；`always`=旧行为；`never`=都不做。**不决定窗口是否显示** |
+| `AI_BROWSER_UA` | 按真实平台生成 | 覆盖 UA 字符串。UA-CH 的 `platform` 会**跟着 UA 里写的平台**走，不留矛盾；UA 里认不出的平台仍用真实平台。⚠️ 自定义 UA **必须带一个产品 token**（如 `ai-browser/2.5.2`）：一条纯 `Chrome/xx` 的 UA 等于自称 Chrome 官方版，Google 登录会按 Chrome 的自证标准判 rrk=46（见"Google 登录"一节） |
+| `AI_BROWSER_IDENTITY` | 开 | `0` = **整层不覆盖**，内核用自己那份身份（UA 里带 `Electron/<ver>`、品牌只有 Chromium）。只用于二分定位；`ui.server_info.identity.identity_override` 报的就是它 |
+| `AI_BROWSER_BRANDS` | 未设（只报 Chromium） | `chrome` = 把 `Google Chrome` 品牌加回 `sec-ch-ua` / `brands` / `fullVersionList`（冒名旧形状）。**只用于复现对照实验**：这个形状下 Google 登录必被拒 |
+| `AI_BROWSER_FOCUS` | `auto` | `auto`=只伪造页面内焦点态，不抢真实窗口焦点；`always`=旧行为；`never`=窗口与页面焦点都不碰。**不决定窗口是否显示**。⚠️ `never` 的代价实测过（2026-11-03）：隐藏窗口里每一页都自报 hidden，`ui.act` 的受信输入会被 Chromium 整条丢弃 —— 那种组合下动作只能如实失败（见 `AI_BROWSER_INPUT_FOCUS` 那行的判据） |
 | `AI_BROWSER_WATCHDOG` | 开 | `0`/`off`/`false`/`no` 关闭网络看门狗 |
 | `AI_BROWSER_WATCHDOG_URLS` | `example.com, baidu.com` | 看门狗探测目标（任一可达即算存活） |
 | `AI_BROWSER_NETWORK_CAPTURE` | 开 | `0` 关闭默认抓包 |
-| `AI_BROWSER_CANVAS_HOOK` | 开 | `0` 关闭 canvas 绘制记录注入 |
+| `AI_BROWSER_CANVAS_HOOK` | **关** | 站点能一眼看见我们改过 `getContext`，所以默认不开。`on`/`1`/`all`=全站开；`a.com,example.com`=只在这些域（含子域）开；`0`/`off`=关。agent 临时需要就在 tab 上 `ui.canvas_configure{reload:true}` |
+| `AI_BROWSER_POPUP_SHIM` | **关** | `window.open("")` 兼容垫片的开关，形状同上（`on` / 域名列表 / `0`）。它替换页面可见的原生 `window.open`，代价由全站付；老站模式在原生路径下回到"返回 null"。同时决定 preload 桥要不要暴露给这个域 |
+| `AI_BROWSER_CLIENT_HINTS` | 开 | `0` 关闭"给文档导航补 `sec-ch-ua*`"的出口钩子（critical 三个 + 被 `Accept-CH` 授权过 origin 的高熵那批一起关）。只用于二分定位（关掉后导航请求回到内核那套：一个 `sec-ch-ua*` 头都没有） |
 | `AI_BROWSER_DIALOG_POLICY` | `auto` | `alert/confirm/beforeunload` 的应答策略：`auto` / `accept` / `dismiss` / `manual`（不自动应答，交给人） |
 | `AI_BROWSER_PAINT_AUDIT` | 开 | `0` 关闭"加载成功但屏幕纯白"的自检与自救（唯一用途：精确测量导航时延） |
+| `AI_BROWSER_HOT_REPAINT` | **关** | `hard` 把"导航完成 / 切标签页 / 窗口回到前台"三条热路径的重绘升级为 1px 微调（唯一能强制合成表面重新栅格化的手段）。用它的情形：**切回一页或导航后屏幕上是上一页的像素**（透明背景的登录浮层透出旧页面）。代价：1px 微调必然触发两次重排，就是用户报过的"一闪一闪、大一下小一下"——所以默认关，`e2e/layout_ws` 的 G4/G5 把默认档钉成不变量 |
 | `AI_BROWSER_GPU` | `auto` | `on`/`off` 强制硬件或软件合成。`auto` = 默认硬件加速；连续两次 GPU 进程崩溃（2 分钟内）写 `~/.ai-browser/.gpu-off` 并自动重启到软件合成 |
 | `AI_BROWSER_MEDIA_INLINE` | 开 | `0` 关闭"图片/音视频/PDF 即使带 `Content-Disposition: attachment` 也按内容类型显示"，回到"一律当下载"。用于二分"某站点的显示问题是不是这条钩子造成的" |
 | `AI_BROWSER_START_HIDDEN` | 关 | `1` = 后台模式：进程起来但**不出窗口**（无人值守）。Dock 图标点击或 `ui.window{visible:true}` 随时把窗口叫回来；所有页面能力不受影响 |
 | `AI_BROWSER_DOWNLOAD_DIR` | `<userData>/downloads` | 下载落盘根目录（每 tab 一个子目录） |
+| `AI_BROWSER_TAB_LIMIT` | 8 | 每个 agent 组的标签页上限（人的组不限）。`ui.new_tab` 超了**拒绝**并给可关清单；页面自己弹窗超了则牺牲一页，没有可牺牲的就允许超限 |
+| `AI_BROWSER_BG_MUTE` | 开 | `0`/`off` 关掉"agent 的后台页不出声"。开着时除"人眼前那一页"和"人的组"一律 `setAudioMuted(true)` —— 按住的是**输出增益**，不是播放，`currentTime` 照旧前进，所以这条规则不会把 agent 眼里的页面变成"卡住" |
+| `AI_BROWSER_INPUT_FOCUS` | 开 | `0`/`off` 只关掉"给收不到输入的那一页补一发焦点伪造"，**不**关掉"别说谎"：量到 hidden 而没补救时照样回 `success:false` + `input_blocked:true`，而不是旧的 `success:true`。留着它的唯一用途是二分定位（怀疑焦点伪造本身把某一站点的前后台逻辑带偏时）。判据、实测过的杠杆清单与失败形状见"受信输入的路由"一节 |
 
 **窗口必须显示**（人可随时介入），但 agent 操作不得夺走键盘焦点 —— 这是产品不变量，
 由 `e2e/focus_ws.cjs` 专门验证（含"不应发生"的阳性对照组）。
 
 ## 测试基线
 
-- 单元：`npm test` —— Vitest，73 文件 / 1024 条，0 skip。
+> 数字**每次发版后按实测更新**（`npm test` / `npm run e2e:all` 的最终摘要）。
+> 2026-11-01 v2.5.1 基线：单测 **100 文件 / 1324 条**、e2e **27 套件 / 831 断言**。
+> 下面的清单是 29 项（v2.5.1 之后进了 `shot` 与 `input_routing`），那两个数字还没重测 —— 发版时按实测覆盖。
+
+- 单元：`npm test` —— Vitest，100 文件 / 1324 条，0 skip。
 - 端到端：各 `npm run <suite>` 自起 Electron（隔离 profile）：
   `smoke` / `capabilities` / `richtext` / `network` / `value` / `canvas` / `modeldiff` /
-  `audit` / `focus` / `interact` / `view` / `readcov` / `window_open` /
-  `dialog` / `wrapper` / `paint` / `layout` / `download` / `multiagent` / `background`。
-  **改动不得破坏任何一项。** 一次跑全部：`npm run e2e:all`（22 套件 / 745 断言）。
+  `audit` / `nav` / `focus` / `interact` / `upload` / `view` / `readcov` / `window_open` /
+  `dialog` / `wrapper` / `paint` / `layout` / `shot` / `download` / `multiagent` / `background` /
+  `input_routing` / `icon` / `app_model` / `security` / `contract` / `lifecycle`。
+  **改动不得破坏任何一项。** 一次跑全部：`npm run e2e:all`（27 套件 / 831 断言）。
+  - `security`：页面 → 控制面、页面 → 宿主 两条攻击链的回归。它会起**两个**实例
+    （第二个带 `AI_BROWSER_WS_ALLOW_ORIGIN=1` 做阳性对照），断言"拦住"而不是"服务没起来"。
+  - `input_routing`：收不到输入时**不许说成功**。同样起**两个**实例，因为要测的两种配置
+    （`AI_BROWSER_INPUT_FOCUS=0` / `AI_BROWSER_FOCUS=never`）都是 spawn 时定的 env。
+    端口走自己的 `AI_BROWSER_INPUT_ROUTING_PORT`，不占 `AI_BROWSER_PORT` 那个连续段。
+  - `contract`：声明 = 实现（`subset` / `focused_only` / `mode` / `wait` condition / `id:null`）。
   另外两个**不进全量**：`npm run flicker`（要屏幕录制权限 + 窗口真的在屏幕上）、
   `npm run realsites`（依赖外网）。
+  `e2e/zhihu_full.cjs` 是**手工脚本**（附着已运行的 9223 实例 + 需登录态），
+  不属于套件、也没有 npm script —— 别把它当"漏进全量的套件"。
   测试客户端（`tools/browser.cjs`）**不许永久等**：连接断开/回包超时都要把挂起的
   调用唤醒成一条错误。没有这一条，一次中途掉线会让套件挂到看门狗（150s）且没有任何线索
   —— 排查时唯一能看到的是"卡在某一步"，而真正的原因（连上了正在退出的实例）被吞掉了。

@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>group panel</title>
+<style>
+  /* 标签组浮层：悬停 = 竖列表，点击组名 = 缩略图宫格。
+     它是一块独立的视图（WebContentsView），不跟标签栏共用一个渲染进程 ——
+     标签栏那个视图只有 74px 高，任何"往下弹"的内容都会被它自己的边界裁掉
+     （见 tab_bar.html 里那段注释）。浮层单独占一块矩形，就没有这个上限。 */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    background: #202021;
+    border: 1px solid #3a3a3e;
+    border-radius: 8px;
+    font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
+    font-size: 12px; color: #d8d8d8;
+    user-select: none;
+    display: flex; flex-direction: column;
+  }
+  /* 圆角靠 border-radius + 透明底，但 WebContentsView 的底色不一定是透明 ——
+     边缘留一圈同色底，即使圆角被底色填掉，看起来也只是"方一点"，不会出现白角。 */
+
+  #head {
+    display: flex; align-items: center; gap: 6px; flex: none;
+    height: 36px; padding: 0 10px;
+    border-bottom: 1px solid #313135;
+  }
+  #dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #666; }
+  #title {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 11px; color: #e8e8e8;
+  }
+  #count {
+    font-size: 10px; color: #999; background: #333338;
+    border-radius: 8px; padding: 1px 5px; flex: none;
+  }
+  #hint { font-size: 10px; color: #6f6f76; flex: none; }
+
+  #body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 8px; }
+  #body::-webkit-scrollbar { width: 6px; }
+  #body::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
+  #body::-webkit-scrollbar-thumb:hover { background: #4d4d4d; }
+
+  /* ---- 竖列表 ---- */
+  .row {
+    display: flex; align-items: center; gap: 6px; height: 30px;
+    padding: 0 6px; border-radius: 4px; cursor: pointer;
+  }
+  .row:hover { background: #2f2f34; }
+  .row.active { background: #2d3a4a; }
+  .row .mark { width: 3px; height: 14px; border-radius: 2px; background: transparent; flex: none; }
+  .row.active .mark { background: #4aa3ff; }
+  .row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row.active .t { color: #fff; }
+  .row .x {
+    width: 16px; height: 16px; display: flex; align-items: center; justify-content: center;
+    border-radius: 3px; color: #6a6a70; font-size: 14px; flex: none; visibility: hidden;
+  }
+  .row:hover .x { visibility: visible; }
+  .row .x:hover { background: #45454c; color: #fff; }
+
+  /* ---- 缩略图宫格 ---- */
+  #grid { display: grid; gap: 8px; }
+  .cell { cursor: pointer; }
+  .thumb {
+    width: 100%; height: 132px; border-radius: 5px; overflow: hidden;
+    background: #17171a; border: 1px solid #34343a; position: relative;
+  }
+  .cell:hover .thumb { border-color: #4a4a52; }
+  .cell.active .thumb { border-color: #4aa3ff; box-shadow: 0 0 0 1px #4aa3ff inset; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb .ph {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #55555c; font-size: 11px;
+  }
+  .thumb .live {
+    position: absolute; top: 5px; right: 5px; font-size: 9px; color: #9ad0ff;
+    background: rgba(0,0,0,.55); border-radius: 3px; padding: 1px 4px;
+  }
+  .cap {
+    height: 20px; line-height: 20px; font-size: 11px; color: #a9a9b0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .cell.active .cap { color: #dfe9f5; }
+  .empty { color: #777; text-align: center; padding: 18px 0; }
+</style>
+</head>
+<body>
+<div id="head">
+  <span id="dot"></span>
+  <span id="title"></span>
+  <span id="count"></span>
+  <span id="hint"></span>
+</div>
+<div id="body"></div>
+
+<script>
+// ipcRenderer 只在 Electron 视图里存在。直接用浏览器打开本文件时降级为只读展示，
+// 而不是整个脚本中断（库里的 error_page.html 就栽在这条上：require 一抛，
+// 三个按钮的事件全没绑上）。
+let ipcRenderer = null;
+try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 非 Electron 环境 */ }
+function send(ch, payload) { try { ipcRenderer.send(ch, payload); } catch (e) {} }
+
+const bodyEl = document.getElementById('body');
+const titleEl = document.getElementById('title');
+const countEl = document.getElementById('count');
+const dotEl = document.getElementById('dot');
+const hintEl = document.getElementById('hint');
+
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+let current = { items: [], mode: 'list' };
+
+/**
+ * 主进程推来的整份数据。每次打开/刷新都会推一次 —— 面板是无状态渲染，
+ * 不自己记"上次是哪个组"，避免和主进程的判断分叉。
+ */
+window.__render = function (p) {
+  if (!p) return;
+  current = p;
+  dotEl.style.background = p.color || '#666';
+  titleEl.textContent = p.label || '';
+  titleEl.title = p.label || '';
+  countEl.textContent = String((p.items || []).length) +
+    (p.limit ? '/' + p.limit : '');
+  hintEl.textContent = p.mode === 'grid' ? '点击切换页面' : '点击组名看缩略图';
+  bodyEl.innerHTML = '';
+
+  const items = p.items || [];
+  if (!items.length) {
+    bodyEl.innerHTML = '<div class="empty">这一组没有页面了</div>';
+    return;
+  }
+
+  if (p.mode === 'grid') {
+    const grid = document.createElement('div');
+    grid.id = 'grid';
+    grid.style.gridTemplateColumns = 'repeat(' + (p.cols || 2) + ', 1fr)';
+    for (const it of items) {
+      const cell = document.createElement('div');
+      cell.className = 'cell' + (it.active ? ' active' : '');
+      cell.dataset.id = it.id;
+      cell.dataset.act = 'switch';
+      cell.title = it.title + (it.url ? '\n' + it.url : '');
+      // 三态：有图 / 抓过但没抓到(暂无预览) / 还没抓(加载中)。
+      // 主进程重推 payload 时会带回已缓存的图，所以这一格不会在刷新时跳回占位符。
+      const ph = it.thumb ? '' : (it.thumb_done ? '暂无预览' : '加载中…');
+      cell.innerHTML =
+        '<div class="thumb">' +
+        (it.thumb ? '<img alt="" src="' + it.thumb + '">' : '<div class="ph">' + ph + '</div>') +
+        (it.active ? '<span class="live">当前</span>' : '') + '</div>' +
+        '<div class="cap">' + esc(it.title) + '</div>';
+      grid.appendChild(cell);
+    }
+    bodyEl.appendChild(grid);
+  } else {
+    for (const it of items) {
+      const row = document.createElement('div');
+      row.className = 'row' + (it.active ? ' active' : '');
+      row.dataset.id = it.id;
+      row.dataset.act = 'switch';
+      row.title = it.title + (it.url ? '\n' + it.url : '');
+      row.innerHTML = '<span class="mark"></span><span class="t">' + esc(it.title) + '</span>' +
+        '<span class="x" data-close="' + it.id + '" title="关闭这一页">&times;</span>';
+      bodyEl.appendChild(row);
+    }
+  }
+  // 正在看的那一页滚进可视区：组里 8 页时，用户打开面板最想确认的就是"我在看哪个"
+  const act = bodyEl.querySelector('.active');
+  if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
+};
+
+/** 缩略图是后到的（每张 10–1200ms 不等）。按 tab id 补进去，整份重画没必要。 */
+window.__thumb = function (id, dataUrl) {
+  const cell = bodyEl.querySelector('.cell[data-id="' + id + '"]');
+  if (!cell) return;
+  const box = cell.querySelector('.thumb');
+  if (!box) return;
+  if (!dataUrl) {
+    // 抓不到帧（视图从没画过 / 被冻结）：如实说"没有预览"，别停在"加载中"。
+    const ph = box.querySelector('.ph');
+    if (ph) ph.textContent = '暂无预览';
+    return;
+  }
+  const ph = box.querySelector('.ph');
+  if (ph) ph.remove();
+  let img = box.querySelector('img');
+  if (!img) {
+    img = document.createElement('img');
+    img.alt = '';
+    box.insertBefore(img, box.firstChild);
+  }
+  img.src = dataUrl;
+};
+
+bodyEl.addEventListener('click', function (e) {
+  const closeEl = e.target.closest ? e.target.closest('[data-close]') : null;
+  if (closeEl) {
+    e.stopPropagation();
+    send('gp:close-tab', parseInt(closeEl.dataset.close, 10));
+    return;
+  }
+  const hit = e.target.closest ? e.target.closest('[data-act="switch"]') : null;
+  if (!hit) return;
+  send('gp:activate', parseInt(hit.dataset.id, 10));
+});
+
+// 鼠标离开面板 = 收起。主进程侧还有一道 ~140ms 的宽限：从 pill 移到面板、
+// 或从面板移回 pill，中间那一瞬的 leave 不该把面板闪掉。
+document.addEventListener('mouseleave', function () { send('gp:leave'); });
+document.addEventListener('mouseenter', function () { send('gp:enter'); });
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') send('gp:leave');
+});
+</script>
+</body>
+</html>

@@ -10,7 +10,7 @@ import actParams from '../shared/act_params.cjs';
 import findRefUtil from '../shared/find_ref.cjs';
 // 错误日志：RPC 层异常必须落盘（此前只回一句 JSON-RPC error，现场永久丢失），
 // 每次调用的摘要进环形缓冲，作为崩溃时的上下文。
-import { recordError, noteCall, recentErrors } from './error_log.js';
+import { recordError, noteCall, recentErrors, flightBegin, flightEnd } from './error_log.js';
 // 默认目标标签页的判据（explicit > session > active > first），理由与两条不可
 // 退让的约束见 shared/tab_route.cjs 顶部（多 agent 并用时"目标被别人改掉"）。
 import tabRoute from '../shared/tab_route.cjs';
@@ -55,16 +55,49 @@ const serverStartedAt = Math.floor(Date.now() / 1000);
 const TABLESS_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.server_info', 'ui.errors',
   'ui.window', 'ui.window_bounds', 'ui.window_shown', 'ui.quit',
-  'ui.subscribe', 'ui.unsubscribe',
+  'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug', 'ui.panel_debug',
 ]);
 // 这些方法本来就在"管理标签页"，不能先替调用方开一个工作页再执行。
 const TAB_OWN_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.set_active_tab',
   'ui.server_info', 'ui.errors', 'ui.window', 'ui.window_bounds',
   'ui.window_shown', 'ui.quit', 'ui.subscribe', 'ui.unsubscribe', 'ui.hello',
+  'ui.groups_debug', 'ui.panel_debug',
 ]);
 
-export function startWSServer(pageManager, port = config.wsPort, onQuit = null) {
+export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
+  // ⚠️ 页面 → 控制面：**握手带 Origin 一律拒**（2026-10-31 实测的攻击链）。
+  //
+  // 浏览器在 WebSocket 握手时必发 `Origin`，而 Node 客户端（`ws` 包、Node 全局
+  // WebSocket —— CLI / MCP / e2e 都用这两种）**不发**（实测两者都是 null）。
+  // 所以这条判据很硬：带 Origin = 浏览器来的 = 页面脚本在试图驱动浏览器。
+  //
+  // 为什么必须挡：只绑 loopback 挡不住页面（页面就在本机跑）。实测一个普通
+  // http 页面 `new WebSocket('ws://127.0.0.1:9223')` 能连上，`ui.list_tabs`
+  // 枚举出全部标签页，`ui.evaluate` 能读到**另一个源**的正文 —— 用户所有登录态
+  // 都在射程内。
+  //
+  // 逃生门只给调试/对照实验：`AI_BROWSER_WS_ALLOW_ORIGIN=1` 或 options.allowOrigin。
+  // 它的唯一正当用途是「证明拦截器真的在起作用」（阳性对照），生产环境不要开。
+  const allowOrigin = opts.allowOrigin === true || process.env.AI_BROWSER_WS_ALLOW_ORIGIN === '1';
+  // 拒绝日志要节流：恶意页面可以循环重连，把 error.jsonl 冲掉就等于毁掉现场。
+  let rejected = 0;
+  let rejectedWindowStart = Date.now();
+  const noteRejected = (origin, ua) => {
+    const now = Date.now();
+    if (now - rejectedWindowStart > 60000) { rejected = 0; rejectedWindowStart = now; }
+    rejected += 1;
+    if (rejected <= 5) {
+      recordError('ws_origin_rejected', {
+        origin: String(origin).slice(0, 200),
+        ua: String(ua || '').slice(0, 120),
+        note: '握手带 Origin（浏览器/页面发起）—— 已拒绝。页面不允许驱动控制面。',
+      });
+    } else if (rejected === 6) {
+      recordError('ws_origin_rejected', { note: '同一分钟内超过 5 次 Origin 拒绝，后续不再逐条落盘' });
+    }
+  };
+
   // Bind loopback only — the protocol carries no auth. ws' default (host
   // omitted) is 0.0.0.0, which would expose the browser — including all its
   // persisted logins — to the entire local network. Override via
@@ -74,20 +107,61 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
   // Passing a host pushes Node onto the async DNS-lookup listen path, so
   // wss.address() is null until 'listening'. Cache it and let callers await.
   let bound = null;
+  let listenError = null;
   const ready = new Promise((resolve, reject) => {
     wss.once('listening', () => { bound = wss.address(); resolve(bound); });
     wss.once('error', reject);
   });
+  // ⚠️ 这里原来是 `.catch(() => {})` —— 监听失败被彻底吞掉。实测（2026-10-30，
+  // 两个实例不同 userData、同端口）：第二个实例照常起了窗口，但没有 WS、没有
+  // 一行报错、error.jsonl 里只有 boot。用户看到"窗口开着但什么都不响应"，
+  // agent 连不上，两边都查不出原因 —— 静默失败比崩溃更难查。
+  //
+  // 现在：落盘（ws_listen_error）+ 打一行带可执行下一步的日志 + 记录错误对象，
+  // 由 index.js 据此弹横幅。**不主动退出**：端口冲突可能是临时的（另一个实例
+  // 正在关），窗口留着比直接消失更好，但状态必须如实说出来。
   ready.then(() => {
     console.log(`AI Browser WS server listening on ws://${bound.address}:${bound.port}`);
-  }).catch(() => {});
+  }).catch((err) => {
+    const e = err instanceof Error ? err : new Error(String(err));
+    listenError = e;
+    const code = (e && e.code) || 'unknown';
+    recordError('ws_listen_error', {
+      port,
+      bind_host: config.wsBindHost,
+      code,
+      message: String(e.message || e).slice(0, 300),
+      note: 'WS 未能监听：本实例收不到任何指令（窗口可能仍在，但没有入口）',
+    });
+    console.error(
+      `[ws] 监听失败 ${config.wsBindHost}:${port} — ${code}: ${e.message}`
+        + (code === 'EADDRINUSE'
+          ? '（端口已被占用：先关掉另一个 ai-browser，或用 AI_BROWSER_PORT 换一个端口）'
+          : '')
+    );
+  });
 
-  wss.on('connection', (ws, _req) => {
+  wss.on('connection', (ws, req) => {
+    // 页面 → 控制面：见 Origin 即拒（见上方注释；Node 客户端不带这个头）。
+    const origin = req && req.headers ? req.headers.origin : undefined;
+    if (origin && !allowOrigin) {
+      noteRejected(origin, req && req.headers ? req.headers['user-agent'] : '');
+      // 1008 = policy violation。先 close 再 return：不进 JSON-RPC 分发，
+      // 连 ui.hello 都不允许（半认证状态比不认证更难查）。
+      try { ws.close(1008, 'origin not allowed'); } catch (_e) {}
+      return;
+    }
     const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const subscriptions = new Set();
     // 连接的身份与工作区。isAgentConn 只有 ui.hello 才会置真 —— 裸 WS（e2e、
     // 脚本、调试）保持老行为：不传 tab 就打当前页。
     let clientName = null;
+    // 组的归属键（agent 进程自报，重连不变）。没发 ui.hello 的连接为 null，
+    // 各处退回 sessionId —— 等价于老行为。
+    let groupKey = null;
+    // 组的**身份**（agent 会话级：客户端名 + 工作目录）。进程换了但身份没换，
+    // 就靠它把上一次的组（连同页）接回来。见 page_manager.ensureGroup。
+    let groupScope = null;
     let isAgentConn = false;
     // 声明自己是 agent 的连接默认获得自动工作区；CLI 这类"人就坐在终端前"的
     // 入口显式关掉（auto_workspace:false），它想打当前页就是打当前页。
@@ -102,9 +176,25 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
       isAgentConn = true;
       if (params.auto_workspace === false) autoWorkspace = false;
       if (process.env.AI_BROWSER_AUTO_WORKSPACE === '0') autoWorkspace = false;
-      // capped:true —— 声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
+      // 组的归属键：优先用客户端自报的稳定 key（MCP 进程级，重连不变），
+      // 没有就退回连接 id —— 裸 WS / CLI 等价于老行为（一次连接一组）。
+      //
+      // 为什么不能用连接 id 当归属（2026-11-29）：mcp_ws 会自动重连，浏览器
+      // 重启一次、网络抖一下就是一个新连接、一个新组，旧组的页留在标签栏上，
+      // 于是"一个 agent 一组"变成了"一次重连一组"。
+      groupKey = String(params.key || '').trim().slice(0, 48) || sessionId;
+      // 身份：进程死了它也还在（客户端名 + 工作目录的哈希，MCP 侧算好带过来）。
+      // 没有它就是老行为 —— 一个 key 一组，不会串组。
+      groupScope = String(params.scope || '').trim().slice(0, 80) || null;
+      // capped：声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
+      // CLI 显式发 capped:false —— 它所有命令共用一组（"Terminal"），
+      // 要是也受 8 页上限，一个脚本批量开页就会被上限拦住。
       if (typeof pageManager.ensureGroup === 'function') {
-        pageManager.ensureGroup(sessionId, clientName, { capped: true });
+        pageManager.ensureGroup(groupKey, clientName, {
+          capped: params.capped !== false,
+          sessionId,
+          scope: groupScope,
+        });
       }
       return { ok: true, agent: clientName || true, auto_workspace: autoWorkspace };
     };
@@ -116,7 +206,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
       try {
         msg = JSON.parse(raw.toString());
       } catch {
-        ws.send(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } }));
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
         return;
       }
 
@@ -198,6 +288,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
       };
 
       const t0 = Date.now();
+      // 黑匣子：native 崩溃（段错误）不给 JS 任何收尾机会，只有这个"当前在忙什么"
+      // 的小文件能留下指认证据。收尾在 finally 里，早退分支也覆盖到。
+      const flight = flightBegin('rpc:' + method, {
+        method,
+        tab: params.tab,
+        url: params.url,
+        target: params.target,
+        op: params.operation,
+      });
       // ---- 自动工作区 ----------------------------------------------------
       //
       // agent 第一次要动页面、而它还没指定过任何目标时，给它一页**自己的**空标签，
@@ -219,7 +318,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
           pageManager.sessionTabOf(sessionId) === null) {
         try {
           const g = typeof pageManager.ensureGroup === 'function'
-            ? pageManager.ensureGroup(sessionId, clientName) : null;
+            ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
           const wid = pageManager.newTab(null, { show: false, group: g ? g.id : undefined });
           pageManager.bindSessionTab(sessionId, wid);
           tabId = wid;
@@ -241,13 +340,70 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
           case 'ui.get_tree': {
             // P0 probe: params.ax routes to the AX read layer (getFullAXTree);
             // default path (preload extractor) is unchanged.
+            //
+            // `mode`（'diff'）只在 AX 读法里有意义。此前默认读法会**静默忽略**
+            // 它，调用方拿到的还是整棵树却以为拿到了增量 —— 宁可报错说清楚。
+            // 枚举必须先校验。`subset` 只认 'interactive'|'full'，此前传
+            // 'all'（wrapper_hint 就一直这么建议）或任意拼错都会**静默返回全量**
+            // ——调用方以为省了 token，实际一句没省，而且没有任何信号。这和
+            // "参数根本不存在"是同一类失败，必须报错。
+            const SUBSETS = ['interactive', 'full'];
+            if (params.subset !== undefined && params.subset !== null && SUBSETS.indexOf(params.subset) < 0) {
+              send({
+                jsonrpc: '2.0', id,
+                error: {
+                  code: -32602,
+                  message: `get_tree: unknown subset ${JSON.stringify(params.subset)} — use one of: ${SUBSETS.join(' / ')}`,
+                },
+              });
+              break;
+            }
+            const MODES = ['diff', 'full'];
+            if (params.mode !== undefined && params.mode !== null && MODES.indexOf(params.mode) < 0) {
+              send({
+                jsonrpc: '2.0', id,
+                error: {
+                  code: -32602,
+                  message: `get_tree: unknown mode ${JSON.stringify(params.mode)} — use one of: ${MODES.join(' / ')}`,
+                },
+              });
+              break;
+            }
+            if (params.mode && !params.ax) {
+              send({
+                jsonrpc: '2.0', id,
+                error: {
+                  code: -32602,
+                  message: "get_tree: mode is only supported with ax:true (use {ax:true, mode:'diff'})",
+                },
+              });
+              break;
+            }
             const result = params.ax
               ? await pageManager.getTreeViaAx(tabId, {
                   subset: params.subset,
                   mode: params.mode,
                   focusedOnly: params.focusedOnly,
                 })
-              : await pageManager.getTree(params.focusedOnly, tabId);
+              // subset 现在在默认读法上也生效（此前只有 ax 分支认它）
+              : await pageManager.getTree(
+                  // 两种拼写都认：raw WS 文档用 camelCase，MCP schema 用 snake_case。
+                  // 只认一个的话，抄错的那一方会**静默**拿到整棵树（本项目最常见的坑）。
+                  params.focusedOnly !== undefined ? params.focusedOnly : params.focused_only,
+                  tabId,
+                  { subset: params.subset },
+                );
+            send({ jsonrpc: '2.0', id, result });
+            break;
+          }
+          case 'ui.fill': {
+            // 语义级写操作：field(字段名) + value(文本) → 内部按 label 定位 →
+            // 复用 act(setContent) 的受信输入 → get_value 回读 → 回执带 matched。
+            // 不点保存：业务决策留给调用方。
+            const result = await withDeadline(
+              pageManager.fill(params.field, params.value, tabId),
+              actionDeadlineMs('setContent', params), 'action:fill'
+            );
             send({ jsonrpc: '2.0', id, result });
             break;
           }
@@ -318,7 +474,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             break;
           }
           case 'ui.repaint': {
-            // Force the compositor to redraw a tab's BrowserView. Needed because
+            // Force the compositor to redraw a tab's view. Needed because
             // "the window shows a stale page" has NO observable state to detect:
             // the DOM tree / evaluate already report the NEW page while the
             // screen shows the OLD one. So the agent's only handle on it is an
@@ -340,8 +496,11 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             //
             // heal:true 时才走自救阶梯（repaint → reload → 给结论并上报），
             // 默认只观测 —— 调用方问"是不是白的"时，不该顺手把页面重载掉。
-            const tid = params.tab !== undefined ? params.tab : pageManager.activeTab;
-            const r = params.heal ? await pageManager._auditPaint(tid) : await pageManager.paintCheck(tid);
+            // 走统一路由（tabId 已按 调用方点名 > 工作区 > 人眼在看 解析好）。
+            // 此前这里是 `params.tab !== undefined ? params.tab : activeTab` ——
+            // 直接读到"人正在看的那一页"，绕过了工作区归属。heal:true 时会去
+            // 重载**别人的**标签页，而回执看起来一切正常。
+            const r = params.heal ? await pageManager._auditPaint(tabId) : await pageManager.paintCheck(tabId);
             send({ jsonrpc: '2.0', id, result: r });
             break;
           }
@@ -379,6 +538,20 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
               tab: tabId,
               include_network: params.include_network,
               network_limit: params.network_limit,
+              // deep：扫完 window 之后，再补一层「实例关在闭包里」的模型探测。
+              deep: params.deep,
+              max_items: params.max_items,
+            });
+            send({ jsonrpc: '2.0', id, result: r });
+            break;
+          }
+          case 'ui.app_model': {
+            // capabilities 的补集：它扫 window，这里补「实例藏在闭包里」那一类。
+            // 两次实测把 A 档站点判成「只能帧指纹」，原因就是少了这一步。
+            const r = await pageManager.appModel({
+              tab: tabId,
+              include_items: params.include_items,
+              max_items: params.max_items,
             });
             send({ jsonrpc: '2.0', id, result: r });
             break;
@@ -430,7 +603,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
             const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(sessionId, clientName) : null;
+              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
@@ -451,8 +624,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
                   data: {
                     reason: 'group-full',
                     group: g.label, limit: cap.limit, count: cap.count,
-                    tabs: open.map((t) => ({ tab: t.id, url: t.url })),
-                    hint: 'browse_tabs {op:"close", tab:<id>} on one you no longer need',
+                    // draft / downloading 必须标出来：agent 接下来要**自己决定关哪一页**，
+                    // 而"关掉这一页会丢半封信 / 会取消正在下的文件"只有主进程知道。
+                    tabs: open.map((t) => ({
+                      tab: t.id, url: t.url,
+                      ...(t.draft ? { draft: true } : {}),
+                      ...(t.downloading ? { downloading: true } : {}),
+                    })),
+                    hint: 'browse_tabs {op:"close", tab:<id>} on one you no longer need'
+                      + ' — prefer a tab without draft/downloading',
                   },
                 },
               });
@@ -501,7 +681,11 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
                     id: g.id, label: g.label, count: g.count,
                     // limit 只对受约束的组有意义；不限量的组别报一个假的 8
                     limit: g.capped === true ? g.limit : null,
-                    ...(g.id === tabGroup.groupIdForSession(sessionId) ? { mine: true } : {}),
+                    // mine：哪一组是**这条连接**的。不能拿 agent:<sessionId> 去比 ——
+                    // 组可能是从上一个进程那儿收养来的，id 不是本连接的 sessionId。
+                    ...(g.id === (typeof pageManager.groupOfSession === 'function'
+                      ? pageManager.groupOfSession(sessionId)
+                      : tabGroup.groupIdForSession(sessionId)) ? { mine: true } : {}),
                   })),
                 } : {}),
                 ...(evicted.length ? { evicted } : {}),
@@ -584,6 +768,9 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
                 started_at: serverStartedAt,
                 ws_port: port,
                 platform: process.platform,
+                // 身份：UA / UA-CH 品牌 / 平台，以及哪些 tab 真的下发了元数据。
+                // 排查"风控说我们 UA 和 hints 不一致"时，这是第一手证据。
+                ...(pageManager.identityInfo ? { identity: pageManager.identityInfo() } : {}),
                 // 渲染路径：{gpu:true|false, reason:'default'|'env'|'fallback'}。
                 // 白屏/缩放类缺陷的复现与"这条路有没有关系"都要靠它。
                 ...(pageManager.renderPath ? { render_path: pageManager.renderPath } : {}),
@@ -599,6 +786,111 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
                 ...(pageManager.sessionTabOf ? { session_tab: pageManager.sessionTabOf(sessionId) } : {}),
               },
             });
+            break;
+          }
+          // === 只读诊断：这一页的导航历史长什么样 ===
+          //
+          // 存在的理由：错误页、失败导航会不会在历史栈里留垃圾条目，**只能在主进程
+          // 看** —— 页面侧只读得到 history.length 一个数字，读不到每个条目是什么。
+          // 没有这条通道，"点返回没反应"就只能靠猜（2026-11-29 修阿里活动页那次，
+          // 正是卡在这里）。
+          //
+          // 只读，不改任何状态：不动 index、不导航，问完就走。
+          case 'ui.history': {
+            const wantTab = (params.tab === undefined || params.tab === null) ? tabId : params.tab;
+            const view = typeof pageManager._getView === 'function' ? pageManager._getView(wantTab) : null;
+            const wc = view && view.webContents;
+            if (!wc || wc.isDestroyed()) {
+              send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'no such tab', data: { tab: wantTab } } });
+              break;
+            }
+            const nh = wc.navigationHistory;
+            const entries = nh && typeof nh.getAllEntries === 'function' ? nh.getAllEntries() : [];
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                tab: wantTab,
+                current: wc.getURL(),
+                index: nh && typeof nh.getActiveIndex === 'function' ? nh.getActiveIndex() : null,
+                can_back: nh ? nh.canGoBack() : null,
+                can_forward: nh ? nh.canGoForward() : null,
+                entries: entries.map((e) => ({ url: e.url || '', title: e.title || '' })),
+              },
+            });
+            break;
+          }
+
+          // ui.groups_debug —— 只读诊断：每个组的内部状态（scope / 有谁在用 / 多久没动）。
+          //
+          // 为什么要有它（2026-11-29）：排查"一个 agent 开了好几个组"时，光看
+          // list_tabs 的回执只能看到 id 和页数，看不出"这个组为什么没被收养"。
+          // 这几项正好决定收养能不能发生：scope 对不对得上、sessions 是不是空的、
+          // 闲置有没有超过保护期。和 ui.history 一样，是给排查用的，别在流程里依赖。
+          case 'ui.groups_debug': {
+            const rows = [];
+            for (const [gid, g] of pageManager._groups) {
+              rows.push({
+                id: gid,
+                label: g.label,
+                scope: g.scope || null,
+                seq: g.seq,
+                color: g.color,
+                capped: !!g.capped,
+                sessions: g.sessions instanceof Set ? g.sessions.size : null,
+                idle_ms: g.idleSince ? Date.now() - g.idleSince : null,
+                tabs: pageManager.tabsInGroup(gid).length,
+                created_at: g.createdAt,
+                last_used_at: g.lastUsedAt || null,
+              });
+            }
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                groups: rows,
+                key_to_group: Object.fromEntries(pageManager._keyToGroup || []),
+                idents: Object.fromEntries(
+                  [...(pageManager._groupIdent || [])].map(([k, v]) => [k, { seq: v.seq, label: v.label, gid: v.gid, at: v.at }]),
+                ),
+              },
+            });
+            break;
+          }
+          // 标签组浮层的调试口（人看的那块 UI，不进 MCP 工具表）。
+          // 存在的理由只有一个：浮层挂在悬停上，e2e / 排查没法"把鼠标移过去"，
+          // 没有这个口就只能靠人手点，等于永远没有自动化验证。
+          case 'ui.panel_debug': {
+            const hooks = pageManager._panelHooks;
+            if (!hooks) {
+              send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'panel not available' } });
+              break;
+            }
+            const action = String(params.action || 'state');
+            if (action === 'open') {
+              const opened = hooks.open({
+                group: params.group,
+                mode: params.mode === 'grid' ? 'grid' : 'list',
+                anchorLeft: Number(params.anchor_left) || 8,
+              });
+              send({ jsonrpc: '2.0', id, result: { ok: true, opened: !!opened, state: hooks.state() } });
+            } else if (action === 'rects') {
+              Promise.resolve(hooks.rects ? hooks.rects() : { ok: false, error: 'no rects hook' })
+                .then((r) => send({ jsonrpc: '2.0', id, result: { ok: true, ...r } }))
+                .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String((e && e.message) || e) } }));
+              break;
+            } else if (action === 'thumb') {
+              // 缩略图单发：宫格里的图是异步补的，抓不到时只有"占位符"这一个
+              // 外部现象，分不清是"这一页没画过"还是"这条路坏了"。这个口
+              // 把每一发的真实结果（字节数 / 空）暴露出来。
+              pageManager.thumb(Number(params.tab), { width: Number(params.width) || 460, timeoutMs: 2000 })
+                .then((url) => send({ jsonrpc: '2.0', id, result: { ok: !!url, bytes: url ? url.length : 0 } }))
+                .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String(e && e.message || e) } }));
+              break;
+            } else if (action === 'close') {
+              hooks.hide();
+              send({ jsonrpc: '2.0', id, result: { ok: true, state: hooks.state() } });
+            } else {
+              send({ jsonrpc: '2.0', id, result: { ok: true, state: hooks.state() } });
+            }
             break;
           }
           // === Subscribe/unsubscribe (with response) ===
@@ -667,7 +959,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             // （浮层/canvas/遮挡/渲染错位）就完全不可见 —— 而它们正是操作
             // 失败的主因。失败时"先看截图"从此有工具可依。
             // 参数：{ tab, format: 'png'|'jpeg'|'webp', quality: 0-100,
-            //         fullPage: bool, clip: {x,y,width,height,scale} }
+            //         fullPage: bool, clip: {x,y,width,height,scale}, path,
+            //         source: 'auto'|'surface'|'cdp' }
+            // 取帧两档（surface 优先，见 screenshot_opts.cjs）：回执里的 source
+            // 说明这一张图是哪一档来的 —— 主线程被占死的页面也能有图，就靠这个。
             const result = await pageManager.screenshot(tabId, params);
             send({ jsonrpc: '2.0', id, result });
             break;
@@ -681,17 +976,80 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
           }
           // === ui.wait — poll until condition or timeout ===
           case 'ui.wait': {
-            // params: { condition: 'button_enabled'|'modal_appeared'|'text_contains', target, text, timeout_ms }
-            const timeoutMs = params.timeout_ms || 10000;
+            // params: { condition, target, text, timeout_ms }
+            //
+            // ⚠️ condition 必须**先校验**：此前写错一个条件（比如 'text-contains'）
+            // 不会报错，只会每 500ms 抽一次整棵树、抽到 120s 上限，然后回
+            // `satisfied:false` —— 调用方以为"条件没出现"，实际上是参数写错了。
+            const WAIT_CONDITIONS = ['button_enabled', 'modal_appeared', 'text_contains', 'url_contains'];
+            if (!WAIT_CONDITIONS.includes(params.condition)) {
+              send({
+                jsonrpc: '2.0', id,
+                error: {
+                  code: -32602,
+                  message: `unknown wait condition ${JSON.stringify(params.condition)} — use one of: ${WAIT_CONDITIONS.join(' / ')}`,
+                },
+              });
+              break;
+            }
+            // 必填参数也要先校验：`button_enabled` 不传 target、`text_*` 不传 text
+            // 时，旧代码会在轮询里拿一个恒不成立的条件跑满 timeout，最后回
+            // `satisfied:false`。调用方读到的是"条件没出现"，而真相是"你少传了一个
+            // 参数"——这两种情况要付出的代价完全不同（一个该重试，一个该改代码）。
+            const NEEDS = {
+              button_enabled: 'target',
+              text_contains: 'text',
+              url_contains: 'text',
+            };
+            const needKey = NEEDS[params.condition];
+            if (needKey) {
+              const v = params[needKey];
+              const missing = v === undefined || v === null || (typeof v === 'string' && v === '');
+              if (missing) {
+                send({
+                  jsonrpc: '2.0', id,
+                  error: {
+                    code: -32602,
+                    message: `wait: condition '${params.condition}' requires ${needKey} (got ${JSON.stringify(v)})`,
+                  },
+                });
+                break;
+              }
+            }
+            // timeout_ms 必须钳制：调用方写 600000 会让这条 RPC 和一次 500ms 一轮的
+            // 树抽取循环一直跑着，而 agent 那边通常早就超时放弃了。
+            const timeoutMs = Math.max(100, Math.min(120000, Number(params.timeout_ms) || 10000));
             const pollMs = 500;
             const startTime = Date.now();
             let satisfied = false;
+            let attempts = 0;
+            // 最后一次"这一轮没读成"的原因。仅仅不满足**不是**错误，但读失败
+            // 必须如实报出来 —— 否则调用方分不清"条件没出现"和"我一直在读空"。
+            let lastError = null;
+            // 只有两种情况需要建树。text/url 用一条 evaluate 就能答，
+            // 此前每一轮都先抽整棵树再丢弃 —— 在真实站点上一轮几十毫秒到几百毫秒，
+            // 等于把 wait 的响应时间拖成读树的时间（且 5 次/秒）。
+            const needsTree = params.condition === 'button_enabled' || params.condition === 'modal_appeared';
 
             const poll = async () => {
               while (Date.now() - startTime < timeoutMs) {
-                const result = await pageManager.getTree(false, tabId);
-                const tree = result?.tree;
-                const ctx = result?.context;
+                attempts++;
+                // ⚠️ 单次抽取失败不是"等待失败"。导航之后的几百毫秒里文档正在换，
+                // preload 的 ai:extract 会因为旧文档已拆而超时（getTree 硬 5s 后
+                // reject）。此前这里没有 try/catch → `browse_wait({url_contains})`
+                // 这个最典型的用法直接变成 -32603 internal error，而调用方看到
+                // "内部错误"的合理反应是**重试导航**，把已经成功的导航重做一遍。
+                let tree = null;
+                let ctx = null;
+                if (needsTree) {
+                  try {
+                    const result = await pageManager.getTree(false, tabId);
+                    tree = result?.tree;
+                    ctx = result?.context;
+                  } catch (e) {
+                    lastError = String((e && e.message) || e);
+                  }
+                }
 
                 if (params.condition === 'button_enabled' && params.target) {
                   // Find button by id first (what get_tree hands the agent), label as fallback
@@ -704,12 +1062,20 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
                   if (ctx?.modals && ctx.modals.length > 0) { satisfied = true; break; }
                 }
                 if (params.condition === 'text_contains' && params.text) {
-                  const bodyText = await pageManager.evaluate('document.body.innerText', tabId);
-                  if (bodyText && bodyText.indexOf(params.text) >= 0) { satisfied = true; break; }
+                  try {
+                    const bodyText = await pageManager.evaluate('document.body.innerText', tabId);
+                    if (bodyText && bodyText.indexOf(params.text) >= 0) { satisfied = true; break; }
+                  } catch (e) {
+                    lastError = String((e && e.message) || e);
+                  }
                 }
                 if (params.condition === 'url_contains' && params.text) {
-                  const url = await pageManager.evaluate('location.href', tabId);
-                  if (url && url.indexOf(params.text) >= 0) { satisfied = true; break; }
+                  try {
+                    const url = await pageManager.evaluate('location.href', tabId);
+                    if (url && url.indexOf(params.text) >= 0) { satisfied = true; break; }
+                  } catch (e) {
+                    lastError = String((e && e.message) || e);
+                  }
                 }
 
                 await new Promise(r => setTimeout(r, pollMs));
@@ -717,7 +1083,17 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             };
 
             await poll();
-            send({ jsonrpc: '2.0', id, result: { satisfied, elapsed_ms: Date.now() - startTime } });
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                satisfied,
+                elapsed_ms: Date.now() - startTime,
+                // 抽了几轮。0 轮 = 一次都没轮到（超时被钳到极小或页面立即失效），
+                // 这个数字让"等了两秒但只读了 3 次"这种事可诊断。
+                attempts,
+                ...(satisfied || !lastError ? {} : { last_error: lastError }),
+              },
+            });
             break;
           }
           // === ui.scroll — scroll page or element ===
@@ -738,8 +1114,19 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
               window.scrollBy(0, d === 'down' ? a : -a);
               return { ok: true };
             })(${JSON.stringify(target)}, ${JSON.stringify(direction)}, ${amount})`;
-            const result = await pageManager.evaluate(js, tabId).catch(() => ({ ok: false }));
-            send({ jsonrpc: '2.0', id, result: result || { ok: true } });
+            const result = await pageManager.evaluate(js, tabId).catch((e) => ({
+              ok: false,
+              error: String((e && e.message) || e),
+            }));
+            // 以前这里写 `result || { ok: true }`：evaluate 返回 undefined 时也报成功。
+            // 「命令发出去了」不等于「页面动了」—— 这个项目为这条判据付过代价
+            // （不变量 5：任何写入必须 操作→回读→diff）。没有回执就如实说没有。
+            send({
+              jsonrpc: '2.0', id,
+              result: result && typeof result === 'object'
+                ? result
+                : { ok: false, error: 'scroll produced no result from the page' },
+            });
             break;
           }
           // === 网络抓包（可查询的 Network 面板）===
@@ -762,22 +1149,21 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
             break;
           }
           case 'ui.network_get': {
-            try {
-              const result = await pageManager.networkGet(String(params.network_id || ''), {
-                include_request_headers: params.include_request_headers === true,
-                include_request_body: params.include_request_body === true,
-                include_response_headers: params.include_response_headers === true,
-                include_response_body: params.include_response_body === true,
-                include_sensitive_headers: params.include_sensitive_headers === true,
-                request_body_offset: params.request_body_offset,
-                response_body_offset: params.response_body_offset,
-                body_limit: params.body_limit,
-              });
-              send({ jsonrpc: '2.0', id, result });
-            } catch (e) {
-              if (e && e.rpcCode) send({ jsonrpc: '2.0', id, error: { code: e.rpcCode, message: e.message, data: e.data || undefined } });
-              else send({ jsonrpc: '2.0', id, error: { code: -32603, message: e.message } });
-            }
+            // 这里**不**自带 try/catch：以前自带一份，catch 里 send 完继续往下走，
+            // 最后落到统一的 noteCall(..., true) —— 于是"body 被淘汰"这类失败会被
+            // 记成一次**成功**调用，错误日志里"崩溃前最近调用"就成了假证据。
+            // 现在只有一个错误出口（外层 catch），它认 e.rpcCode 并回精确错误码。
+            const result = await pageManager.networkGet(String(params.network_id || ''), {
+              include_request_headers: params.include_request_headers === true,
+              include_request_body: params.include_request_body === true,
+              include_response_headers: params.include_response_headers === true,
+              include_response_body: params.include_response_body === true,
+              include_sensitive_headers: params.include_sensitive_headers === true,
+              request_body_offset: params.request_body_offset,
+              response_body_offset: params.response_body_offset,
+              body_limit: params.body_limit,
+            });
+            send({ jsonrpc: '2.0', id, result });
             break;
           }
           case 'ui.network_clear': {
@@ -852,17 +1238,30 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
         // 而不是给每次点击都记一行日志。
         noteCall(method, params, Date.now() - t0, true);
       } catch (e) {
-        noteCall(method, params, Date.now() - t0, 'error: ' + ((e && e.message) || e));
+        const errMsg = (e && e.message) || String(e);
+        noteCall(method, params, Date.now() - t0, 'error: ' + errMsg);
+        // 带 rpcCode 的是**可预期的业务失败**（记录不存在 / body 已被淘汰 /
+        // 敏感头未开）：回精确错误码，但**不落盘** —— 它不是"主进程出问题了"，
+        // 落盘只会把真正的 uncaught/崩溃淹掉。此前 ui.network_get 在自己的
+        // catch 里这么做，代价是错误调用被记成了成功（见 AUDIT P2-1）。
+        if (e && e.rpcCode) {
+          send({ jsonrpc: '2.0', id, error: { code: e.rpcCode, message: errMsg, data: e.data || undefined } });
+          return;
+        }
         // RPC 层异常**必须落盘**。此前它只变成一句 JSON-RPC error 回给调用方，
         // 一旦客户端那边没截住（或用户只看到界面里闪一下），现场就永久丢了 ——
         // 事后既查不到崩在哪，也证不了"刚才是不是真的报过错"。
         recordError('ws_error', {
           method,
           params,
-          message: (e && e.message) || String(e),
+          message: errMsg,
           stack: String((e && e.stack) || '').slice(0, 8000),
         });
-        send({ jsonrpc: '2.0', id, error: { code: -32603, message: e.message } });
+        send({ jsonrpc: '2.0', id, error: { code: -32603, message: errMsg } });
+      } finally {
+        // 正常返回 / 异常返回 / 早退都算"这一句做完了"；只有进程在这中间被
+        // native 段错误打掉时，黑匣子才会停在 run 上。
+        flightEnd(flight);
       }
     });
 
@@ -873,7 +1272,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null) 
 
   return {
     // Resolves once the socket is actually bound (port 0 → ephemeral port known).
+    // Rejects on listen failure —— 调用方必须处理，别让"起不来"变成静默。
     ready,
+    // 监听失败的具体错误（null 表示正常）。给调用方拼提示用。
+    get listenError() { return listenError; },
     // Actual bound port/address; null until ready.
     get port() { return bound ? bound.port : null; },
     // Security invariant: must be a loopback literal.

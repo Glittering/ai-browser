@@ -104,20 +104,41 @@
     r.textContent = '错误码：' + (errCode || '(未知)');
   }
 
-  // 这些按钮要能真的动：走 setWindowOpenHandler 拦不住的本地协议，
-  // 所以用 webContents 回主进程的 ipc。
-  var { ipcRenderer } = require('electron');
+  // ⚠️ 这个页面跑在标签页的 webContents 里，webPreferences 是
+  // nodeIntegration:false + contextIsolation:true —— 也就是说这里**没有 require**。
+  // 之前那几行是从 electron 取 ipcRenderer 的写法，在这里会直接抛
+  // "require is not defined"，脚本停在那一句，于是重试/返回/输入框三个按钮
+  // 全都绑不上事件：点了没反应，用户以为"浏览器卡死了"（2026-11-29 实测）。
+  // 错误页本来就不需要主进程：跳转、返回都是页面自己能做的事，用 location
+  // 和 history 就够，还少一层 IPC。
+  function toUrl(text) {
+    var t = String(text || '').trim();
+    if (!t) return '';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(t)) {
+      // 只放行这几种：file:// 页面里放行 javascript:/data: 等于给自己开一个 XSS 口子
+      return /^(https?|file|about):/i.test(t) ? t : '';
+    }
+    return 'https://' + t;   // 人输 "example.com" 时补协议，别当相对路径
+  }
+
   document.getElementById('retry').addEventListener('click', function () {
-    if (failedUrl) ipcRenderer.send('error-page:navigate', failedUrl);
+    var u = toUrl(failedUrl);
+    if (u) location.href = u;
   });
   document.getElementById('back').addEventListener('click', function () {
-    ipcRenderer.send('error-page:back');
+    // 交给主进程：它按历史条目一个个退，跳过"打不开的地址"和错误页本身。
+    // 页面自己 history.back() 会正好落回那条打不开的条目 → 又失败（实测）。
+    // 桥只对 file:// 页面暴露，主进程还会再校验 sender，站点调不动这个。
+    var b = window.__ai_browser__;
+    if (b && typeof b.navBack === 'function') b.navBack();
+    else history.back();
   });
   var go = document.getElementById('go');
   go.value = failedUrl;
   go.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && go.value.trim()) {
-      ipcRenderer.send('error-page:navigate', go.value.trim());
+    if (e.key === 'Enter') {
+      var u = toUrl(go.value);
+      if (u) location.href = u;
     }
   });
 </script>

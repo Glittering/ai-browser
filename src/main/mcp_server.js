@@ -10,13 +10,18 @@ import {
   ListResourceTemplatesRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import path from 'node:path';
+import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 // 启动逻辑与 CLI 共用一份（scripts/ensure_running.cjs）。曾经这里有一份私有实现，
 // 结果 MCP 能自动拉起浏览器、CLI 不能 —— 同一件事两个行为。
 import ensureMod from '../../scripts/ensure_running.cjs';
+import skillMod from '../../scripts/skill.cjs';
 import { MCP_TOOLS } from './mcp_tools.js';
+import { MCP_INSTRUCTIONS } from './mcp_instructions.js';
 import { actParams, networkParams } from './mcp_args.js';
 import { evaluateGuardError } from '../shared/guards.js';
+import { timeoutForTool } from '../shared/tool_timeout.js';
 // 截图体积上限（与 WS 侧共用同一把尺）：超过就不把图塞进上下文。
 import screenshotOpts from '../shared/screenshot_opts.cjs';
 import { config, wsUrl } from '../shared/config.js';
@@ -40,6 +45,30 @@ const { ensureRunning, checkPort } = ensureMod;
 // (`ai-browser call` / `ai-browser ensure`) shares ONE implementation with this
 // server. Duplicating it here is what made "install and use" a two-step dance
 // for CLI callers: MCP auto-started the browser, the CLI did not.
+// 这个 MCP 进程的身份 —— 一次 agent 会话一个，进程内所有重连共用。
+//
+// 为什么需要它(2026-11-29 用户反馈"agent 开了一堆标签组")：组的归属以前是
+// **一次 WS 连接**，而 mcp_ws 会自动重连 —— 浏览器重启、网络抖动、断线重试，
+// 每重连一次就是一个新连接、一个新组，旧组带着页留在标签栏上。
+// 现在由进程自己报一个稳定 key：进程内的重连复用同一组；
+// 同一框架里开多个 agent（各自一个进程）仍然是各自独立的组 —— 它们干的事不一样。
+const AGENT_KEY = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+// 进程会死，身份不会 —— 这是第二个键，比 AGENT_KEY 活得久。
+//
+// 为什么还需要它（2026-11-29 第二轮，用户还是看到"一个 agent 开多个组"）：
+// AGENT_KEY 是**进程**级的。客户端每开一次新会话就拉起一个新的 MCP 进程，
+// 于是每次都是新 key、新组；上一组的页还留着，就又多一组。实测：连续起两个
+// MCP 进程各导航一次 → 标签栏两个组（Agent 37 / Agent 41）。
+//
+// scope 由"客户端名 + 工作目录"算出来，跟进程无关：同一个客户端在同一个项目里
+// 干活，不论换了多少次进程，浏览器那边都能认出是同一个人，把上一次的组接回来。
+// 同一框架里**同时**开两个 agent 不会被合并：收养只发生在"组里没人用"的时候，
+// 先到的占着组，后到的只能新建。
+//
+// AI_BROWSER_AGENT_SCOPE 可以手动指定（想让某类任务单独占一组时用）。
+const AGENT_SCOPE = agentScope();
+
 const wsClient = createWsClient({
   url: WS_URL,
   timeout: WS_TIMEOUT,
@@ -47,8 +76,32 @@ const wsClient = createWsClient({
   // 自报家门：告诉浏览器"我是一个 agent"，于是它会给我一块自己的标签组
   // （默认目标永远是组里我自己的页，绝不开在人眼前那一页上）。
   // 名字只用于标签栏上那个小圆点旁边的文字，猜不出来就留空让服务端编号。
-  hello: { label: agentLabel(), auto_workspace: true },
+  // key 是**进程**的身份（重连不变），scope 是**agent** 的身份（换进程也不变）。
+  // AI_BROWSER_DEBUG_HELLO=1 时把这几个字段打到 stderr —— 排查"组怎么分的"用。
+  hello: (() => {
+    const payload = { label: agentLabel(), auto_workspace: true, key: AGENT_KEY, scope: AGENT_SCOPE };
+    if (process.env.AI_BROWSER_DEBUG_HELLO) console.error('[hello]', JSON.stringify(payload));
+    return payload;
+  })(),
 });
+
+/**
+ * 算一个跨进程稳定的 agent 身份。
+ *
+ * 工作目录是"这个 agent 在给哪个项目干活"的代理：同一个项目 → 同一个身份，
+ * 不同项目 → 各占一组。cwd 不可靠时（`/` 或家目录 —— 有些客户端不从工作区
+ * 启动子进程）退回 ppid，至少同一台机器上的不同客户端不会撞在一起。
+ */
+function agentScope() {
+  const label = agentLabel() || 'agent';
+  const explicit = String(process.env.AI_BROWSER_AGENT_SCOPE || '').trim();
+  if (explicit) return `${label}:${explicit.slice(0, 60)}`;
+  let cwd = '';
+  try { cwd = process.cwd(); } catch (_) { cwd = ''; }
+  const weak = !cwd || cwd === '/' || cwd === os.homedir();
+  const anchor = weak ? `ppid:${process.ppid}` : cwd;
+  return `${label}:${createHash('sha1').update(anchor).digest('hex').slice(0, 10)}`;
+}
 
 /** 从环境推断是哪个客户端在驱动我。猜不出来就返回空串（服务端会编 "Agent N"）。 */
 function agentLabel() {
@@ -77,12 +130,17 @@ const server = new Server(
   // resources/prompts 声明为空能力：协议要求即使一个都没有也要正常应答这两个
   // list 请求（部分目录扫描器，如 Smithery，会把 "Method not found" 记为健康
   // 检查失败）。能力清单保留声明，客户端据此知道服务端支持该方法族。
-  { capabilities: { tools: {}, resources: {}, prompts: {} } }
+  //
+  // instructions：客户端会把它拼进 system prompt，是协议里唯一能让服务端主动
+  // 说"我是什么、什么时候用我"的地方。此前这一位是空的，agent 只看到一份
+  // 名字像通用动词的工具清单 —— 用户说"用 ai-browser"，新会话根本不知道那是
+  // 什么。内容与成本见 ./mcp_instructions.js。
+  { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: MCP_INSTRUCTIONS }
 );
 
 // Tool definitions — curated minimal MCP_TOOLS (see mcp_tools.js). Kept small
 // to reduce per-message token cost; low-frequency/flow capabilities live in
-// skills/ (read-webpage, web-network-monitor).
+// skills/ (ai-browser + read-webpage / content-publish) and its references/.
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: MCP_TOOLS
 }));
@@ -102,7 +160,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         url: args.url,
         tab: args.tab,
         wait_until: args.wait_until || undefined,
-      });
+      }, { timeoutMs: timeoutForTool('browse_navigate', args) });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
 
@@ -133,7 +191,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         target: args.target,
         params: actParams(args),
         tab: args.tab
-      });
+      }, { timeoutMs: timeoutForTool('browse_act', args) });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    }
+
+    case 'browse_fill': {
+      // 语义级写操作：字段名 → 定位 → 受信输入 → 回读。转发 field/value，
+      // tab 交给 WS 层的 session 默认（schema 不暴露，省字节）。
+      const result = await wsClient.call('ui.fill', {
+        field: args.field,
+        value: args.value,
+      }, { timeoutMs: timeoutForTool('browse_fill', args) });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
 
@@ -148,7 +216,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // 都会实际调用一次工具，不透明的 internal error 会被当成"坏了"。
         return { content: [{ type: 'text', text: `Error: ${guardErr}` }], isError: true };
       }
-      const result = await wsClient.call('ui.evaluate', { js, tab: args.tab });
+      // frame_ref 必须转发：旧版这里只传 js/tab，schema 却承诺了"显式指定运行帧"，
+      // 于是 agent 传了也照样在顶层帧跑、对 iframe 内元素返回 null —— 不报错、
+      // 只是拿不到（同类事故第 5 次，见 docs/AUDIT-2026-10-30.md P1-1）。
+      // tests/test_mcp_forwarding.js 用表驱动钉住"声明即转发"。
+      const result = await wsClient.call('ui.evaluate', {
+        js,
+        tab: args.tab,
+        frame_ref: args.frame_ref || undefined,
+      });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
 
@@ -169,7 +245,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         text: args.text,
         timeout_ms: args.timeout_ms,
         tab: args.tab
-      });
+      }, { timeoutMs: timeoutForTool('browse_wait', args) });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
 
@@ -298,8 +374,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       }
       if (op === 'configure') {
+        // reload 必须转发：hook 对"安装之前已经画完"的内容无能为力，重载是拿到
+        // 完整绘制历史的唯一办法（hard-pages.md 就是按这个教 agent 的）。
+        // 曾被漏在这里 —— schema 也没声明，于是文档教的"现装现读"静默无效。
         const result = await wsClient.call('ui.canvas_configure', {
-          tab: args.tab, mode: args.mode, clear: args.clear,
+          tab: args.tab, mode: args.mode, clear: args.clear, reload: args.reload,
         });
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       }
@@ -341,6 +420,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case 'browse_capabilities': {
       const result = await wsClient.call('ui.capabilities', {
         tab: args.tab, include_network: args.include_network, network_limit: args.network_limit,
+        // deep: 「实例在闭包里」那一类。作为参数而不是独立工具 —— capability
+        // 探测本来就是一件事，拆成两个工具等于让 agent 多付一次往返，
+        // 还会让它在「no app object on window」之后不知道该不该再问一句。
+        deep: args.deep,
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
@@ -387,6 +470,25 @@ async function main() {
   // up on first use, inside wsClient's connection-retry loop (via ensureRunning).
   const listening = await checkPort(ELECTRON_PORT);
   if (!listening) console.error('[mcp] ai-browser not running — will auto-start on first browse_* call');
+
+  // 技能漂移提示：package upgrade 不会刷新用户目录里的技能副本，agent 会继续
+  // 照着旧说明操作（实测有机器停在 2.1.1 而包已 2.4.1，缺 tabs.md 整节）。
+  // 只提示、不自动写盘 —— 启动过程不该有副作用，也可能根本没有写权限。
+  try {
+    const stale = skillMod.drift();
+    if (stale.length) {
+      const s = stale[0];
+      const why = s.contentOnly ? `changed (still ${VERSION})` : `${s.from} -> ${VERSION}`;
+      console.error(
+        `[mcp] skills out of date (${s.target}/${s.skill} ${why})` +
+          (stale.length > 1 ? ` and ${stale.length - 1} more` : '') +
+          ' — run `ai-browser skill install` to refresh'
+      );
+    }
+  } catch {
+    // 技能目录存在与否绝不能影响 MCP 启动
+  }
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
   // stderr is for logging only; stdout is the MCP protocol

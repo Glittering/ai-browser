@@ -79,6 +79,14 @@ function extractTree() {
   // process() 与文末 fallback 显式扫描会各遇到一次同一个 OOPIF，用这个集合
   // 去重（不依赖 DOM 顺序，也不往页面里写任何标记）。
   var seenOpaque = new WeakSet();
+  // 本次抽取已经发出去的句柄。用元素自己的 id 当句柄的前提是它**唯一**，
+  // 而 HTML 允许重复 id —— 阿里的商品发布页就是"外层 row"和"里面的 input"
+  // 都叫 productTitle。不过滤的话两个节点拿到同一个句柄，操作时按句柄查
+  // 永远命中排在前面的那个容器：click 落在 div 上（activeElement 仍是 BODY）、
+  // type 打进容器（不是 input）→ 用户看到"点了/输了但页面没反应"。
+  // 实测（2026-11-29）：标题框 type 报 Input not verified，act click 后
+  // document.activeElement === BODY。重复的后来者改用 e:tag-N。
+  var usedIds = new Set();
 
   // 元素自己所在的 window。跨文档时必须用它：
   // `el instanceof HTMLElement` 里 HTMLElement 是**顶层 window**的构造函数，
@@ -611,6 +619,30 @@ function extractTree() {
     }
     var title = el.getAttribute("title");
     if (title) return setKind("title", title);
+    // 表单字段的可访问名：aria-labelledby 指向的元素 / 包住它的 <label> /
+    // <label for=id>。此前一个都不读，于是最常见写法 <label for=x>商品标题</label>
+    // + <input id=x> 在树里 label 是空串 —— agent 看不出这是什么字段，
+    // browse_fill 也按名字定位不到（2026-11-29 实测）。
+    // 优先级按 HTML-AAM：aria-labelledby > 包裹 label > label[for]。
+    var labelledBy = el.getAttribute && el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      var names = [];
+      var ids = String(labelledBy).split(/\s+/);
+      for (var li = 0; li < ids.length; li++) {
+        if (!ids[li]) continue;
+        var le = el.ownerDocument && el.ownerDocument.getElementById(ids[li]);
+        if (le) { var lt = (le.innerText || le.textContent || "").trim(); if (lt) names.push(lt); }
+      }
+      if (names.length) return setKind("label", names.join(" ").slice(0, 60));
+    }
+    try {
+      if (el.labels && el.labels.length) {
+        for (var j = 0; j < el.labels.length; j++) {
+          var ltxt = (el.labels[j].innerText || el.labels[j].textContent || "").trim();
+          if (ltxt) return setKind("label", ltxt.slice(0, 60));
+        }
+      }
+    } catch (e) {}
     var text = renderedText(el).trim();
     // 截断必须**留痕**。原来这里是裸 `text.slice(0, 60)`：一段 500 字的正文在树里
     // 变成 60 字，而且看不出被砍过 —— agent 会把它当成"这一段就这么点字"。
@@ -742,7 +774,7 @@ function extractTree() {
         opaqueFrames.push({
           id: el.id || null,
           // 绝对地址（el.src 会被解析成绝对 URL）。相对地址对调用方没用：
-          // 树里写着 /mooc2-ans/xxx，agent 拿它去 navigate 只会失败。
+          // 树里写着 /app/xxx，agent 拿它去 navigate 只会失败。
           src: (el.src || '').trim() || el.getAttribute("src") || null,
           width: Math.round(ifrRect.width || 0),
           height: Math.round(ifrRect.height || 0)
@@ -809,6 +841,10 @@ function extractTree() {
     // 的偏好"。冷读（页面没被我们碰过）两者等价，所以这个改动对普通网页行为不变。
     var existingAiId = el.getAttribute("data-ai-id");
     var aiId = existingAiId || nativeId || "e:" + el.tagName.toLowerCase() + "-" + (AI_ID_SEQ++);
+    // 句柄必须唯一：重复的那一个改用生成式 id（见上面 usedIds 的说明）。
+    // 只处理"重复"这一种情况，唯一 id 的行为完全不变。
+    if (usedIds.has(aiId)) aiId = "e:" + el.tagName.toLowerCase() + "-" + (AI_ID_SEQ++);
+    usedIds.add(aiId);
     // ③ 只在值**真的变了**时才写。
     //
     // 实测（tools/_oneoff/mutation_microtest.cjs，真实 Chromium）：setAttribute 把属性
@@ -1544,7 +1580,7 @@ function extractPageContext() {
       buttons: document.querySelectorAll("button").length,
       links: document.querySelectorAll("a[href]").length,
       // 没有 href 的锚点（onclick / JS 驱动）。它们仍然是可点目标，而 a[href]
-      // 数不到 —— 超星泛雅的章节条目就是这一类。只报 links 会让人以为这页
+      // 数不到 —— 某教学平台的章节条目就是这一类。只报 links 会让人以为这页
       // 一个链接都没有（实测该页 links=2、links_without_href=6）。
       links_without_href: (function() {
         try { return document.querySelectorAll("a:not([href])").length; } catch(e) { return 0; }

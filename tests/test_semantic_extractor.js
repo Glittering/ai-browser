@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { createRequire } from 'module';
 
 // Load test HTML
 const htmlPath = resolve(__dirname, 'test_pages/basic_controls.html');
@@ -598,5 +599,101 @@ describe('extractTree() — 审计缺陷回归', () => {
     document.getElementById('wrap').focus();
     const tree = extractTree();
     expect(tree.focused_element_id == null).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 重复 DOM id（DUPID）
+//
+// 真实场景：阿里巴巴商品发布页把「外层 row」和「里面的 input」都给了
+// id="productTitle"（2026-11-29 实测）。抽取器在没有 data-ai-id 时用元素自己的
+// id 当句柄，于是两个节点共享同一个句柄；而 findRefExpr 的兜底是 getElementById
+// —— 它返回**文档里排在前面的那个**（容器 div）。后果不是报错，是静默错打：
+//   · act click 命中 div → document.activeElement 仍是 BODY（点了没反应）
+//   · type 打进容器 → 报 Input not verified
+// 用户视角就是"agent 说改好了，其实一个字都没进去"。
+// ---------------------------------------------------------------------------
+describe('重复 id 时句柄必须唯一（DUPID）', () => {
+  const req = createRequire(import.meta.url);
+  const { findRefExpr } = req('../src/shared/find_ref.cjs');
+
+  function locator(id) {
+    // findRefExpr 返回的是自包含表达式，直接在 jsdom 全局里求值
+    return new Function('return (' + findRefExpr(JSON.stringify(id)) + ')')();
+  }
+
+  it('DUPID-01: 容器与内部 input 同 id → 两个节点句柄不同，input 没有沿用那个 id', () => {
+    // role=row 让它成为语义节点、并按 DOM 顺序先于 input 被处理 —— 真实页面里
+    // 那个外层 div 就是 role=row 的 antd/next Row 容器。
+    document.body.innerHTML =
+      '<div id="productTitle" role="row"><label>商品名称</label>'
+      + '<input id="productTitle" name="productTitle" type="text" value="hello"></div>';
+
+    const tree = extractTree();
+    const all = flattenTree(tree);
+    const ids = all.map((n) => n.id);
+    expect(new Set(ids).size, '同一个句柄只能发一次').toBe(ids.length);
+
+    const box = all.find((n) => n.role === 'textbox');
+    expect(box).toBeTruthy();
+    expect(box.id).not.toBe('productTitle');
+    expect(box.id).toMatch(/^e:/);
+  });
+
+  it('DUPID-02: 按 input 的句柄能定位到 input 本身，不会落到外层容器上', () => {
+    document.body.innerHTML =
+      '<div id="productTitle" role="row"><label>商品名称</label>'
+      + '<input id="productTitle" name="productTitle" type="text" value="hello"></div>';
+
+    const tree = extractTree();
+    const box = flattenTree(tree).find((n) => n.role === 'textbox');
+    const el = locator(box.id);
+
+    expect(el).toBeTruthy();
+    expect(el.tagName, '句柄打到容器上 = 点不动、打不进').toBe('INPUT');
+    expect(el.value).toBe('hello');
+  });
+
+  it('DUPID-03: 唯一 id 的元素行为不变（仍然用元素自己的 id 当句柄）', () => {
+    document.body.innerHTML =
+      '<div><label>邮箱</label><input id="email" name="email" type="text"></div>';
+
+    const tree = extractTree();
+    const box = flattenTree(tree).find((n) => n.role === 'textbox');
+    expect(box.id, '不重复时不该改动既有句柄，否则老调用方的 id 全失效').toBe('email');
+    expect(locator('email').tagName).toBe('INPUT');
+  });
+});
+
+// 2026-11-29：fill 按字段名定位，而最常见的写法是 <label for=x> + <input id=x>。
+// 抽取器此前不读 label[for]，树里 label 是空串 —— fill 找不到，agent 读树也
+// 看不出那是什么字段。两条 HTML-AAM 的可访问名来源一起补上。
+describe('表单字段的可访问名（fill 按名字定位的前提）', () => {
+  it('LABEL-01: <label for=id> 关联的输入框，label 取 label 的文字', () => {
+    document.body.innerHTML = '<label for="p-title">商品标题</label><input id="p-title" type="text">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box, '树里应该能找到这个输入框').toBeTruthy();
+    expect(box.label, 'label[for] 是 HTML-AAM 的标准可访问名来源').toBe('商品标题');
+  });
+
+  it('LABEL-02: <label> 包裹的输入框同样取名', () => {
+    document.body.innerHTML = '<label>价格<input id="p-price" type="text"></label>';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('价格');
+  });
+
+  it('LABEL-03: aria-labelledby 优先于 label[for]', () => {
+    document.body.innerHTML =
+      '<span id="lbl-a">正式标题</span><label for="p-t">占位标题</label>' +
+      '<input id="p-t" type="text" aria-labelledby="lbl-a">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('正式标题');
+  });
+
+  it('LABEL-04: aria-label 仍然最高优先，不被 label[for] 覆盖', () => {
+    document.body.innerHTML =
+      '<label for="p-t">按钮文字</label><input id="p-t" type="text" aria-label="真正的字段名">';
+    const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
+    expect(box.label).toBe('真正的字段名');
   });
 });

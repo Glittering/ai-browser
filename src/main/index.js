@@ -1,18 +1,33 @@
 // main/index.js — Electron entry v5 (multi-tab, real UI)
 // One process, one WS server, multiple tabs with real tab bar.
-import { app, BrowserWindow, BrowserView, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage } from 'electron';
+import { createView, attach, detach, raise } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
+import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import { startWSServer } from './ws_server.js';
 import { PageManager } from './page_manager.js';
+// 标签组浮层（悬停竖列表 / 点击缩略图宫格）。视图按需创建，不占启动开销；
+// 几何与开关判据在 shared/group_panel.cjs（纯函数），这里只接线。
+import { createGroupPanel } from './group_panel.js';
 import { config } from '../shared/config.js';
 import mediaDoc from '../shared/media_doc.cjs';
 import { parseWatchdogTargets, isWatchdogEnabled } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
-import { initErrorLog, recordError, markShutdown, getLogPath } from './error_log.js';
+import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
+// .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
+// 而 tests/test_imports.js 只认 ESM `export` 语法，会误报"没有导出它"。全项目约定
+// 用默认导入（见 blank_page.cjs / error_banner.cjs），这里保持一致。
+import viewLiveness from '../shared/view_liveness.cjs';
+const { isAlive, liveness, frameAlive } = viewLiveness;
 import { classifyShowReason, describeShowUrl } from '../shared/window_show.js';
+// 地址栏跟随的挂载状态机（幂等 wire）。抽成模块是因为它原来写在闭包里，
+// 判据只能 grep 源码 —— 实测监听累到 3 个时测试照样全绿。
+import navFollow from '../shared/nav_follow.cjs';
+const { createNavFollower } = navFollow;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +49,57 @@ app.setPath('userData', config.userDataDir);
 const LOG_DIR = path.join(config.userDataDir, 'logs');
 initErrorLog({ dir: LOG_DIR, meta: { port: config.wsPort, userData: config.userDataDir } });
 
+// === 运行轨迹记录（只记录，不干预）===
+// 2026-11-08 实测：一个从源码起的实例连跑约 3 天后在主进程 V8 层 SIGABRT
+// （node::OnFatalError → abort），error.jsonl 里只有一条 boot、没有 shutdown。
+// 这种 native fatal 绕过所有 JS 处理器，唯一的证据是 C 层写入 fd 2 的
+// "FATAL ERROR: ..."（由启动器重定向到 logs/stderr.log 捕获，见 scripts/start.cjs）。
+// 这里补另一半：崩之前的运行轨迹 —— 内存 / 堆上限 / 标签数，每 5 分钟一条。
+// 明确**不做阈值判断、不自动重启**：只记录，是否处置交给看日志的人。
+let heartbeatTimer = null;
+function memSnapshot() {
+  try {
+    const m = process.memoryUsage();
+    const mb = (n) => Math.round(n / 1048576);
+    const out = {
+      rss_mb: mb(m.rss),
+      heap_used_mb: mb(m.heapUsed),
+      heap_total_mb: mb(m.heapTotal),
+      external_mb: mb(m.external),
+      arraybuf_mb: mb(m.arrayBuffers),
+    };
+    try { out.heap_limit_mb = Math.round(v8.getHeapStatistics().heap_size_limit / 1048576); } catch {}
+    return out;
+  } catch { return {}; }
+}
+function startRuntimeHeartbeat(everyMs = 5 * 60 * 1000) {
+  if (heartbeatTimer) return;
+  const tick = () => {
+    const info = { uptime_s: Math.round(process.uptime()), ...memSnapshot() };
+    try {
+      if (pageManager) {
+        info.tabs = pageManager.tabs && typeof pageManager.tabs.size === 'number' ? pageManager.tabs.size : null;
+        info.active_tab = pageManager.activeTab == null ? null : pageManager.activeTab;
+      }
+    } catch { /* PageManager 正在拆 */ }
+    try { recordDiag('heartbeat', info); } catch {}
+  };
+  tick();
+  heartbeatTimer = setInterval(tick, everyMs);
+  if (heartbeatTimer.unref) heartbeatTimer.unref();
+}
+// 启动即记一条环境快照：物理内存、堆上限、CPU 数。崩溃报告里只有虚拟内存，
+// 这里回答的是"当时机器还有多少可用内存"这个前提。
+try {
+  recordDiag('runtime', {
+    phase: 'boot',
+    ...memSnapshot(),
+    total_mem_mb: Math.round(os.totalmem() / 1048576),
+    free_mem_mb: Math.round(os.freemem() / 1048576),
+    cpus: os.cpus().length,
+  });
+} catch {}
+
 // === 主进程兜底 ===
 // 注册 uncaughtException 就等于接管 Electron 的默认行为 —— 而那个默认行为正是
 // "弹一个只有栈的原生框，栈不进任何文件"。用户看到的是「弹了个框说 js 崩溃」，
@@ -46,7 +112,7 @@ initErrorLog({ dir: LOG_DIR, meta: { port: config.wsPort, userData: config.userD
 // macOS 底层仍是 NSAlert 模态循环，**会阻塞主进程**。对照实验：不弹框时 WS 4ms
 // 返回，弹框期间 8 秒无响应。一次"能自愈的异常"就这样被放大成"所有 RPC 超时"，
 // agent 那边看到的是满屏 timed_out，与真实原因（一个无关的 JS 异常）完全对不上。
-// 横幅是窗口里的一个 BrowserView：主进程照常跑，RPC 不受影响。
+// 横幅是窗口里的一个独立视图：主进程照常跑，RPC 不受影响。
 //
 // 原生框仍作为调试开关保留（AI_BROWSER_ERROR_DIALOG=1），但只在需要"停下来盯着看"
 // 时用；默认路径绝不允许阻塞。
@@ -64,6 +130,29 @@ let pendingBannerTimer = null;
 // 连窗口都等不到（启动即死）时，多久后退回一次原生框 —— 这是唯一"什么都不显示"
 // 的场景，否则用户会看到应用静默不动、也没有任何提示。
 const BANNER_GIVE_UP_MS = 8000;
+// 横幅自动收敛（2026-10-30）：以前横幅一旦挂上就只能靠人点 × 收起，异常明明已经
+// 过去却会一直占着底部 34px —— 用户截图里那条深红横幅就是挂了 3 小时没消失。
+// 现在：距最后一次 fatal 静默 BANNER_AUTO_HIDE_MS 后自动收起（日志里的 stack 永久保留，
+// 收横幅不影响查证）。有新异常会重置计时器。
+const BANNER_AUTO_HIDE_MS = (() => {
+  const n = Number(process.env.AI_BROWSER_BANNER_AUTOHIDE_MS);
+  return Number.isFinite(n) && n >= 500 ? n : 15000;   // 允许 e2e 调短；下限 500ms 防误配
+})();
+let bannerAutoHideTimer = null;
+
+function scheduleBannerAutoHide() {
+  if (bannerAutoHideTimer) { clearTimeout(bannerAutoHideTimer); bannerAutoHideTimer = null; }
+  bannerAutoHideTimer = setTimeout(() => {
+    bannerAutoHideTimer = null;
+    // 只收起横幅视图，不动日志、不动计数；人仍可从 ui.errors 查到完整 stack。
+    // 记一条：横幅自动收敛这件事必须可观测，否则"横幅是不是又挂死了"无从查证。
+    if (errorBannerView) {
+      try { recordError('error_banner_autohide', { after_ms: BANNER_AUTO_HIDE_MS }); } catch {}
+      try { hideErrorBanner(); } catch (_) {}
+    }
+  }, BANNER_AUTO_HIDE_MS);
+  if (bannerAutoHideTimer.unref) bannerAutoHideTimer.unref();
+}
 
 function bannerEnabled() {
   // e2e / 无人值守可以关掉（日志照记）：横幅虽不阻塞，但会改变窗口布局，
@@ -105,18 +194,114 @@ function showNativeFatalDialog(detail) {
   }, 800);
 }
 
+// === 标签栏视图的生命周期治理（2026-10-30 白屏事故的根治）=================
+//
+// 事故形态：标题栏还在、页面区全白、底部一条深红横幅 —— 也就是 tabBarView 的
+// webContents 失效（close/destroy 后变 undefined，或渲染进程被 GPU 崩溃连带走），
+// 而 setInterval(pushNavState, 1500) 每 1.5s 无条件访问它 → 抛
+// "Cannot read properties of undefined (reading 'isDestroyed')" → uncaughtException
+// → reportFatal → showErrorBanner → layoutWithBanner 又碰悬空视图 → 二次崩溃 →
+// 进程半死（端口 listen 但 WS 握不上手）。日志里这个异常反复出现 22 次。
+//
+// 治理三要点（底层通用，不是逐个补丁）：
+//   1. 所有"这视图还活着吗"的判断走 shared/view_liveness.cjs 的 isAlive，绝不裸写
+//      .webContents.isDestroyed()；
+//   2. tabBarView 每次被 pushNavState 摸到时顺手体检一次，死了就重建 —— 把原来的
+//      "崩溃点"变成"自愈点"；
+//   3. 重建有节流与上限：GPU 连续崩溃时不能无限 new WebContentsView（那就是另一种死循环）。
+let tabBarRebuildAt = 0;
+let tabBarRebuildCount = 0;
+const TAB_BAR_REBUILD_MIN_GAP = 1500;   // 两次重建至少隔 1.5s
+const TAB_BAR_REBUILD_MAX = 8;          // 单进程生命周期内最多重建 8 次
+
+/** 造一个全新的标签栏视图并挂进窗口。交互靠主进程全局 IPC，不用逐 view 重绑。 */
+function createTabBarView() {
+  const view = createView({
+    webPreferences: { contextIsolation: false, nodeIntegration: true },
+  });
+  attach(mainWindow, view);
+  try {
+    const cb = mainWindow.getContentBounds();
+    view.setBounds({ x: 0, y: 0, width: cb.width, height: TAB_BAR_HEIGHT });
+  } catch {
+    view.setBounds({ x: 0, y: 0, width: 1280, height: TAB_BAR_HEIGHT });
+  }
+  view.webContents.loadFile(path.join(__dirname, '../renderer/tab_bar.html'));
+
+  // 渲染进程真的死了（killed/crashed）时主动报一声并触发自愈，而不是等 1.5s 轮询。
+  // clean-exit 也要管：标签栏是常驻视图，"正常退出"对它就是不该发生的丢失。
+  view.webContents.on('render-process-gone', (_e, details) => {
+    const reason = (details && details.reason) || 'unknown';
+    try { recordError('tabbar_renderer_gone', { reason }); } catch {}
+    // 让出当前回调栈再重建，避免在 Electron 的事件派发过程中拆自己的 view。
+    setTimeout(() => {
+      try { ensureTabBarAlive(true); } catch (e) {
+        try { recordError('tabbar_rebuild_failed', { error: String(e && e.message || e) }); } catch {}
+      }
+    }, 120);
+  });
+  return view;
+}
+
+/**
+ * 保证标签栏活着。死了就重建（带节流与上限），返回当前可用的 view 或 null。
+ * @param {boolean} force 渲染进程刚死时为 true，跳过"最小间隔"节流（但仍受上限约束）。
+ */
+function ensureTabBarAlive(force = false) {
+  // isAlive 只管"对象还在"，管不了"这一帧还能不能收脚本"：渲染进程崩过之后
+  // webContents 仍在（isDestroyed=false）但 mainFrame 已 detached，此时标签栏
+  // 是一片空白却永远不会被重建 —— 两个定时器每 1.5s/2s 往里撞一次，实测刷出
+  // 3482 条 "Render frame was disposed"。两种形态都要判死才会自愈。
+  if (isAlive(tabBarView) && frameAlive(tabBarView)) return tabBarView;
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const now = Date.now();
+  if (!force && now - tabBarRebuildAt < TAB_BAR_REBUILD_MIN_GAP) return null;
+  if (tabBarRebuildCount >= TAB_BAR_REBUILD_MAX) {
+    // 到顶了就不再重建，避免 GPU 反复崩溃时的无限循环。日志留一次，让人能查到。
+    if (tabBarRebuildCount === TAB_BAR_REBUILD_MAX) {
+      tabBarRebuildCount++;   // 只记一次，之后静默
+      try { recordError('tabbar_rebuild_exhausted', { max: TAB_BAR_REBUILD_MAX }); } catch {}
+    }
+    return null;
+  }
+  // 摘掉悬空的旧对象（try 包裹：它可能已经被 Electron 内部拆掉了）。
+  if (tabBarView) {
+    try { detach(mainWindow, tabBarView); } catch {}
+  }
+  try {
+    tabBarView = createTabBarView();
+    tabBarRebuildAt = now;
+    tabBarRebuildCount++;
+    try { recordError('tabbar_rebuilt', { count: tabBarRebuildCount, prev: 'dead' }); } catch {}
+    // 新视图的 renderer 会自己拉一次 nav:state；这里再手动补一帧布局，避免它暂时
+    // 用了默认 1280 宽而窗口其实更宽/更窄。
+    layoutWithBanner();
+    return tabBarView;
+  } catch (e) {
+    tabBarView = null;
+    try { recordError('tabbar_rebuild_failed', { error: String(e && e.message || e) }); } catch {}
+    return null;
+  }
+}
+
 // 布局集中在一处算：横幅要占掉底部 34px，页面视图必须相应让出来，
 // 否则横幅会被页面盖住（或反过来压住页面最后一行）。
 function layoutWithBanner() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  // 几何变了，浮层贴的位置就失效了（它按 pill 当时的 left 定位）。
+  // 与其让它挂在错误的坐标上，不如收起 —— 鼠标还在 pill 上，重新悬停就出来了。
+  try { if (groupPanel) groupPanel.hide(); } catch (_) { /* 面板正在销毁 */ }
   let b;
   try { b = mainWindow.getContentBounds(); } catch { return; }
-  if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+  // ⚠️ 不能裸写 tabBarView.webContents.isDestroyed()：webContents 在 close/destroy
+  // 后会变成 undefined，那样会抛 "Cannot read properties of undefined" 击穿主进程
+  // （2026-10-30 白屏事故的 22 次崩溃，全在这条链上）。统一走 isAlive。
+  if (isAlive(tabBarView)) {
     tabBarView.setBounds({ x: 0, y: 0, width: b.width, height: TAB_BAR_HEIGHT });
   }
   const inset = errorBannerView ? ERROR_BANNER_HEIGHT : 0;
   if (pageManager) pageManager._bottomInset = inset;
-  if (errorBannerView && !errorBannerView.webContents.isDestroyed()) {
+  if (isAlive(errorBannerView)) {
     errorBannerView.setBounds({
       x: 0,
       y: Math.max(0, b.height - ERROR_BANNER_HEIGHT),
@@ -128,18 +313,23 @@ function layoutWithBanner() {
 }
 
 function ensureErrorBanner() {
-  if (errorBannerView && !errorBannerView.webContents.isDestroyed()) return errorBannerView;
+  if (isAlive(errorBannerView)) return errorBannerView;
+  // 悬空的旧横幅：先从窗口摘掉，再重建。否则旧对象会一直占着 z 序位置。
+  if (errorBannerView) {
+    try { detach(mainWindow, errorBannerView); } catch {}
+    errorBannerView = null;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) return null;
   // 与标签栏同样的配置（nodeIntegration + 非隔离）：横幅是我们自己的本地页面，
   // 需要 ipcRenderer 才能把「×」传回主进程。页面里没有任何远程内容。
-  errorBannerView = new BrowserView({
+  errorBannerView = createView({
     webPreferences: { contextIsolation: false, nodeIntegration: true },
   });
   try { errorBannerView.setBackgroundColor('#7f1d1d'); } catch {}
-  mainWindow.addBrowserView(errorBannerView);
+  attach(mainWindow, errorBannerView);
   // 新开 tab 会往窗口里再加一个视图；显式置顶一次，避免"横幅被后来的页面盖住"
   // 这种只在特定时序下出现的 bug。
-  try { mainWindow.setTopBrowserView(errorBannerView); } catch {}
+  try { raise(mainWindow, errorBannerView); } catch {}
   errorBannerView.webContents.loadFile(path.join(__dirname, '../renderer/error_banner.html'));
   return errorBannerView;
 }
@@ -148,10 +338,12 @@ function showErrorBanner(payload) {
   const view = ensureErrorBanner();
   if (!view) return false;
   const deliver = () => {
-    try { view.webContents.send('error-banner:show', payload); } catch { /* 帧已销毁就放弃，日志已有 */ }
+    try { if (isAlive(view)) view.webContents.send('error-banner:show', payload); } catch { /* 帧已销毁就放弃，日志已有 */ }
   };
   // 首次创建时 listener 还没注册，直接 send 会静默丢失 —— 等 load 完再发。
-  if (view.webContents.isLoading()) view.webContents.once('did-finish-load', deliver);
+  let loading = false;
+  try { loading = isAlive(view) && view.webContents.isLoading(); } catch { loading = false; }
+  if (loading) { try { view.webContents.once('did-finish-load', deliver); } catch { deliver(); } }
   else deliver();
   layoutWithBanner();
   return true;
@@ -162,9 +354,9 @@ function hideErrorBanner() {
   const view = errorBannerView;
   errorBannerView = null;
   try {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.removeBrowserView(view);
+    if (mainWindow && !mainWindow.isDestroyed()) detach(mainWindow, view);
   } catch {}
-  try { view.webContents.destroy(); } catch {}
+  try { view.webContents.close(); } catch {}
   layoutWithBanner();
 }
 
@@ -177,6 +369,17 @@ function flushPendingBanner() {
 }
 
 function reportFatal(detail) {
+  // reportFatal 本身跑在 process.on('uncaughtException') 里 —— 它是兜底处理器，
+  // 自己**绝不能**再抛异常（否则就是"处理器内部二次崩溃 → 进程半死"，2026-10-30
+  // 白屏事故里端口还 listen 但 WS 握不上手，正是这么来的）。整段包死。
+  try {
+    reportFatalInner(detail);
+  } catch (e) {
+    try { console.error('[reportFatal] self-guarded:', e && e.message); } catch {}
+  }
+}
+
+function reportFatalInner(detail) {
   const text = String(detail === undefined || detail === null ? '' : detail);
   if (nativeDialogForced()) { showNativeFatalDialog(text); return; }
   if (!bannerEnabled()) return;
@@ -190,6 +393,7 @@ function reportFatal(detail) {
     log_path: logPath,
     note: 'shown in-window (non-blocking); no modal dialog opened',
   });
+  scheduleBannerAutoHide();
   if (app.isReady() && mainWindow && !mainWindow.isDestroyed()) {
     showErrorBanner(payload);
     return;
@@ -219,13 +423,26 @@ function reportFatal(detail) {
 
 process.on('uncaughtException', (err, origin) => {
   const e = err instanceof Error ? err : new Error(String(err));
-  recordError('uncaught_exception', {
-    origin: origin || null,
-    message: e.message,
-    stack: String(e.stack || '').slice(0, 8000),
-  });
-  console.error('[fatal] uncaughtException:', (e && e.stack) || e);
-  reportFatal((e && e.message) || String(e));
+  try {
+    recordError('uncaught_exception', {
+      origin: origin || null,
+      message: e.message,
+      stack: String(e.stack || '').slice(0, 8000),
+    });
+  } catch (_) {}
+  try { console.error('[fatal] uncaughtException:', (e && e.stack) || e); } catch (_) {}
+
+  // 纵深自愈：如果这次异常本身就是"某个视图失效"引起的（例如别的路径仍存在的
+  // 裸访问，或第三方代码碰了我们的 view），立刻体检并重建标签栏，别把白屏留给
+  // 用户。识别信号用错误文本 —— 这类崩溃的典型文案就是 reading 'isDestroyed'。
+  // 这一步只重建 chrome 视图，不 reload 用户页面，代价可控。
+  try {
+    if (/isDestroyed|webContents|Object has been destroyed/i.test(String(e.message || ''))) {
+      ensureTabBarAlive(true);
+    }
+  } catch (_) {}
+
+  try { reportFatal((e && e.message) || String(e)); } catch (_) {}
 });
 
 process.on('unhandledRejection', (reason) => {
@@ -298,13 +515,19 @@ if (!gpuDisabled && gpuPref !== 'on') {
 }
 if (gpuDisabled) app.disableHardwareAcceleration();
 
-// Disable Chromium sandbox — required when launched from restricted
-// environments (e.g. TRAE IDE shell) where the sandbox helper cannot
-// acquire the privileges it needs, causing "sandbox initialization failed:
-// Operation not permitted" and immediate app exit. Safe here because we
-// already run with contextIsolation:true + nodeIntegration:false, so
-// renderer code has no Node access regardless of OS-level sandbox.
-app.commandLine.appendSwitch('no-sandbox');
+// Chromium 的 OS 级沙箱**默认关闭**：受限环境（例如 IDE 的集成终端 / TRAE 的
+// shell）里 sandbox helper 拿不到它需要的权限，表现为 "sandbox initialization
+// failed: Operation not permitted" 后立刻退出 —— 那是一个"装上就打不开"的
+// 故障，比沙箱带来的纵深防御更急。
+//
+// 但它不再是**无法打开**的：`AI_BROWSER_SANDBOX=1` 就不加这个开关，让
+// Chromium 用自己的沙箱。前提是启动环境允许 helper 工作（否则启动即退），
+// 所以默认仍然关着 —— 这是权衡，不是"忘了"。
+//
+// 注：渲染器侧无论如何都没有 Node（contextIsolation:true + nodeIntegration:false），
+// 这一位管的是"渲染进程被攻破之后还能不能碰到系统"。
+const wantOsSandbox = process.env.AI_BROWSER_SANDBOX === '1';
+if (!wantOsSandbox) app.commandLine.appendSwitch('no-sandbox');
 
 // Keep renderers fully active even when the window is occluded (e.g. an IDE
 // fullscreen window sits on top of the browser). By default Chromium
@@ -334,10 +557,10 @@ const WATCHDOG_FAIL_LIMIT = 5;   // relaunch after this many consecutive failure
 let mainWindow = null;
 let wsServer = null;
 let tabBarView = null;
+let groupPanel = null;
 let pageManager = null;
 let tabRefreshInterval = null;
 let navStateInterval = null;
-let navStateWc = null;
 let networkWatchdog = null;
 let isQuitting = false;
 // 退出时固化会话 cookie 的一次性开关：cleanupAndQuit 分流用（见其注释），
@@ -371,12 +594,21 @@ if (gotLock) {
       }
     } catch (_) { /* 窗口正在销毁 */ }
   });
-} else if (!(process.platform === 'darwin' && app.isPackaged)) {
-  // A real second instance would fight the first one over the :9223 WS port.
-  // Still tolerant of weird environments (EPERM on sandboxed setups, and
-  // macOS packaged builds where the lock can report false and quitting would
-  // make the app unlaunchable) — everywhere else, the duplicate exits and
-  // lets the existing window handle the request.
+} else {
+  // A real second instance would fight the first one over the :9223 WS port
+  // and share one Chromium profile / userDataDir with the first — the duplicate
+  // must exit and let the existing window handle the request.
+  // gotLock===false already means "another instance owns the lock", on EVERY
+  // platform (including macOS packaged builds); the previous platform-conditional
+  // exemption silently skipped this quit, which let two ai-browser instances run
+  // side by side — closing one of them then crashed (Bug 6).
+  // 落了盘才有"事后可查"：从 Finder/双击启动时 stderr 是黑洞，只 console.error
+  // 等于什么都没留下（用户只会说"我点了没反应"）。
+  recordError('second_instance_exit', {
+    port: PORT,
+    user_data: config.userDataDir,
+    note: '另一个实例持有单实例锁，本进程退出（避免两个进程共享同一 Chromium profile 并抢同一端口）',
+  });
   console.error('[index] another AI Browser instance is already running — quitting');
   app.quit();
 }
@@ -508,15 +740,7 @@ function createWindow() {
   mainWindow.webContents.on('page-title-updated', (e) => { e.preventDefault(); });
 
   // Tab bar — needs nodeIntegration for ipcRenderer
-  tabBarView = new BrowserView({
-    webPreferences: {
-      contextIsolation: false,
-      nodeIntegration: true,
-    },
-  });
-  mainWindow.addBrowserView(tabBarView);
-  tabBarView.setBounds({ x: 0, y: 0, width: 1280, height: TAB_BAR_HEIGHT });
-  tabBarView.webContents.loadFile(path.join(__dirname, '../renderer/tab_bar.html'));
+  tabBarView = createTabBarView();
 
   // Init PageManager
   pageManager = PageManager.getInstance(mainWindow);
@@ -525,6 +749,43 @@ function createWindow() {
   // 否则"页面上这一帧的问题"和"这条路的问题"永远分不开。
   pageManager.renderPath = { gpu: !gpuDisabled, reason: gpuPref === 'off' ? 'env' : (gpuDisabled ? 'fallback' : 'default') };
   pageManager._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
+  // 标签组浮层。挂在 pageManager 之后：它的"开/关"要读 listTabs，"宫格"要抓缩略图。
+  groupPanel = createGroupPanel({
+    getWindow: () => mainWindow,
+    getPageManager: () => pageManager,
+    // 状态回推给标签栏 —— pill 的高亮必须跟着**真实**状态走
+    // （Esc、鼠标移出、组被回收都会改它，标签栏自己是猜不到这些的）。
+    onState: () => pushPanelState(),
+  });
+  // 调试口（ui.panel_debug）。浮层挂在悬停上，e2e 没法"把鼠标移过去" ——
+  // 没有这个口就永远只能靠人手点，等于这块 UI 没有自动化验证。
+  // 它不是 MCP 工具，agent 的工具表里看不到它。
+  pageManager._panelHooks = {
+    open: (req) => groupPanel.show(req || {}),
+    hide: () => groupPanel.hide(),
+    state: () => groupPanel.state(),
+    // 标签栏上每个 pill 的矩形（含屏幕坐标）：悬停/点击都是鼠标事件，
+    // 自动化拿不到这个坐标就只能靠人手点，这块 UI 也就没法自动验证。
+    rects: async () => {
+      if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return { ok: false, error: 'tabbar not alive' };
+      const src = "(function(){var o=[];var ps=document.querySelectorAll('.group-pill');"
+        + "for(var i=0;i<ps.length;i++){var r=ps[i].getBoundingClientRect();"
+        + "o.push({group:ps[i].dataset.group,x:r.left,y:r.top,w:r.width,h:r.height,open:ps[i].classList.contains('open')});}"
+        + "return JSON.stringify(o);})()";
+      let pills = [];
+      try { pills = JSON.parse(await tabBarView.webContents.executeJavaScript(src)); } catch { pills = []; }
+      let c = { x: 0, y: 0 };
+      try { c = mainWindow.getContentBounds(); } catch { /* 窗口正在销毁 */ }
+      return {
+        ok: true,
+        content: c,
+        pills: pills.map((p) => ({ ...p, screen_x: c.x + p.x, screen_y: c.y + p.y })),
+      };
+    },
+  };
+
+  // 从这里起才有 pageManager，心跳开始带标签数（第一条在 pageManager 就绪后立刻写）。
+  startRuntimeHeartbeat();
 
   // Create first tab.
   //
@@ -544,6 +805,18 @@ function createWindow() {
 
   // Start WS server — pass cleanupAndQuit so ui.quit can shut down the app
   wsServer = startWSServer(pageManager, PORT, cleanupAndQuit);
+  // 监听失败必须让人看见。此前 ws_server 把错误 `.catch(() => {})` 吞了，
+  // 实测端口被占时窗口照常起来、却没有任何 WS，用户与 agent 都不知道为什么。
+  wsServer.ready.catch(() => {
+    const err = wsServer.listenError;
+    const code = (err && err.code) || 'unknown';
+    reportFatal(
+      `WS 端口 ${PORT} 监听失败（${code}）。本实例收不到任何指令 —— `
+      + (code === 'EADDRINUSE'
+        ? '端口已被占用：先关掉另一个 ai-browser 实例，或用 AI_BROWSER_PORT 换一个端口。'
+        : '详见 error.jsonl 的 ws_listen_error 条目。')
+    );
+  });
 
   // === Tab bar IPC ===
   ipcMain.on('tab:new', () => {
@@ -555,12 +828,40 @@ function createWindow() {
     refreshTabBar();
   });
   ipcMain.on('tab:activate', (_e, tabId) => {
+    // 人从标签条上直接点了某一页：浮层该收了。不收的话它会在下一次 refresh
+    // 里被重新置顶，压在刚切过去的页面上面 —— 看起来像"点了没反应"。
+    if (groupPanel) groupPanel.hide();
     pageManager.setActive(tabId);
     refreshTabBar();
   });
   ipcMain.handle('tab:list', () => pageManager.listTabs());
 
-  // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立的 BrowserView，
+  // === 标签组浮层 ===
+  // 标签栏只说"哪一组、什么形态、贴在哪"，开不开由 groupPanel 自己按
+  // resolveAction 判（悬停同组不重置形态、点击同一形态是收起）。判据在
+  // shared/group_panel.cjs 里，单测钉住 —— 别在这里再写一份。
+  ipcMain.on('group:panel', (_e, req) => {
+    if (!groupPanel) return;
+    groupPanel.show(req || {});
+  });
+  // 标签栏报「鼠标离开 pill」：延时收起，不是立刻 —— 面板自己的 enter 能取消。
+  // 这样"pill → 面板""pill A → pill B"两路都不会闪。
+  ipcMain.on('group:panel-hide', () => { if (groupPanel) groupPanel.scheduleHide(); });
+  // 面板自己的进出：离开时给一段宽限期，期间 enter 能取消。
+  ipcMain.on('gp:enter', () => { if (groupPanel) groupPanel.cancelHide(); });
+  ipcMain.on('gp:leave', () => { if (groupPanel) groupPanel.scheduleHide(); });
+  ipcMain.on('gp:activate', (_e, tabId) => {
+    if (groupPanel) groupPanel.hide();
+    pageManager.setActive(tabId);
+    refreshTabBar();
+  });
+  ipcMain.on('gp:close-tab', (_e, tabId) => {
+    pageManager.closeTab(tabId);
+    refreshTabBar();
+    if (groupPanel) groupPanel.refresh();
+  });
+
+  // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，
   // 它没有别的通道能告诉主进程"把我收起来"。
   // setImmediate：不要在渲染进程自己派发的事件里销毁它所属的 frame（先让这条
   // IPC 走完，再拆视图）。
@@ -576,7 +877,10 @@ function createWindow() {
     // 地址栏是最常用的一条路，缺这三样的代价就是"有时白屏、说不清在干嘛"。
     pageManager.navigate(url, pageManager.activeTab).catch(() => {});
   });
-  ipcMain.on('nav:back', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goBack(); });
+  // 返回走 PageManager.back()：它按历史条目逐个退，只跳过我们自己加载的
+  // 错误页（那是展示层临时文档，不该成为"返回目标"）。
+  // 裸 goBack() 会落到错误页或那条打不开的失败条目上，看起来"点了没反应"。
+  ipcMain.on('nav:back', () => { if (pageManager) pageManager.back(pageManager.activeTab); });
   ipcMain.on('nav:forward', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goForward(); });
   ipcMain.on('nav:reload', () => { const wc = activeWebContents(); if (wc) wc.reload(); });
   ipcMain.on('nav:stop', () => { const wc = activeWebContents(); if (wc) wc.stop(); });
@@ -633,16 +937,16 @@ function createWindow() {
     try { shell.showItemInFolder(p); } catch (_) { /* ignore */ }
   });
 
-  // 错误页里的重试 / 返回（错误页是我们自己的 renderer，同样走 ipc）
-  ipcMain.on('error-page:navigate', (_e, input) => {
-    const wc = activeWebContents();
-    const url = normalizeUrlInput(input);
-    if (!wc || !url) return;
-    try { wc.loadURL(url); } catch (e) { console.error('[index] error-page navigate failed:', e.message); }
-  });
-  ipcMain.on('error-page:back', () => {
-    const wc = activeWebContents();
-    if (wc && wc.navigationHistory) wc.navigationHistory.goBack();
+  // 错误页的「返回」：页面自己 history.back() 会正好落回那条打不开的失败条目
+  // （url 就是打不开的地址）→ 重新请求 → 又失败。所以交给 PageManager.back()，
+  // 它按历史条目退、跳过垃圾条目。
+  // 两道门：桥只对 file:// 页面暴露（preload 的 shouldExposeBridge）；这里再校验
+  // sender 是不是我们自己的错误页 —— 站点页面调不动浏览器的返回。
+  ipcMain.on('ai:nav_back', (event) => {
+    let from = '';
+    try { from = String(event.sender.getURL() || ''); } catch (_) { from = ''; }
+    if (!/\/renderer\/error_page\.html/.test(from)) return;
+    if (pageManager) pageManager.back(pageManager.activeTab);
   });
 
   // Intercept new-window / window.open → new tab instead of new window
@@ -672,7 +976,10 @@ function createWindow() {
   // while the agent works. When the user finally looks at it, they may be
   // looking at a stale frame. Repainting on show/restore/focus means the view
   // catches up the moment it becomes visible — no clicking tabs required.
-  const repaintActive = () => { try { pageManager.repaint(pageManager.activeTab); } catch (e) {} };
+  // 档位由 pageManager 的同一个判据给：默认 soft（只 invalidate，不改几何），
+  // AI_BROWSER_HOT_REPAINT=hard 时才用 1px 微调。把它无条件写成 hard 试过，
+  // 结果是"窗口每回到前台就大一下小一下" —— 判据与代价见 PageManager._hotRepaintHard。
+  const repaintActive = () => { try { pageManager.repaint(pageManager.activeTab, pageManager.hotRepaintOpts()); } catch (e) {} };
   // 拖动窗口边缘时会连发几十个 resize；逐个重绘会抖成幻灯片。150ms 去抖：松手就补一帧。
   let repaintTimer = null;
   const repaintActiveSoon = (ms = 150) => {
@@ -682,6 +989,9 @@ function createWindow() {
   mainWindow.on('show', repaintActive);
   mainWindow.on('restore', repaintActive);
   mainWindow.on('focus', repaintActive);
+  // 窗口失去焦点（人切去别的 app）：浮层是"临时看一眼"的东西，留着只会挡住
+  // 回来时的页面。它不影响 agent —— agent 从不让这个浮层打开。
+  mainWindow.on('blur', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} });
 
   // === 几何变化 → 必须让 surface 重新栅格化 ===
   //
@@ -719,7 +1029,7 @@ function createWindow() {
   mainWindow.on('browser-window-focus', repaintActive);
 
   // === Renderer crash handling — log only, don't kill the app ===
-  // The main BrowserWindow has no real content (it hosts BrowserViews), so a
+  // The main BrowserWindow has no real content (it hosts WebContentsViews), so a
   // renderer-gone event here is usually a transient GPU/sandbox hiccup.
   // Quitting on it makes the whole app flash-exit on startup. Just log.
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
@@ -741,26 +1051,20 @@ function createWindow() {
   // 导航可能来自三方：人在地址栏输入、agent 调 ui.navigate、页面自己跳转。
   // 地址栏必须反映**真实**状态，所以这里订阅激活 tab 的 webContents 事件主动推，
   // 而不是靠定时轮询（轮询有最多 2s 的滞后，人会以为按钮坏了）。
-  const wireNavState = (tabId) => {
-    const wc = activeWebContents();
-    if (!wc) return;
-    if (navStateWc === wc) return;         // 同一个 tab 重复 setActive，不重复挂
-    navStateWc = wc;
-    const push = () => pushNavState();
-    wc.on('did-start-loading', push);
-    wc.on('did-stop-loading', push);
-    wc.on('did-navigate', push);
-    wc.on('did-navigate-in-page', push);
-    wc.on('page-title-updated', push);
-  };
+  // 挂载规则收敛到 shared/nav_follow.cjs：同一个 webContents **幂等**
+  // （WeakSet 记账），修掉"切回旧 tab 又挂一遍"的累加；webContents 被销毁时
+  // 顺手清掉我们持有的引用。这段原来写在闭包里，判据只能 grep 源码 ——
+  // 实测 A→B→A×5 后监听数是 3，而回归全绿（见 tests/test_nav_follow.js）。
+  const navFollower = createNavFollower({ push: pushNavState });
+  const wireNavState = () => navFollower.wire(activeWebContents());
   // 包一层只为了挂「地址栏跟随」这块副作用，返回值必须原样透传 ——
   // ws_server 的 ui.set_active_tab 靠它回 { ok }（2026-10-19 测到过包装吞掉
   // 返回值导致 agent 收到空回执的事故，见 shared/tab_hooks.js 注释）。
-  wrapSetActive(pageManager, (tabId) => {
-    wireNavState(tabId);
+  wrapSetActive(pageManager, () => {
+    wireNavState();
     pushNavState();
   });
-  wireNavState(pageManager.activeTab);
+  wireNavState();
   // 兜底轮询：只覆盖上面事件没抓到的情况（低频，成本可忽略）
   navStateInterval = setInterval(pushNavState, 1500);
 
@@ -992,9 +1296,38 @@ function StartNetworkWatchdog() {
 }
 
 function refreshTabBar() {
-  if (tabBarView && !tabBarView.webContents.isDestroyed()) {
-    tabBarView.webContents.executeJavaScript('renderTabs && renderTabs()').catch(() => {});
+  // frameAlive 而不是 isAlive：渲染进程崩过之后 webContents 还在、mainFrame 已
+  // detached，这时 executeJavaScript 必然失败（"Render frame was disposed"）。
+  // 判死的活儿交给 ensureTabBarAlive 去重建，别在这儿每 2s 撞一次。
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) {
+    ensureTabBarAlive(false);
+    return;
   }
+  const flight = flightBegin('timer:refreshTabBar');
+  try {
+    tabBarView.webContents.executeJavaScript('renderTabs && renderTabs()').catch(() => {});
+  } catch (_) {
+    /* 视图在这几毫秒内又失效：交给下一轮 ensureTabBarAlive */
+  } finally {
+    flightEnd(flight);
+  }
+  // 浮层跟着同一条链对齐：组被回收要收起，新开一页要补进列表，被页面视图
+  // 盖住了要重新置顶。它自己不会知道这些。
+  try { if (groupPanel) groupPanel.refresh(); } catch (_) { /* 面板正在销毁 */ }
+}
+
+/**
+ * 把浮层的真实状态推给标签栏（哪个组的 pill 该亮）。
+ * 面板关掉时也要推 —— 否则会出现"面板没了、pill 还亮着"。
+ */
+function pushPanelState() {
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list' };
+  try {
+    tabBarView.webContents.executeJavaScript(
+      'window.__panelState && window.__panelState(' + JSON.stringify(s) + ')'
+    ).catch(() => {});
+  } catch (_) { /* 视图正在销毁 */ }
 }
 
 // === 地址栏 / 前进 / 后退 / 刷新 / 停止 ===
@@ -1012,7 +1345,7 @@ function refreshTabBar() {
 function activeWebContents() {
   if (!pageManager) return null;
   const view = pageManager.tabs.get(pageManager.activeTab);
-  if (!view || view.webContents.isDestroyed()) return null;
+  if (!isAlive(view)) return null;
   return view.webContents;
 }
 
@@ -1048,15 +1381,20 @@ function updateWindowTitle() {
 function buildNavState() {
   const wc = activeWebContents();
   if (!wc) {
-    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null };
+    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null, pending_url: null };
   }
   const tab = pageManager.activeTab;
-  const url = wc.getURL();
+  // 加载窗口期显示**请求中的地址**，避免地址栏闪回上一页（判据在
+  // PageManager.pendingNavUrl：只在 state='loading' 期间返回，导航一落地就没了）。
+  const pendingUrl = pageManager.pendingNavUrl(tab);
+  const committedUrl = wc.getURL();
+  const url = pendingUrl || committedUrl;
   let media = null;
   try { media = pageManager.mediaDocOf(tab); } catch (_) { media = null; }
   return {
     tab,
     url,
+    pending_url: pendingUrl,
     canBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
     canForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
     loading: wc.isLoading(),
@@ -1117,11 +1455,28 @@ function pushNavState() {
   // 标题先更新：它不依赖 tabBarView 是否存活（横幅/崩溃场景下 tabBarView
   // 可能已被销毁，但窗口标题仍应反映真实页面）。
   updateWindowTitle();
-  if (!tabBarView || tabBarView.webContents.isDestroyed()) return;
+  // ⚠️ 这里曾经裸写 `tabBarView.webContents.isDestroyed()`：tabBarView 悬空时
+  // （webContents 变 undefined）就抛异常，而本函数被 setInterval 每 1.5s 无条件
+  // 调用 —— 于是每 1.5s 崩一次，累计 22 次 uncaught_exception（2026-10-30 白屏事故）。
+  // 现在改为：先体检，死了就自愈重建，绝不裸访问。这次推送可以跳过（1.5s 后再来），
+  // 重建完成后下一次自然会推到新视图上。
+  const view = ensureTabBarAlive(false);
+  if (!view) return;
+  // 刚重建的视图 renderer 还在加载 tab_bar.html，此刻 executeJavaScript 会失败
+  // （"Object has been destroyed" 或空上下文）—— 会被 .catch 接住不致命，但会往
+  // stderr 刷一条没意义的错误。它加载完成后会自己 invoke('nav:state') 拉一次，
+  // 所以加载中直接跳过本次推送即可，1.5s 后下一轮再推。
+  try { if (view.webContents.isLoading()) return; } catch (_) { return; }
+  // 同 refreshTabBar：帧已经 detach 时不要再往里发脚本。
+  if (!frameAlive(view)) return;
   const state = buildNavState();
-  tabBarView.webContents.executeJavaScript(
-    'window.__onNavState && window.__onNavState(' + JSON.stringify(state) + ')'
-  ).catch(() => {});
+  const flight = flightBegin('timer:pushNavState');
+  try {
+    view.webContents.executeJavaScript(
+      'window.__onNavState && window.__onNavState(' + JSON.stringify(state) + ')'
+    ).catch(() => {});
+  } catch (_) { /* 视图在这几毫秒内又失效：交给下一轮自愈 */ }
+  finally { flightEnd(flight); }
 }
 
 /**
@@ -1156,7 +1511,7 @@ app.whenReady().then(() => {
   // AI_BROWSER_ERROR_DIALOG=1（它阻塞主进程，只用于人工盯着看）。
   //
   // `crash-close` 存在的原因：收起横幅那条路（销毁视图 + 把让出去的 34px 还回去）
-  // 没法从外面点 —— 它是个独立的 BrowserView，没有 WS 入口，而 macOS 上模拟点击
+  // 没法从外面点 —— 它是个独立视图，没有 WS 入口，而 macOS 上模拟点击
   // 需要辅助功能权限（实测被拒，-10004）。不测就等于把"横幅关不掉 / 关了以后
   // 底部一直空一条"这类问题留给用户。
   const _selftest = String(process.env.AI_BROWSER_SELFTEST || '');
@@ -1169,13 +1524,34 @@ app.whenReady().then(() => {
       }, 5000);
     }
   }
+  // 诊断开关（默认关闭）：主动把 tabBarView 的 webContents 置为悬空，用来复现
+  // "标签栏渲染进程丢失后，pushNavState 每 1.5s 抛 Cannot read ... isDestroyed" 这一类崩溃。
+  // 修复后这个开关必须能证明：不再抛异常、标签栏自动重建、横幅不会挂死。
+  if (_selftest === 'chrome-gone') {
+    setTimeout(() => {
+      try {
+        if (tabBarView && tabBarView.webContents) {
+          tabBarView.webContents.close();
+          console.log('[selftest:chrome-gone] tabBarView.webContents closed (simulated renderer loss)');
+        }
+      } catch (e) { console.log('[selftest:chrome-gone] close threw:', e.message); }
+    }, 2000);
+    // 5.5s 后自报体检结果：修复后应当是 ok（已被 ensureTabBarAlive 重建），
+    // 而不是崩溃/悬空。这条输出是 e2e/lifecycle_ws.cjs 的判据之一。
+    setTimeout(() => {
+      try {
+        console.log('[selftest:chrome-gone] tabBar liveness after heal = ' + liveness(tabBarView)
+          + ' | rebuildCount=' + tabBarRebuildCount);
+      } catch (e) { console.log('[selftest:chrome-gone] verify threw:', e.message); }
+    }, 5500);
+  }
   // 下载与权限的 session 级钩子。必须装在 will-download 上，否则 Electron 默认
   // **取消**下载：agent 点"导出"只看到 success，然后什么都没有，连错误都没有
   // （2026-10-12 审计发现 src/ 里原先没有任何下载处理）。
   // 权限同理：不装 setPermissionRequestHandler 时每个请求被静默拒绝，站点要
   // pointerLock / clipboard 写入才能继续时，agent 完全看不出是被权限挡住。
   //
-  // ⚠️ 必须是 tab 的 BrowserView 实际所在的那个 session。它们用的是
+  // ⚠️ 必须是 tab 视图实际所在的那个 session。它们用的是
   // `partition: config.viewPartition`，不是 defaultSession —— 第一版传了
   // defaultSession，钩子装到了另一个 session 上，表现是"页面确实发出了下载请求
   // （服务端收到了 GET），但 will-download 从不触发、文件不落盘"。
@@ -1231,10 +1607,26 @@ async function persistSessionCookies() {
       // 每 10 个停 100ms，让每一批都有机会落盘。
       if (i % 10 === 9) await new Promise((r) => setTimeout(r, 100));
     }
-    // 最后一组的 grouped commit 也要时间，等 2 秒再让 cleanupAndQuit 继续。
+    // 最后强制落盘。`cookies.set()` resolve 只代表"已经排进 store"：Chromium 的
+    // cookie store 是 grouped commit，提交永远追不上（实测 86 个 set 全部"成功"
+    // 但磁盘只剩 2 个，2026-10-19）。此前这里靠"固定睡 2 秒"碰运气，退出因此
+    // 白等 2s 而且不保证成功；`flushStore()` 正是为此存在的原语：强制写盘并
+    // 等它完成。老版本 Electron 没有这个 API 时退回原来的等待。
     if (n > 0) {
-      await new Promise((r) => setTimeout(r, 2000));
-      console.log(`[index] persisted ${n} session cookies before quit`);
+      let flushed = false;
+      try {
+        if (ses.cookies && typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore();
+          flushed = true;
+        }
+      } catch (e) {
+        console.error('[index] cookie flushStore failed:', e && e.message);
+      }
+      if (!flushed) await new Promise((r) => setTimeout(r, 2000));
+      // 留一点余量给紧随其后的进程退出路径（不参与正确性，只是别让写盘和
+      // 销毁撞在同一毫秒）。有了 flushStore 之后这 2s 不再需要。
+      await new Promise((r) => setTimeout(r, 300));
+      console.log(`[index] persisted ${n} session cookies before quit (flushStore=${flushed})`);
     }
   } catch (e) {
     console.error('[index] persistSessionCookies failed:', e && e.message);
@@ -1269,6 +1661,10 @@ function _finishCleanup() {
   // 收尾行：日志里**没有** shutdown 行，就说明上一次是硬退（崩溃 / 被 kill）——
   // 这是事后判断"到底有没有崩过"最直接的依据。
   try { markShutdown('cleanup'); } catch {}
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
   if (tabRefreshInterval) {
     clearInterval(tabRefreshInterval);
     tabRefreshInterval = null;
@@ -1278,7 +1674,11 @@ function _finishCleanup() {
     networkWatchdog = null;
   }
   // Close PageManager first — it rejects pending IPC requests and tears down
-  // BrowserViews cleanly. Otherwise pending requests hang the WS server close.
+  // views cleanly. Otherwise pending requests hang the WS server close.
+  if (groupPanel) {
+    try { groupPanel.destroy(); } catch { /* 视图可能已随窗口销毁 */ }
+    groupPanel = null;
+  }
   if (pageManager) {
     try { pageManager.close(); } catch (e) { console.error('[index] pageManager.close error:', e.message); }
     pageManager = null;

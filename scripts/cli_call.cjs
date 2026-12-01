@@ -95,10 +95,15 @@ function rpcCall({ port, timeout, method, params }) {
       // 自报家门，但**不要**自动工作区：CLI 是人坐在终端前敲的，"不传 tab
       // 就打当前页"才是他期望的语义。auto_workspace:false 只关掉"自动开一页"，
       // 分组照旧 —— 它自己 new_tab 出来的页仍然归到 "Terminal" 组里。
+      //
+      // key/scope 必须是**固定值**（2026-11-29 修）：以前这里不带 key，服务端就
+      // 用连接 id 兜底，而 CLI 每条命令都是一个新连接 —— 于是每敲一次
+      // `ai-browser call ...` 就多一个 "Terminal" 组，只要开过页就永久留在标签栏上。
+      // 现在所有 CLI 调用共用一组；capped:false 让批量脚本不受 8 页上限约束。
       try {
         ws.send(JSON.stringify({
           jsonrpc: '2.0', method: 'ui.hello',
-          params: { label: 'Terminal', auto_workspace: false },
+          params: { label: 'Terminal', auto_workspace: false, key: 'cli', scope: 'cli', capped: false },
         }));
       } catch (_) { /* 发不出去就退化成匿名连接 */ }
       ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));

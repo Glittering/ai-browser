@@ -15,7 +15,7 @@
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
   <img alt="Electron" src="https://img.shields.io/badge/built%20with-Electron%2033-9cf">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%E2%80%A2%20Linux-blueviolet">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-658%20unit%20%2B%20447%20e2e-2ea043">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1324%20unit%20%2B%20831%20e2e-2ea043">
   <img alt="MCP" src="https://img.shields.io/badge/spec-MCP%20(stdio)-f5b23b">
 </p>
 
@@ -32,21 +32,41 @@
 </p>
 
 **What it is.** An Electron app that exposes its tabs over two equivalent interfaces — an MCP server
-(20 `browse_*` tools) and a raw WebSocket JSON-RPC API (`ws://localhost:9223`, methods `ui.*`). Your
+(18 `browse_*` tools) and a raw WebSocket JSON-RPC API (`ws://localhost:9223`, methods `ui.*`). Your
 agent navigates, reads a structured semantic tree (`role` / `label` / `value` / `states` / `actions`),
-and clicks or types by `data-ai-id`. There is no screenshot step and no OCR: `src/` contains no
-capture call at all.
+and clicks or types by `data-ai-id`. **Reading never goes through a screenshot and there is no OCR** —
+that's the point of the tree. `browse_screenshot` exists, but as a *diagnostic* for the cases the tree
+can't see (overlays, canvas, mis-rendered layout), not as the read path.
 
 **What it is not.** It is not headless. The window really opens, really renders, and stays interactive —
 see [Letting a human step in](#letting-a-human-step-in). Nor does it "co-drive" with you: the hand-off
 is a conversation between the agent and the user, not a browser API.
 
-> **Security note.** The WebSocket server has no authentication — it listens on localhost and trusts
-> whoever connects. Do not expose port 9223 beyond loopback, and avoid untrusted networks.
+> **Security note.** The WebSocket server binds loopback only and **refuses any handshake that carries
+> an `Origin` header** — that's what a browser always sends, so a page running inside AI Browser (or
+> any other browser) cannot drive the control plane, while Node/CLI/MCP clients (which send no
+> `Origin`) work normally. There is still no token: a local process running as you can connect.
+> Do not expose port 9223 beyond loopback.
+> (`AI_BROWSER_WS_ALLOW_ORIGIN=1` disables the check — debug only, it re-opens the page → browser path.)
+
+> **Sandbox is off by default, deliberately.** Chromium's OS sandbox cannot initialise in restricted
+> shells (IDE terminals, some CI), where it fails with `sandbox initialization failed: Operation not
+> permitted` and the app exits **before any of our code runs** — so there is no error to report, just a
+> silent quit. `AI_BROWSER_SANDBOX=1` turns it on; if the app then quits instantly with no output at
+> all, that's this — unset the variable. Renderers are still isolated from the page either way
+> (`contextIsolation:true`, `nodeIntegration:false`); this switch is about the OS layer under them.
 
 ---
 
 ## Install
+
+> **Installing the app (or the skill) is NOT enough — every agent that should drive this
+> browser must have the MCP server registered in its own config, then be started in a NEW
+> session.** Without that registration the agent never sees any `browse_*` tool. It will fall
+> back to whatever generic computer-use / screenshot-and-click tool it already has, which
+> drives the same window through OS accessibility calls instead of the page's JS event path.
+> The classic symptom: a field appears to change, but saving posts the OLD value. See
+> [Connect your agent](#connect-your-agent) for the config and the 30-second check.
 
 **Install the prebuilt package unless you have a reason not to.** Option A is one file you
 double-click: no Node.js, no dependency tree, no build step. Source install (Option C) pulls a
@@ -65,8 +85,24 @@ Two things to know before you download it:
 - **It is not notarized.** macOS Gatekeeper will refuse to open it on the first try. Right-click
   the app → **Open**, confirm once, and it runs normally afterwards. (A paid Apple Developer
   account is what removes this step; until then, this is the honest cost.)
-- **Only macOS `arm64` is built.** Windows and Linux have no package yet, because neither has
-  been verified on this project — see [Compatibility](#compatibility).
+- **Only macOS `arm64` and Windows `x64` are built.** Linux has no package yet — see
+  [Compatibility](#compatibility).
+
+### Option A2 — Windows installer
+
+Grab `AI-Browser-<version>-win32-x64-Setup.exe` from the same Releases page (~79 MB). Run it and
+click through: it installs **per user** to `%LOCALAPPDATA%\Programs\AI Browser` (no admin prompt,
+no UAC), creates the **Start Menu** entry and a **Desktop** shortcut by itself, and offers to launch
+the browser when it finishes. Uninstall is a normal entry in **Settings → Apps**; it removes the
+program and both shortcuts but leaves `~/.ai-browser` alone, so your profiles and logins survive a
+reinstall.
+
+Two things to know:
+
+- **It is not code-signed.** SmartScreen may show "Windows protected your PC" → **More info** →
+  **Run anyway**. (A code-signing certificate is what removes this step.)
+- The installer is a plain NSIS wizard, so you can pick the install location; the default is the
+  per-user path above.
 
 Agents still connect through the MCP server (Option B below), and the two channels cooperate:
 when the packaged app is already running, the MCP server finds it on port 9223 and **reuses it
@@ -156,8 +192,16 @@ this project — is documented in
 
 ## Connect your agent
 
-Add this to your MCP client's config file — Claude Desktop's config, `~/.cursor/mcp.json`, or a
-project-level `.mcp.json`:
+**This step is mandatory for every agent, not optional setup.** The browser app and the skill
+documents explain *how* to use the tools; the MCP registration is what puts the tools in the
+agent's hands. An agent with no `browse_*` in its tool list cannot use this browser at all —
+it will either say the tools don't exist, or quietly fall back to generic desktop automation.
+That fallback is the source of the worst class of bug: it changes values through the OS
+accessibility layer, so no `input`/`change` event reaches the page framework, and a save posts
+the value from before the edit. `browse_fill` exists specifically to close that gap; it only
+helps if the agent can actually see it.
+
+Add this to your MCP client's config:
 
 ```json
 {
@@ -172,6 +216,38 @@ project-level `.mcp.json`:
 
 A ready-made copy sits in [`examples/mcp-config.json`](examples/mcp-config.json). From-source users
 can instead point `command: "node"` at `/absolute/path/to/ai-browser/src/main/mcp_server.js`.
+
+Where the config lives (same JSON in every case). **Every MCP-capable agent needs this** —
+this is not a Trae-specific step, and installing the app or the skill does not do it for you:
+
+| Client | Config location |
+|---|---|
+| Claude Desktop | Claude → Settings → Developer → Edit Config (`claude_desktop_config.json`) |
+| Claude Code | `claude mcp add ai-browser -- npx -y @glittering0717/ai-browser mcp` |
+| Cursor | `~/.cursor/mcp.json` (or project `.cursor/mcp.json`) |
+| Codex | `~/.codex/config.toml` `[mcp_servers]` table |
+| Cline / Roo | Extension settings → MCP Servers → Add (paste the JSON above) |
+| Trae CN | Settings → MCP → + Add MCP Server → Manual config |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| Gemini CLI | `~/.gemini/settings.json` `mcpServers` |
+| Roo Code / Kilo Code | Extension settings → MCP Servers → Add |
+| OpenCode | `opencode.json` `mcp` section |
+| Zed | `.zed/settings.json` `context_servers` |
+| Any other MCP client | Its config file's `mcpServers` section; the JSON above is portable |
+
+Two gotchas that account for most "I configured it but the agent ignores it" reports:
+
+- **Restart / start a NEW conversation.** Tool lists are fixed at session start. An existing
+  chat will not discover a server you just added, even though the MCP page shows it connected.
+- **Use an absolute `command` path when the client does not inherit your shell's `PATH`.** GUI
+  apps often launch with a minimal PATH and cannot find bare `npx`. On macOS with Homebrew,
+  `"command": "/opt/homebrew/bin/npx"` is the reliable form; find yours with `which npx`.
+
+**30-second check:** in a fresh session, ask the agent to list its browser tools. You should see
+`browse_navigate`, `browse_get_tree`, `browse_act`, and `browse_fill` (18 tools in total). If you
+only see a generic computer-use / screenshot tool, the MCP server is not connected to *this*
+agent — re-check the config and open a new session. If your client has a per-agent tool toggle,
+make sure `ai-browser` is enabled for that agent too.
 
 **You do not need to start the browser yourself.** On the first `browse_*` call the MCP server probes
 port 9223; if nothing is listening it spawns Electron detached and waits up to 30 seconds for the
@@ -189,7 +265,7 @@ Agents installing this themselves (Cline, etc.) can read the short machine-orien
 
 ## The MCP tools
 
-Source of truth: [`src/main/mcp_tools.js`](src/main/mcp_tools.js). There are 17 — a deliberately
+Source of truth: [`src/main/mcp_tools.js`](src/main/mcp_tools.js). There are 18 — a deliberately
 small surface, since every tool schema is injected into your agent's context on every turn.
 
 | Tool | One line |
@@ -197,6 +273,7 @@ small surface, since every tool schema is injected into your agent's context on 
 | `browse_navigate` | Load a URL in your tab or the given tab. |
 | `browse_get_tree` | Read the page as a semantic tree + page context (modals, messages, stats). |
 | `browse_act` | `click` / `type` (append at caret) / `setContent` (replace all) / `clear` / `focus` / `hover` / `scroll_to` / `upload` / `get_value` (read-only) / `drag` / `press` / `wheel` on a `data-ai-id`. |
+| `browse_fill` | **Preferred for changing a field.** `{field, value}` — find the field by its visible label, type with real key events, blur to commit, read back; the receipt reports `matched`. Never clicks Save. |
 | `browse_diff` | `snapshot` a baseline, then `diff` to get added / removed / changed paths with before/after values. **This is how you prove an action did anything.** |
 | `browse_capabilities` | Probe what a page affords and which route to take on it (see below). |
 | `browse_repaint` | Force the compositor to redraw the tab when the window shows a stale page; returns `repaint_count`. |
@@ -207,6 +284,9 @@ small surface, since every tool schema is injected into your agent's context on 
 | `browse_wait` | Poll until `button_enabled` / `modal_appeared` / `text_contains` / `url_contains`. |
 | `browse_tabs` | Tabs: `list` / `new` / `close` / `switch` / `window`. `switch` = default; add `show:true`. `new` never steals the view unless `show:true`. |
 | `browse_network` | Chrome-DevTools-style network inspection: `list` (filter by method / URL / status / type), `get` (request + response headers and bodies), `clear`, `configure`. |
+| `browse_auth_state` | Login-state self-check for a tab: are we logged in, or bounced to a login wall. Cheap — no tree is built. |
+| `browse_screenshot` | Diagnostic viewport/element capture (`png`/`jpeg`/`webp`, `clip`, `fullPage`, `source: auto`/`surface`/`cdp`). Not the read path — use it when the tree and the screen disagree. The receipt says which tier answered. |
+| `browse_errors` | Recent errors the browser recorded (crashes, failed navigations, RPC failures) with hints. Ask here when behaviour doesn't match the docs. |
 | `browse_quit` | Shut the whole browser down and release the process. |
 
 ### What every act result already tells you: `effect_state`
@@ -354,18 +434,26 @@ Three things used to make "run it in the background" impossible, and all three a
   now driven only by you (Dock icon) or by an explicit `ui.window` call.
 - A tab that was never attached to the window had **no compositor surface**: reading, clicking and
   typing worked, but `screenshot` returned 0 bytes and `paint_check` reported `no-frame` — a black box.
-  All tabs are now attached and z-ordered (`setTopBrowserView`), so a background tab renders and can be
+  All tabs are now attached and z-ordered (re-adding a view moves it to the top), so a background tab renders and can be
   screenshotted.
 
 ```bash
 AI_BROWSER_START_HIDDEN=1 npm start   # run with no window at all; click the Dock icon to bring it up
 AI_BROWSER_FOCUS=always npm start     # pre-1.2 behaviour: show + moveTop + focus on every action
-AI_BROWSER_FOCUS=never npm start      # same as the default now: never touch window state
+AI_BROWSER_FOCUS=never npm start      # never touch window state *or* page focus — see the caveat below
+AI_BROWSER_INPUT_FOCUS=0 npm start    # don't emulate page focus for a tab that can't receive input
 ```
 
 While it is hidden, everything still works — read the tree, click, type, scroll, upload, download,
 answer dialogs, capture network, screenshot, `paint_check`. Click the Dock icon at any moment and the
 window appears showing the tab *you* were looking at; the agents keep working on theirs.
+
+⚠️ "click and type work while hidden" is a promise the browser now *makes* true, not a property of
+Chromium: simulated input is dropped on any document reporting `visibilityState: hidden`, so each
+trusted-input action first checks that tab and, if needed, gives it the page-focus emulation the front
+tab already has (see *Tab groups* above). `AI_BROWSER_FOCUS=never` switches that emulation off
+altogether, and then a hidden window genuinely cannot receive simulated input — `ui.act` fails with
+`input_blocked: true` instead of reporting success. That is the honest outcome, not a regression.
 
 `npm run focus` asserts the focus behaviour **from the outside** (macOS `lsappinfo`, no accessibility
 permission needed) with a deliberate control group configured to steal focus, so the suite goes red if
@@ -420,15 +508,17 @@ still cheap — `browse_tabs {"op":"list"}`, find the entry with `group: "human"
 explicitly. Reading does not take it over.
 
 In the tab strip your tabs stay as they were; each agent group collapses into a pill (its colour, name
-and tab count), expands on hover, pins on click, and stays expanded while you are looking at one of its
-tabs. Clicking a tab inside a group only changes what **you** see — it does not change the agent's target.
+and tab count). **Hover** the pill for a vertical list of that group's pages; **click** it for a
+thumbnail grid — one tile per page, so you can see what every page actually shows instead of opening
+them one by one. Clicking anything inside only changes what **you** see — it does not change the
+agent's target.
 
 Each group is capped (8 by default, `AI_BROWSER_TAB_LIMIT`). Opening past the cap is **refused**, not
 "quietly evicted", with the list of tabs you could close:
 
 ```
 -32001 your tab group is full (8/8) — close one before opening another
-data: { reason: "group-full", limit: 8, tabs: [{tab, url}, ...] }
+data: { reason: "group-full", limit: 8, tabs: [{tab, url, draft?, downloading?}, ...] }
 ```
 
 Over MCP the agent receives this as a tool result with `isError: true` and the readable text
@@ -436,11 +526,48 @@ Over MCP the agent receives this as a tool result with `isError: true` and the r
 acts on, not a JSON-RPC protocol error. The `data` fields above are the raw-WS detail.
 
 Popups cannot be refused (the page's script is waiting for the window), so in that one case the least
-recently used tab in the group — never the visible one, never one with a dialog open — is closed
-instead, and reported in `browse_tabs {"op":"list"}` as `evicted`.
+recently used tab in the group is closed instead — never the visible one, never one with a dialog
+open, and since 2026-11-03 also never one holding **unsubmitted input** (a `type`/`setContent`/`paste`
+that hasn't been followed by a real navigation) or an **in-progress download**. The reason for the
+last two is that eviction here is a full tab close, harsher than Chrome's discard: a discard leaves
+the form, our close leaves nothing. If nothing qualifies, the group is allowed one tab over the cap —
+better a page too many than a page you were working on swallowed. Whatever got closed is reported in
+`browse_tabs {"op":"list"}` as `evicted`, and the two protections are marked in the refusal payload
+(`tabs[].draft` / `tabs[].downloading`) because when it's *your* turn to decide what to close, that's
+the only evidence you have.
 
-`npm run multiagent` (46 checks) covers it, M7–M9: auto workspace, the cap and its refusal payload,
-and that one full group does not affect anybody else's.
+**Sound follows the visible tab only.** Every tab lives in one window and z-order decides which one
+the human sees — audio has no z-order, so an agent's background video plays out loud and there is no
+speaker to find. Non-active tabs of an agent group are muted from birth; the tab in front and your own
+tabs are never muted (Chrome leaves those playing too). Muted tabs carry `muted: true` in
+`browse_tabs {"op":"list"}`. Muting is **output gain, not pause**: `currentTime` keeps advancing, so
+the page the agent reads is not secretly a stalled one. Turn the rule off with `AI_BROWSER_BG_MUTE=0`.
+
+**Trusted input reaches the tab you aimed at, not just the visible one.** Chromium *drops* simulated
+input on any document that reports `visibilityState: hidden` — and in a window that was never shown,
+the only page that reports `visible` is the one that got CDP page-focus emulation, which the browser
+normally hands to the front tab alone. The old shape was the worst possible one: the event vanished,
+nothing was clicked, and `ui.act` still answered `{success:true, clicked_via:'cdp-click'}`. So before
+every trusted-input action (`click`/`hover`/`drag`/`wheel`/`type`/`setContent`/`clear`/`press`/`paste`)
+the browser asks that tab "are you visible?", and if it isn't, hands it the same focus emulation it
+already gives the front tab — no z-order change, no window shown, `activeTab` and mute state untouched,
+and nothing is restored afterwards (the emulation is sticky; toggling it would put every page through
+visible→hidden→visible on every action). If a tab still can't receive input, the action is **not
+dispatched** and the receipt says so: `success:false` + `input_blocked:true` + the page's visibility,
+with the escape hatches named (JS path via `ui.evaluate`, or show the window once). Measured 2026-11-03:
+raising the tab (re-adding it on top), `webContents.focus()`, detach+reattach, `setBounds`,
+`setBackgroundThrottling(false)` and `Page.setWebLifecycleState{active}` do **not** deliver input;
+`Emulation.setPageVisibilityOverride` does not exist in Chromium 130. "The active tab is always visible"
+turned out to be false too — under `AI_BROWSER_FOCUS=never` even it reports hidden and input is dropped,
+which is why every trusted-input action pays one short (800ms-capped) probe. `AI_BROWSER_INPUT_FOCUS=0`
+turns off the *emulation* only; honesty about the failure is not switchable.
+
+`npm run multiagent` (80 checks) covers the positive half — M11 clicks and types into a background tab
+in a never-shown window while the control tab and `activeTab` stay put. `npm run input_routing`
+(15 checks, two instances) covers the honest-failure half under `AI_BROWSER_INPUT_FOCUS=0` and
+`AI_BROWSER_FOCUS=never`. Both also pin the rest of it: auto workspace, the cap and its refusal payload,
+that one full group does not affect anybody else's, who gets evicted when a popup needs the space, and
+that a muted tab is still playing.
 
 ---
 
@@ -461,7 +588,9 @@ covers the things an agent genuinely cannot do:
 side, and nothing needs to. It is a conversation between the agent and its user:
 
 1. The agent hits something it cannot do.
-2. It says so in chat, plainly: *"Please scan the QR code in the browser window, then reply 'done'."*
+2. It says so in its own reply, as plain text — *"Please scan the QR code in the browser window, then
+   reply 'done'."* No tool call is involved: there is no `chat` / `message` / `ask_user` tool in this
+   project, and no "spawn a side conversation" feature. Talking to the user is the agent's own job.
 3. It stops and waits for the reply — no retry loops on clicks that cannot work.
 4. After "done" it re-reads with `browse_get_tree` to confirm the new state, then continues.
 
@@ -482,6 +611,14 @@ Two practical consequences for the agent:
 MCP is a thin stdio adapter. Anything MCP can do is reachable directly over JSON-RPC 2.0 at
 `ws://localhost:9223` from any language. Source of truth: the method switch in
 [`src/main/ws_server.js`](src/main/ws_server.js).
+
+Two things to know before you write a client:
+
+- **Connections carrying an `Origin` header are closed with code 1008.** Browsers always send it;
+  Node's `WebSocket` and the `ws` package do not, so a normal script is unaffected. This is a
+  security boundary, not a bug — see the security note above.
+- Method parameters are camelCase (`focusedOnly`, `timeout_ms`). MCP maps the snake_case tool
+  arguments onto them.
 
 You do not have to write a client to do this. The CLI speaks the same protocol:
 
@@ -558,7 +695,7 @@ Error codes follow JSON-RPC: `-32700` parse error, `-32601` unknown method, `-32
 ## How it works
 
 ```
-   agent ── MCP stdio (17 browse_*) ──┐
+   agent ── MCP stdio (18 browse_*) ──┐
    agent ── WS JSON-RPC :9223 (ui.*) ─┤
                                       ▼
  ┌──────────────────────────────────────────────────┐
@@ -602,6 +739,16 @@ Because the events arrive as real keyboard and mouse input,
 Draft.js, ProseMirror, CKEditor, Quill, and plain `<textarea>` all work through the same path without
 per-framework branches.
 
+**Popups.** A site asking for an overlay — `window.open(url, name, 'width=420,height=520,left=120,top=80')`
+(login boxes, payment QR codes, pickers) — gets one: that tab's view is placed at exactly the rectangle it
+requested, on top of its parent, instead of filling the window. The geometry is read from the third argument,
+which this project used to discard on both entry points (the handler destructured `url`, the page-world shim
+named its parameter `_features` and never used it), so every 420×520 login box grew into a full-size tab and
+laid itself out for 1280px. Only size-bearing features count, exactly as in Chrome: `noopener` / `_blank` are
+not sizes and still open an ordinary tab — the suite runs that negative control in the same pass. Shrinking
+the window re-clamps the overlay; growing it does not enlarge the overlay back. `ui.list_tabs` adds a `popup`
+rectangle for those tabs, because clicking or screenshotting them on full-window coordinates misses.
+
 **Where it is thin.** `extractor.cjs` is a heuristic over the DOM, not a clean-room specification: it
 handles ordinary pages well and will mislabel exotic ones. The window runs with hardware acceleration
 off plus three Chromium switches
@@ -633,15 +780,39 @@ node examples/read-page.mjs
 
 ## Troubleshooting
 
-**The page updated but the window still shows the old one.** This used to require clicking tabs
-back and forth, because the only thing that forced the compositor to redraw a `BrowserView` was
-`setActiveTab` doing `removeBrowserView` + `addBrowserView` + `setBounds` — navigation never did it.
-Now every navigation signal triggers it: `did-navigate`, `did-navigate-in-page` (SPA route changes
-fire no load event at all), `did-frame-finish-load` (a canvas editor inside an iframe boots long
-after the top document finished), plus window `show` / `restore` / `focus` — which matters here
-because this window is designed never to steal your focus, so it sits behind your editor for
-minutes at a time. If it still looks stale, `ui.repaint` forces it on demand and returns
-`repaint_count` so you can confirm a repaint actually happened.
+**The page updated but the window still shows the old one.** A tab view's surface is only
+re-rasterized when something forces it, so the app asks for a repaint on window `show` / `restore` /
+`focus` — that matters because this window is designed never to steal your focus, so it can sit behind
+your editor for minutes while the agent works. `ui.repaint` forces it on demand and reports
+`repaint_count`, the only externally observable proof that a repaint actually happened.
+
+Two things to know about that knob:
+
+- The default is **soft** (`webContents.invalidate()`): it never touches geometry, so it cannot make
+  the window jump. It is deliberately not stronger. A 1px bounds nudge is the only thing that rebuilds
+  a surface whose *pixels* are wrong, and it costs two relayouts — which is exactly the
+  "grows-then-shrinks, flickers" complaint this app got when that ran on the hot paths
+  (`e2e/layout_ws` G4/G5 now pin navigation and tab-switch to zero repaints by default).
+- **"A login overlay with a different site behind it" is not this class of bug** (root-caused
+  2026-11-02). Every tab's view stays attached to the window, stacked on the *same* bounds, and
+  only z-order decides which one you see — but z-order decides who is *on top*, not that the top
+  one is *opaque*. A page with a transparent root background (a login page designed to live inside
+  an iframe overlay, opened as a top-level document; its own captured frame measured 86.3% of
+  pixels with alpha<255) reveals whichever tab sits directly underneath it. Each tab view is now
+  created as an **opaque surface** (`#FFFFFF`, the same thing a real browser does with a
+  transparent top-level page), so those pixels are filled by that tab itself. `npm run paint` P6
+  pins the invariant: an active tab's frame must not contain a single transparent pixel.
+- If you really are seeing **this tab's own stale pixels** — the DOM reports the new page while
+  the window shows the old one — set `AI_BROWSER_HOT_REPAINT=hard` and take the flicker: it
+  upgrades repaint on navigation-finish, tab switch and window re-show. `disable-back-forward-cache`
+  is not the lever here; bfcache stores the page you navigate *away from*, so it cannot explain a
+  stale frame on a forward navigation, and switching it off costs you the instant back/forward restore.
+
+Separate bug, same "the screen is lying" family: during the few hundred milliseconds between pressing
+Enter and the new document committing, `webContents.getURL()` still returns the **old** page, so the
+address bar used to flash back to it. It now shows the requested URL while `state` is `loading`
+(`list_tabs` reports it as `pending_url`, never as `url` — an agent that read the target in `url`
+would assume it had arrived and scrape the previous page).
 
 **An action reported success but nothing changed.** Two causes worth knowing:
 
@@ -730,6 +901,52 @@ Both paths are switchable: `AI_BROWSER_ERROR_BANNER=0` disables the bar, `AI_BRO
 forces the modal box — the latter blocks the main process, so it is only for staring at a startup
 crash on purpose.
 
+### A site calls it a captcha or "this browser may not be secure"
+
+Risk control does not detect "automation" as a concept; it looks for a browser whose own fields
+disagree. Ours did (measured 2026-11-01 against the same machine's Chrome 156): the UA said
+`Macintosh … Chrome/130`, `navigator.platform` said `Win32`, `sec-ch-ua-platform` said `"Windows"`,
+and WebGL reported a Windows D3D11 adapter. That combination does not read as "a Mac browser", it
+reads as "someone edited this browser" — hence Baidu's slide captcha on almost every search and
+Google's interstitial. So identity is computed by **one** function from the **real** runtime
+(`src/shared/browser_identity.cjs`) and delivered in three layers: UA + UA-CH metadata through CDP,
+Accept-Language as a clean preferred list (no `;q=0.9` — that value also lands in
+`navigator.languages`), and the navigation-time `sec-ch-ua*` headers, which Electron's engine does
+not emit at all on document requests (page-initiated `fetch` does), added at the request egress.
+
+Ask the app instead of guessing:
+
+```bash
+node bin/ai-browser.cjs call ui.server_info   # → identity: {user_agent, chrome_version, platform,
+#   platform_version, brands[], brands_mode, identity_override, navigation_hints_bridge,
+#   override_applied_tabs[]}
+```
+
+**Google sign-in has a second, separate trap** (six-arm measurement, 2026-11-05). Our UA used to be
+a *pure* `Chrome/130.0.0.0` string with `Google Chrome` in the brand list — i.e. we claimed to be
+official Chrome. Google then holds you to Chrome's browser-layer attestation (`window.chrome`'s Gaia
+bindings plus the install state), which an Electron shell cannot produce, and the sign-in page
+answers `/v3/signin/rejected?rrk=46`. The closer you impersonate, the harder the verdict. The UA now
+carries our own product token (`ai-browser/2.5.2` — Edge sends `Edg/`, Vivaldi sends `Vivaldi/`, for
+exactly this reason) and the brand list reports `Chromium` only. We *are* Chromium; that is true. Same
+machine, same account, same email-only submission: the server now continues to the password step.
+`AI_BROWSER_BRANDS=chrome` and `AI_BROWSER_IDENTITY=0` exist only to re-run either arm of that
+comparison — do not ship them. Details and the full table: `docs/SPEC.md`, "Google 登录".
+
+What is still genuinely different, and what to do about it:
+
+- **The engine is 26 majors behind** (`Chrome/130` vs a current `Chrome/156`). Consistent, but an
+  "outdated browser" signal on its own. The only cure is upgrading Electron — a dependency bump, so
+  it is a deliberate release, not a patch.
+- **`window.chrome.loadTimes` / `.csi` are absent** (old Chrome telemetry stubs). Low weight, not
+  yet filled.
+- **`data-ai-id` is written into the live DOM while reading the tree** (70 attributes on Baidu's
+  homepage). It is load-bearing for the CDP selector path, so removing it is a refactor, not a
+  switch — site scripts *can* see it. This is the loudest tell left.
+- **The canvas recorder and the `window.open` shim patch page-visible natives.** Both are now
+  opt-in (`AI_BROWSER_CANVAS_HOOK`, `AI_BROWSER_POPUP_SHIM`), and the `__ai_browser__` bridge is no
+  longer exposed to site pages at all — see the canvas section above.
+
 ### The element is clearly on the page but not in the tree
 
 Before you write a site-specific script, work down this list. The reflex — "pin it with a
@@ -769,7 +986,7 @@ per `ui.get_tree`.
 > measures every `frame-N` it can reach and **prints how many frames it could not** — an
 > unmeasured area inside the denominator is worse than a wrong measurement. Re-measured
 > 2026-10-19: Baidu 100%, CSDN 99% (8 cross-process frames now counted, 2 residual gaps),
-> and the 超星 course page 82% with the 2 remaining gaps named explicitly. The write-up of this
+> and the course page 82% with the 2 remaining gaps named explicitly. The write-up of this
 > class of mistake — a metric that silently excludes the part that matters — is
 > [`docs/POSTMORTEM_FRAME_VISIBILITY.md`](docs/POSTMORTEM_FRAME_VISIBILITY.md).
 
@@ -786,7 +1003,7 @@ not bugs. The full write-up, including why the first measurement of this was wro
 ## Test & dev
 
 ```bash
-npm test             # vitest — 1024 tests across 73 files
+npm test             # vitest — 1462 tests across 104 files
 npm run smoke        # Electron contract layer, offline fixture      — 31 checks
 npm run capabilities # text fields, canvas, page source, network, DOM editing — 54 checks
 npm run richtext     # rich-text editors, nested menus, forms, errors, tags, upload — 117 checks
@@ -804,10 +1021,11 @@ npm run wrapper      # "in the tree but won't click" = matched a container, not 
 npm run paint        # blank-page self-check: verdicts, bounded ladder, no false alarms — 23 checks
 npm run layout       # geometry invariants + "no twitching" (zero extra repaints on nav) — 25 checks
 npm run download     # "clicked download": viewable media must display, the rest must save — 23 checks
-npm run multiagent   # several agents at once: own tab each, no cross-talk, gone tab errors — 46 checks
+npm run multiagent   # several agents at once: own tab each, no cross-talk, eviction + mute + input reaches background tabs — 80 checks
+npm run input_routing # input that cannot be delivered fails honestly (2 instances: INPUT_FOCUS=0 / FOCUS=never) — 15 checks
 npm run background   # window hidden/minimized: every capability still works (headless-like) — 37 checks
 npm run flicker      # frame-level: no frame may render the page shrunk (needs screen recording) — 6 checks
-npm run e2e:all      # 一次跑完上面全部 22 个套件（每个独立端口）+ 可信汇总 — 743 checks
+npm run e2e:all      # 一次跑完 run_all 里全部 29 个套件（每个独立端口）+ 可信汇总
 npm run verify:app   # boot the packaged /Applications app and assert on it — 22 checks
 npm run realsites    # navigate/read/act against a matrix of real sites
 ```
@@ -842,7 +1060,7 @@ to launch with *"another AI Browser instance is already running"*.
 
 **`npm run view`** — the suite for the two things that quietly produce false confidence.
 
-*Viewport.* A `BrowserView` can be fully loaded and still show stale pixels, and the only thing
+*Viewport.* A tab view can be fully loaded and still show stale pixels, and the only thing
 that forced a repaint was switching tabs — which is exactly why "click the tabs a few times" used to
 fix it. It now fires on every navigation signal and on window `show`/`restore`/`focus`. The suite
 proves it from the **cumulative repaint counter**, not from a screenshot: a screenshot needs eyes, a
@@ -959,6 +1177,18 @@ Two limits you should know:
 
 Disable entirely with `AI_BROWSER_CANVAS_HOOK=0`.
 
+**It is off by default.** Wrapping `getContext` is something the page can see — one
+`Function.prototype.toString.call(HTMLCanvasElement.prototype.getContext)` and the site knows its
+canvas API was patched (measured on Baidu, 2026-11-01). The recorder is the loudest automation tell
+this browser carried, and every site paid for it while only canvas apps gained from it. So:
+
+- per tab, on demand: `browse_canvas(operation: "configure", reload: true)` installs it and gives
+  the full history for that page;
+- for a whole origin: `AI_BROWSER_CANVAS_HOOK=example.com,excalidraw.com` (comma-separated,
+  subdomains included);
+- everywhere: `AI_BROWSER_CANVAS_HOOK=1` — what v2.4 and earlier did, and what risk controls
+  noticed.
+
 ### Boundaries worth knowing before you rely on them
 
 - **`node.value` is truncated at 200 characters.** That is *our* limit, not CDP's. When it truncates
@@ -1014,7 +1244,7 @@ the single source for `evaluate` limits, enforced identically on both transports
 |---|---|
 | Agents | Any MCP stdio client; alternatively raw WS from any language |
 | Node | ≥ 18 |
-| OS | **macOS** and **Linux** — developed and tested on these. **Windows: experimental and untested.** It is plain Electron plus CDP, so it ought to build, but no one has run it; expect to debug `npm install` and the window layer yourself. Please report back either way. |
+| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** — all three run. macOS and Windows ship packaged installers; Linux installs from npm (no package yet). The e2e suite is developed on macOS and Linux, and the Windows build has been through a real install/uninstall cycle plus the same e2e suite on Windows 10 x64. CI runs unit tests on macOS only, so a given release is not automatically re-checked on Windows — report what breaks and it gets a real-machine repro. |
 | Page frameworks | React / Vue / Angular / vanilla DOM — element locating is DOM-based, not framework-based |
 | Editors | Rich editors driven through trusted input rather than per-framework code paths |
 | Page types | Static and SPA; dynamic updates observable via the tree, `dom_change` / `state_changed` events |

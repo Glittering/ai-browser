@@ -1,6 +1,6 @@
 {
   "name": "@glittering0717/ai-browser",
-  "version": "2.4.1",
+  "version": "2.8.3",
   "description": "AI-native browser — renders pixels for humans, structured semantic-tree API for agents. No screenshots, no OCR, no coordinate guessing.",
   "main": "src/main/index.js",
   "bin": {
@@ -64,6 +64,8 @@
     "network": "node e2e/network_ws.cjs",
     "value": "node e2e/value_ws.cjs",
     "canvas": "node e2e/canvas_ws.cjs",
+    "appmodel": "node e2e/app_model_ws.cjs",
+    "lifecycle": "node e2e/lifecycle_ws.cjs",
     "focus": "node e2e/focus_ws.cjs",
     "interact": "node e2e/interact_ws.cjs",
     "upload": "node e2e/upload_ws.cjs",
@@ -87,23 +89,27 @@
     "verify:app": "node e2e/shipped_ws.cjs",
     "wrapper": "node e2e/wrapper_ws.cjs",
     "paint": "node e2e/paint_ws.cjs",
+    "shot": "node e2e/shot_ws.cjs",
     "layout": "node e2e/layout_ws.cjs",
     "flicker": "node e2e/flicker_ws.cjs",
     "download": "node e2e/download_ws.cjs",
     "multiagent": "node e2e/multiagent_ws.cjs",
+    "input_routing": "node e2e/input_routing_ws.cjs",
     "background": "node e2e/background_ws.cjs",
     "icon:check": "node scripts/check_icon.cjs",
-    "icons": "env -u ELECTRON_RUN_AS_NODE node_modules/electron/dist/Electron.app/Contents/MacOS/Electron --no-sandbox --disable-gpu scripts/render_icon.cjs",
-    "icon": "node e2e/icon_ws.cjs"
+    "icons": "node scripts/render_icon.cjs",
+    "icon": "node e2e/icon_ws.cjs",
+    "security": "node e2e/security_ws.cjs",
+    "contract": "node e2e/contract_ws.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "electron": "^33.4.11",
+    "electron": "^45.5.0",
     "ws": "^8.0.0"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.0",
-    "electron-winstaller": "^5.4.4",
+    "electron-builder": "^26.18.0",
     "jsdom": "^29.1.1",
     "vitest": "^2.0.0"
   }
