@@ -147,9 +147,12 @@ window.__render = function (p) {
       cell.dataset.id = it.id;
       cell.dataset.act = 'switch';
       cell.title = it.title + (it.url ? '\n' + it.url : '');
+      // 三态：有图 / 抓过但没抓到(暂无预览) / 还没抓(加载中)。
+      // 主进程重推 payload 时会带回已缓存的图，所以这一格不会在刷新时跳回占位符。
+      const ph = it.thumb ? '' : (it.thumb_done ? '暂无预览' : '加载中…');
       cell.innerHTML =
-        '<div class="thumb"><div class="ph">' + (it.thumb ? '' : '加载中…') + '</div>' +
-        (it.thumb ? '<img alt="" src="' + it.thumb + '">' : '') +
+        '<div class="thumb">' +
+        (it.thumb ? '<img alt="" src="' + it.thumb + '">' : '<div class="ph">' + ph + '</div>') +
         (it.active ? '<span class="live">当前</span>' : '') + '</div>' +
         '<div class="cap">' + esc(it.title) + '</div>';
       grid.appendChild(cell);

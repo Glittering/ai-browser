@@ -48,7 +48,14 @@ export function createGroupPanel(deps) {
   let lastPayload = null;   // 视图还在加载时 push 会落空，加载完补一次
   // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
   // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
-  const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null };
+  const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null, reuses: 0 };
+  // 已经抓到的缩略图（tab id → data URL / null=抓不到）。为什么必须有：
+  // 页面标题一变（agent 正在导航时每 2s 都会变），refresh 就会重推一份 payload，
+  // 面板整块重画 —— 没有缓存的话，已经显示好的图会被占位符替换，然后重新抓，
+  // 而重新抓的途中标题可能又变了……用户看到的就是"一直加载中"。
+  // 缓存按 id 存，重推时直接带回去；只在 id 集合变化时才需要新抓。
+  const thumbCache = new Map();
+  let thumbKey = '';
 
   function windowUsable() {
     const win = getWindow();
@@ -108,7 +115,19 @@ export function createGroupPanel(deps) {
       label: meta.label,
       color: meta.color,
       limit: meta.limit,
-      items: items.map((it) => ({ id: it.id, title: it.title, url: it.url, active: it.active })),
+      items: items.map((it) => {
+        const cached = thumbCache.has(it.id) ? thumbCache.get(it.id) : undefined;
+        return {
+          id: it.id,
+          title: it.title,
+          url: it.url,
+          active: it.active,
+          // thumb_done 区分"还没抓"和"抓不到"：前者显示"加载中"，后者"暂无预览"。
+          // 少了这一位，两者都会停在"加载中"，看的人会以为面板卡住了。
+          thumb: cached || null,
+          thumb_done: thumbCache.has(it.id),
+        };
+      }),
     };
   }
 
@@ -143,6 +162,7 @@ export function createGroupPanel(deps) {
       while (queue.length) {
         if (token !== thumbToken) return;
         const it = queue.shift();
+        if (thumbCache.has(it.id)) { thumbStats.reuses++; continue; }
         let url = null;
         thumbStats.requested++;
         try {
@@ -152,6 +172,7 @@ export function createGroupPanel(deps) {
           thumbStats.last_error = String((e && e.message) || e);
         }
         if (url) thumbStats.got++; else thumbStats.failed++;
+        thumbCache.set(it.id, url || null);
         if (token !== thumbToken) return;
         if (!isAlive(view) || !frameAlive(view)) { thumbStats.last_error = 'panel not alive'; continue; }
         // 抓不到也要回一个 null：面板会把"加载中"换成"暂无预览"。
@@ -217,8 +238,12 @@ export function createGroupPanel(deps) {
     cancelHide();
     push(items);
     sig = signatureOf(items);
-    thumbToken++;
-    if (mode === 'grid') loadThumbs(items, thumbToken);
+    const key = mode + '|' + items.map((i) => i.id).join(',');
+    if (key !== thumbKey) {
+      thumbKey = key;
+      thumbToken++;
+      if (mode === 'grid') loadThumbs(items, thumbToken);
+    }
     onState({ open: group, mode });
     return true;
   }
@@ -226,6 +251,10 @@ export function createGroupPanel(deps) {
   function hide(silent) {
     cancelHide();
     thumbToken++;
+    // 收起就丢缓存：页在后台可能已经换过内容，下次打开重抓一遍才是真相。
+    // （重推 payload 时的复用只针对"面板开着期间"的那几秒。）
+    thumbCache.clear();
+    thumbKey = '';
     const was = visible;
     visible = false;
     setShown(false);
@@ -269,7 +298,8 @@ export function createGroupPanel(deps) {
       });
       place(size);
       push(items);
-      if (mode === 'grid') { thumbToken++; loadThumbs(items, thumbToken); }
+      const key = mode + '|' + items.map((i) => i.id).join(',');
+      if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
     } else {
       const bounds = win.getContentBounds();
       const size = groupPanel.panelSize({

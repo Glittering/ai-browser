@@ -18,6 +18,9 @@ function makeHarness() {
   const ipcRenderer = { send: (ch, payload) => sent.push([ch, payload]) };
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously',
+    // 给一个真实 origin：默认 about:blank 是不透明来源，jsdom 在给 <img> 设
+    // data: URL 时会去碰 localStorage 然后抛 SecurityError。
+    url: 'http://localhost/group_panel.html',
     beforeParse(window) {
       window.require = () => ({ ipcRenderer });
     },
@@ -120,5 +123,36 @@ describe('GP-UI 收起', () => {
     const h = makeHarness();
     h.window.__render(payload('list', []));
     expect(h.doc.querySelector('.empty').textContent).toContain('没有页面');
+  });
+});
+
+// 2026-12-01 追加：主进程重推 payload 时会带回已缓存的缩略图，也会带回
+// thumb_done（抓过但没抓到）。这三态如果渲染成一个样子，用户看到的就是
+// "一直加载中" —— 而这恰恰是 agent 正在导航（标题每 2s 变一次）时的常态。
+describe('GP-UI 缩略图三态', () => {
+  it('GPN-10: 带 thumb 的格子直接出图，不出占位符', () => {
+    const h = makeHarness();
+    const list = items();
+    list[0] = { ...list[0], thumb: 'data:image/jpeg;base64,BBBB', thumb_done: true };
+    h.window.__render(payload('grid', list));
+    const cell = h.doc.querySelector('.cell[data-id="2"]');
+    expect(cell.querySelector('img').src).toContain('BBBB');
+    expect(cell.querySelector('.ph')).toBe(null);
+  });
+
+  it('GPN-11: thumb_done 但没有图 → 暂无预览（不许说加载中）', () => {
+    const h = makeHarness();
+    const list = items();
+    list[0] = { ...list[0], thumb: null, thumb_done: true };
+    h.window.__render(payload('grid', list));
+    expect(h.doc.querySelector('.cell[data-id="2"] .ph').textContent).toBe('暂无预览');
+  });
+
+  it('GPN-12: 既没图也没抓过 → 加载中', () => {
+    const h = makeHarness();
+    const list = items();
+    list[0] = { ...list[0], thumb: null, thumb_done: false };
+    h.window.__render(payload('grid', list));
+    expect(h.doc.querySelector('.cell[data-id="2"] .ph').textContent).toContain('加载中');
   });
 });
