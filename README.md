@@ -508,8 +508,10 @@ still cheap — `browse_tabs {"op":"list"}`, find the entry with `group: "human"
 explicitly. Reading does not take it over.
 
 In the tab strip your tabs stay as they were; each agent group collapses into a pill (its colour, name
-and tab count), expands on hover, pins on click, and stays expanded while you are looking at one of its
-tabs. Clicking a tab inside a group only changes what **you** see — it does not change the agent's target.
+and tab count). **Hover** the pill for a vertical list of that group's pages; **click** it for a
+thumbnail grid — one tile per page, so you can see what every page actually shows instead of opening
+them one by one. Clicking anything inside only changes what **you** see — it does not change the
+agent's target.
 
 Each group is capped (8 by default, `AI_BROWSER_TAB_LIMIT`). Opening past the cap is **refused**, not
 "quietly evicted", with the list of tabs you could close:

@@ -1,0 +1,309 @@
+// main/group_panel.js — 标签组浮层的生命周期。
+//
+// 为什么是独立视图而不是标签栏里的一段 DOM：
+// 标签栏视图固定 74px 高（36 标签行 + 38 工具栏），往下弹的内容会被视图自己的
+// 边界裁掉；要让标签栏"长高"就得把页面视图往下推 —— 那正是本项目历史上闪烁/
+// 几何脱节的来源（见 SPEC 渲染三宗罪）。所以浮层单独占一块矩形，压在页面之上，
+// 收起来时 setVisible(false)，全程不碰页面视图的几何。
+//
+// 三种状态：
+//   list  —— 悬停 pill：竖着列出这一组的页面（标题完整，不靠 tooltip 猜）
+//   grid  —— 点击 pill：缩略图宫格，一眼看到每页长什么样，点谁切谁
+//   hidden
+//
+// 放在主进程的理由：缩略图要用 webContents.capturePage()，那是主进程才有的东西。
+// 几何/开关这类判据全部走 shared/group_panel.cjs（纯函数，可单测），这里只做边。
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createView, attach, detach, raise } from './view_layer.js';
+import groupPanel from '../shared/group_panel.cjs';
+import viewLiveness from '../shared/view_liveness.cjs';
+
+const { isAlive, frameAlive } = viewLiveness;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// 鼠标离开面板后等一小会儿再收。不加这段，从 pill 移到面板、或从面板移回 pill
+// 时中间那一瞬的 mouseleave 会把面板闪掉（两个视图之间的过界必然产生一次 leave）。
+const LEAVE_GRACE_MS = 220;
+
+/**
+ * @param {object} deps
+ *   getWindow()      -> BrowserWindow
+ *   getPageManager() -> PageManager
+ *   onState(state)   -> 通知标签栏（门铃：哪个组的面板开着）
+ */
+export function createGroupPanel(deps) {
+  const getWindow = deps.getWindow;
+  const getPageManager = deps.getPageManager;
+  const onState = deps.onState || (() => {});
+
+  let view = null;
+  let visible = false;
+  let group = null;
+  let mode = 'list';
+  let anchorLeft = 0;
+  let sig = '';
+  let hideTimer = null;
+  let thumbToken = 0;
+  let lastPayload = null;   // 视图还在加载时 push 会落空，加载完补一次
+  // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
+  // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
+  const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null };
+
+  function windowUsable() {
+    const win = getWindow();
+    return win && !win.isDestroyed() ? win : null;
+  }
+
+  function ensureView() {
+    const win = windowUsable();
+    if (!win) return null;
+    if (isAlive(view) && frameAlive(view)) return view;
+    if (view) { try { detach(win, view); } catch { /* 已销毁 */ } }
+    try {
+      view = createView({
+        webPreferences: { contextIsolation: false, nodeIntegration: true },
+      });
+      // 不透明底色：面板的边缘在加载瞬间若露出页面，会闪一下白。
+      try { view.setBackgroundColor('#202021'); } catch { /* 老内核没有这个方法 */ }
+      attach(win, view);
+      view.webContents.loadFile(path.join(__dirname, '../renderer/group_panel.html'));
+      // 第一次打开时视图还在加载，push() 必然落空 —— 加载完补一次，
+      // 否则用户看到的是一个"空的深色方块"，且要等下一次内容变化才会有东西。
+      view.webContents.on('did-finish-load', () => {
+        if (visible && lastPayload) execRender(lastPayload);
+      });
+      view.webContents.on('render-process-gone', () => {
+        // 面板崩了就安静地放弃这一块，下次打开重建。不需要自愈循环：
+        // 它是按需出现的装饰视图，不是承载页面内容的那个。
+        try { detach(win, view); } catch { /* 已销毁 */ }
+        view = null;
+        visible = false;
+        onState({ open: null, mode: 'list' });
+      });
+      return view;
+    } catch {
+      view = null;
+      return null;
+    }
+  }
+
+  function setShown(on) {
+    if (!view) return;
+    try {
+      if (typeof view.setVisible === 'function') view.setVisible(on);
+      // 双保险：万一本版 Electron 的 setVisible 只是"不画"但仍在收鼠标事件，
+      // 一块隐形的面板会把下面页面的点击全吃掉 —— 那是很难查的那种 bug。
+      // 收起来时顺手把矩形清零，下次打开一定会先 setBounds，不会残留。
+      if (!on) view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    } catch { /* 视图正在销毁 */ }
+  }
+
+  function payload(items) {
+    const tabs = (getPageManager() && getPageManager().listTabs()) || [];
+    const meta = groupPanel.groupMeta(tabs, group);
+    return {
+      mode,
+      cols: mode === 'grid' ? groupPanel.GRID_COLS : 1,
+      label: meta.label,
+      color: meta.color,
+      limit: meta.limit,
+      items: items.map((it) => ({ id: it.id, title: it.title, url: it.url, active: it.active })),
+    };
+  }
+
+  function signatureOf(items) {
+    return group + '|' + mode + '|' + items.map((i) => i.id + ':' + (i.active ? 1 : 0) + ':' + i.title).join(',');
+  }
+
+  function execRender(data) {
+    if (!isAlive(view) || !frameAlive(view)) return;
+    try {
+      view.webContents.executeJavaScript(
+        'window.__render && window.__render(' + JSON.stringify(data) + ')'
+      ).catch(() => {});
+    } catch { /* 页面还没加载完：did-finish-load 会补 */ }
+  }
+
+  function push(items) {
+    lastPayload = payload(items);
+    execRender(lastPayload);
+  }
+
+  /**
+   * 缩略图逐张补。2 路并发：8 张全并发会让主进程和 GPU 同时忙一阵，而这是
+   * "人正在看"的交互；全串行又在"全是没画过的后台页"时要等 8×1.2s。
+   * 2 路是这两者之间的折中，图还是一张张出现（谁先抓到先给谁）。
+   */
+  async function loadThumbs(items, token) {
+    const pm = getPageManager();
+    if (!pm || typeof pm.thumb !== 'function') return;
+    const queue = items.slice();
+    const worker = async () => {
+      while (queue.length) {
+        if (token !== thumbToken) return;
+        const it = queue.shift();
+        let url = null;
+        thumbStats.requested++;
+        try {
+          url = await pm.thumb(it.id, { width: groupPanel.THUMB_CAPTURE_W, timeoutMs: 1200 });
+        } catch (e) {
+          url = null;
+          thumbStats.last_error = String((e && e.message) || e);
+        }
+        if (url) thumbStats.got++; else thumbStats.failed++;
+        if (token !== thumbToken) return;
+        if (!isAlive(view) || !frameAlive(view)) { thumbStats.last_error = 'panel not alive'; continue; }
+        // 抓不到也要回一个 null：面板会把"加载中"换成"暂无预览"。
+        // 静默跳过的话，那一格会永远停在"加载中"，看的人以为卡住了。
+        try {
+          view.webContents.executeJavaScript(
+            'window.__thumb && window.__thumb(' + it.id + ',' + JSON.stringify(url || null) + ')'
+          ).then(() => { thumbStats.pushed++; })
+            .catch((e) => { thumbStats.last_error = 'exec: ' + String((e && e.message) || e); });
+        } catch (e) {
+          thumbStats.last_error = 'exec-sync: ' + String((e && e.message) || e);
+        }
+      }
+    };
+    await Promise.all([worker(), worker()]);
+  }
+
+  function place(size) {
+    if (!view) return;
+    try { view.setBounds({ x: size.x, y: size.y, width: size.width, height: size.height }); }
+    catch { /* 视图正在销毁 */ }
+    const win = windowUsable();
+    // 置顶：页面被 setActive 提上来时会盖住面板，每次摆位置都顺手提一次。
+    if (win) { try { raise(win, view); } catch { /* 已销毁 */ } }
+  }
+
+  /** 打开（或按 resolveAction 的结论收起/忽略）。返回最终是否可见。 */
+  function show(req) {
+    const r = req || {};
+    const action = groupPanel.resolveAction(
+      { visible, group, mode },
+      { group: r.group, mode: r.mode }
+    );
+    if (action === 'ignore') return visible;
+    if (action === 'hide') { hide(); return false; }
+
+    const win = windowUsable();
+    const pm = getPageManager();
+    if (!win || !pm) return false;
+
+    const tabs = pm.listTabs();
+    const items = groupPanel.itemsForGroup(tabs, r.group);
+    if (!items.length) { hide(); return false; }
+
+    group = r.group;
+    mode = r.mode === 'grid' ? 'grid' : 'list';
+    if (typeof r.anchorLeft === 'number') anchorLeft = r.anchorLeft;
+
+    const v = ensureView();
+    if (!v) return false;
+
+    const bounds = win.getContentBounds();
+    const size = groupPanel.panelSize({
+      mode,
+      count: items.length,
+      anchorLeft,
+      windowWidth: bounds.width,
+      windowHeight: bounds.height,
+    });
+    place(size);
+    setShown(true);
+    visible = true;
+    cancelHide();
+    push(items);
+    sig = signatureOf(items);
+    thumbToken++;
+    if (mode === 'grid') loadThumbs(items, thumbToken);
+    onState({ open: group, mode });
+    return true;
+  }
+
+  function hide(silent) {
+    cancelHide();
+    thumbToken++;
+    const was = visible;
+    visible = false;
+    setShown(false);
+    if (was && silent !== true) onState({ open: null, mode: 'list' });
+  }
+
+  function cancelHide() {
+    if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+  }
+
+  /** 鼠标离开面板：给一小段宽限，期间 enter() 可以取消。 */
+  function scheduleHide() {
+    if (!visible) return;
+    cancelHide();
+    hideTimer = setTimeout(() => { hideTimer = null; hide(); }, LEAVE_GRACE_MS);
+  }
+
+  /**
+   * 定时对齐（跟标签栏那 2s 刷新同一条链）。做三件事：
+   *   1. 组没了 / 页全关了 → 收起；
+   *   2. 内容变了（新开了一页、标题变了、换了活跃页）→ 重推一份；
+   *   3. 重新置顶 —— 有页面被 setActive 提上来时它会盖住面板。
+   */
+  function refresh() {
+    if (!visible) return;
+    const win = windowUsable();
+    const pm = getPageManager();
+    if (!win || !pm) { hide(); return; }
+    const items = groupPanel.itemsForGroup(pm.listTabs(), group);
+    if (!items.length) { hide(); return; }
+    const next = signatureOf(items);
+    if (next !== sig) {
+      sig = next;
+      const bounds = win.getContentBounds();
+      const size = groupPanel.panelSize({
+        mode,
+        count: items.length,
+        anchorLeft,
+        windowWidth: bounds.width,
+        windowHeight: bounds.height,
+      });
+      place(size);
+      push(items);
+      if (mode === 'grid') { thumbToken++; loadThumbs(items, thumbToken); }
+    } else {
+      const bounds = win.getContentBounds();
+      const size = groupPanel.panelSize({
+        mode,
+        count: items.length,
+        anchorLeft,
+        windowWidth: bounds.width,
+        windowHeight: bounds.height,
+      });
+      place(size);
+    }
+  }
+
+  function destroy() {
+    cancelHide();
+    thumbToken++;
+    const win = windowUsable();
+    if (view && win) { try { detach(win, view); } catch { /* 已销毁 */ } }
+    view = null;
+    visible = false;
+  }
+
+  return {
+    show,
+    hide,
+    refresh,
+    scheduleHide,
+    cancelHide,
+    destroy,
+    isVisible: () => visible,
+    state: () => {
+      let bounds = null;
+      try { bounds = view && view.getBounds ? view.getBounds() : null; } catch { bounds = null; }
+      return { open: visible ? group : null, mode: visible ? mode : 'list', bounds, thumbs: { ...thumbStats } };
+    },
+  };
+}

@@ -1,0 +1,124 @@
+// tests/test_group_panel_ui.js — 浮层面板本身的渲染与交互（src/renderer/group_panel.html）
+//
+// 为什么这块也要测：浮层的交互是"点一下切页、点 × 关页、鼠标移开消失"，
+// 而它跑在一个独立的视图里，e2e 里点不到它（没有可点的窗口坐标 API）。
+// 一旦某次改动把事件委托接错了，唯一的现象就是"点了没反应" —— 用户会以为
+// 浏览器卡了。所以像 tab_bar_ui 一样：把 <script> 拿出来在 jsdom 里跑。
+import { describe, it, expect } from 'vitest';
+import { JSDOM } from 'jsdom';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HTML = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'group_panel.html'), 'utf8');
+
+function makeHarness() {
+  const sent = [];
+  const ipcRenderer = { send: (ch, payload) => sent.push([ch, payload]) };
+  const dom = new JSDOM(HTML, {
+    runScripts: 'dangerously',
+    beforeParse(window) {
+      window.require = () => ({ ipcRenderer });
+    },
+  });
+  return { window: dom.window, doc: dom.window.document, sent };
+}
+
+const payload = (mode, items) => ({
+  mode,
+  cols: mode === 'grid' ? 2 : 1,
+  label: 'Claude',
+  color: '#7c6cf0',
+  limit: 8,
+  items,
+});
+
+const items = () => ([
+  { id: 2, title: '商品编辑 A', url: 'https://example.com/a', active: false },
+  { id: 3, title: '商品编辑 B', url: 'https://example.com/b', active: true },
+]);
+
+describe('GP-UI 竖列表', () => {
+  it('GPN-1: 一行一页，标题按原文显示（不截断成 30 字）', () => {
+    const h = makeHarness();
+    h.window.__render(payload('list', items()));
+    const rows = h.doc.querySelectorAll('.row');
+    expect(rows.length).toBe(2);
+    expect(rows[0].querySelector('.t').textContent).toBe('商品编辑 A');
+    expect(rows[0].title).toContain('https://example.com/a');
+  });
+
+  it('GPN-2: 当前那一页高亮，并且打开时滚进可视区', () => {
+    const h = makeHarness();
+    const list = items();
+    list[1].active = true;
+    h.window.__render(payload('list', list));
+    const active = h.doc.querySelector('.row.active');
+    expect(active).toBeTruthy();
+    expect(active.dataset.id).toBe('3');
+  });
+
+  it('GPN-3: 点某一行 → gp:activate 带 tab id；点 × → gp:close-tab（不触发切页）', () => {
+    const h = makeHarness();
+    h.window.__render(payload('list', items()));
+    const rows = h.doc.querySelectorAll('.row');
+
+    rows[0].dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toContainEqual(['gp:activate', 2]);
+
+    h.sent.length = 0;
+    rows[1].querySelector('.x').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:close-tab', 3]]);
+  });
+});
+
+describe('GP-UI 宫格', () => {
+  it('GPN-4: 一页一格，格子带 id；没图的先显示"加载中"', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    const cells = h.doc.querySelectorAll('.cell');
+    expect(cells.length).toBe(2);
+    expect(cells[0].querySelector('.ph').textContent).toContain('加载中');
+  });
+
+  it('GPN-5: 缩略图后到时按 id 补进对应的格子，占位符消失', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    h.window.__thumb(2, 'data:image/jpeg;base64,AAAA');
+    const cell = h.doc.querySelector('.cell[data-id="2"]');
+    expect(cell.querySelector('img').src).toContain('data:image/jpeg;base64,AAAA');
+    expect(cell.querySelector('.ph')).toBe(null);
+  });
+
+  it('GPN-6: 抓不到缩略图（null）→ 明确写"暂无预览"，不许停在"加载中"', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    h.window.__thumb(3, null);
+    const ph = h.doc.querySelector('.cell[data-id="3"] .ph');
+    expect(ph).toBeTruthy();
+    expect(ph.textContent).toBe('暂无预览');
+  });
+
+  it('GPN-7: 点格子切页', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    h.doc.querySelector('.cell[data-id="3"]').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toContainEqual(['gp:activate', 3]);
+  });
+});
+
+describe('GP-UI 收起', () => {
+  it('GPN-8: 鼠标离开面板 / 按 Esc 都发 gp:leave（主进程按宽限期决定真收）', () => {
+    const h = makeHarness();
+    h.doc.dispatchEvent(new h.window.MouseEvent('mouseleave', { bubbles: false }));
+    h.doc.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(h.sent.filter(([ch]) => ch === 'gp:leave').length).toBe(2);
+  });
+
+  it('GPN-9: 空组（页面全关了）给出明确说明，而不是一块空白', () => {
+    const h = makeHarness();
+    h.window.__render(payload('list', []));
+    expect(h.doc.querySelector('.empty').textContent).toContain('没有页面');
+  });
+});

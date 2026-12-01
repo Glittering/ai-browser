@@ -9,6 +9,9 @@ import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import { startWSServer } from './ws_server.js';
 import { PageManager } from './page_manager.js';
+// 标签组浮层（悬停竖列表 / 点击缩略图宫格）。视图按需创建，不占启动开销；
+// 几何与开关判据在 shared/group_panel.cjs（纯函数），这里只接线。
+import { createGroupPanel } from './group_panel.js';
 import { config } from '../shared/config.js';
 import mediaDoc from '../shared/media_doc.cjs';
 import { parseWatchdogTargets, isWatchdogEnabled } from '../shared/watchdog.js';
@@ -285,6 +288,9 @@ function ensureTabBarAlive(force = false) {
 // 否则横幅会被页面盖住（或反过来压住页面最后一行）。
 function layoutWithBanner() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  // 几何变了，浮层贴的位置就失效了（它按 pill 当时的 left 定位）。
+  // 与其让它挂在错误的坐标上，不如收起 —— 鼠标还在 pill 上，重新悬停就出来了。
+  try { if (groupPanel) groupPanel.hide(); } catch (_) { /* 面板正在销毁 */ }
   let b;
   try { b = mainWindow.getContentBounds(); } catch { return; }
   // ⚠️ 不能裸写 tabBarView.webContents.isDestroyed()：webContents 在 close/destroy
@@ -551,6 +557,7 @@ const WATCHDOG_FAIL_LIMIT = 5;   // relaunch after this many consecutive failure
 let mainWindow = null;
 let wsServer = null;
 let tabBarView = null;
+let groupPanel = null;
 let pageManager = null;
 let tabRefreshInterval = null;
 let navStateInterval = null;
@@ -742,6 +749,22 @@ function createWindow() {
   // 否则"页面上这一帧的问题"和"这条路的问题"永远分不开。
   pageManager.renderPath = { gpu: !gpuDisabled, reason: gpuPref === 'off' ? 'env' : (gpuDisabled ? 'fallback' : 'default') };
   pageManager._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
+  // 标签组浮层。挂在 pageManager 之后：它的"开/关"要读 listTabs，"宫格"要抓缩略图。
+  groupPanel = createGroupPanel({
+    getWindow: () => mainWindow,
+    getPageManager: () => pageManager,
+    // 状态回推给标签栏 —— pill 的高亮必须跟着**真实**状态走
+    // （Esc、鼠标移出、组被回收都会改它，标签栏自己是猜不到这些的）。
+    onState: () => pushPanelState(),
+  });
+  // 调试口（ui.panel_debug）。浮层挂在悬停上，e2e 没法"把鼠标移过去" ——
+  // 没有这个口就永远只能靠人手点，等于这块 UI 没有自动化验证。
+  // 它不是 MCP 工具，agent 的工具表里看不到它。
+  pageManager._panelHooks = {
+    open: (req) => groupPanel.show(req || {}),
+    hide: () => groupPanel.hide(),
+    state: () => groupPanel.state(),
+  };
 
   // 从这里起才有 pageManager，心跳开始带标签数（第一条在 pageManager 就绪后立刻写）。
   startRuntimeHeartbeat();
@@ -787,10 +810,38 @@ function createWindow() {
     refreshTabBar();
   });
   ipcMain.on('tab:activate', (_e, tabId) => {
+    // 人从标签条上直接点了某一页：浮层该收了。不收的话它会在下一次 refresh
+    // 里被重新置顶，压在刚切过去的页面上面 —— 看起来像"点了没反应"。
+    if (groupPanel) groupPanel.hide();
     pageManager.setActive(tabId);
     refreshTabBar();
   });
   ipcMain.handle('tab:list', () => pageManager.listTabs());
+
+  // === 标签组浮层 ===
+  // 标签栏只说"哪一组、什么形态、贴在哪"，开不开由 groupPanel 自己按
+  // resolveAction 判（悬停同组不重置形态、点击同一形态是收起）。判据在
+  // shared/group_panel.cjs 里，单测钉住 —— 别在这里再写一份。
+  ipcMain.on('group:panel', (_e, req) => {
+    if (!groupPanel) return;
+    groupPanel.show(req || {});
+  });
+  // 标签栏报「鼠标离开 pill」：延时收起，不是立刻 —— 面板自己的 enter 能取消。
+  // 这样"pill → 面板""pill A → pill B"两路都不会闪。
+  ipcMain.on('group:panel-hide', () => { if (groupPanel) groupPanel.scheduleHide(); });
+  // 面板自己的进出：离开时给一段宽限期，期间 enter 能取消。
+  ipcMain.on('gp:enter', () => { if (groupPanel) groupPanel.cancelHide(); });
+  ipcMain.on('gp:leave', () => { if (groupPanel) groupPanel.scheduleHide(); });
+  ipcMain.on('gp:activate', (_e, tabId) => {
+    if (groupPanel) groupPanel.hide();
+    pageManager.setActive(tabId);
+    refreshTabBar();
+  });
+  ipcMain.on('gp:close-tab', (_e, tabId) => {
+    pageManager.closeTab(tabId);
+    refreshTabBar();
+    if (groupPanel) groupPanel.refresh();
+  });
 
   // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，
   // 它没有别的通道能告诉主进程"把我收起来"。
@@ -920,6 +971,9 @@ function createWindow() {
   mainWindow.on('show', repaintActive);
   mainWindow.on('restore', repaintActive);
   mainWindow.on('focus', repaintActive);
+  // 窗口失去焦点（人切去别的 app）：浮层是"临时看一眼"的东西，留着只会挡住
+  // 回来时的页面。它不影响 agent —— agent 从不让这个浮层打开。
+  mainWindow.on('blur', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} });
 
   // === 几何变化 → 必须让 surface 重新栅格化 ===
   //
@@ -1239,6 +1293,23 @@ function refreshTabBar() {
   } finally {
     flightEnd(flight);
   }
+  // 浮层跟着同一条链对齐：组被回收要收起，新开一页要补进列表，被页面视图
+  // 盖住了要重新置顶。它自己不会知道这些。
+  try { if (groupPanel) groupPanel.refresh(); } catch (_) { /* 面板正在销毁 */ }
+}
+
+/**
+ * 把浮层的真实状态推给标签栏（哪个组的 pill 该亮）。
+ * 面板关掉时也要推 —— 否则会出现"面板没了、pill 还亮着"。
+ */
+function pushPanelState() {
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list' };
+  try {
+    tabBarView.webContents.executeJavaScript(
+      'window.__panelState && window.__panelState(' + JSON.stringify(s) + ')'
+    ).catch(() => {});
+  } catch (_) { /* 视图正在销毁 */ }
 }
 
 // === 地址栏 / 前进 / 后退 / 刷新 / 停止 ===
@@ -1586,6 +1657,10 @@ function _finishCleanup() {
   }
   // Close PageManager first — it rejects pending IPC requests and tears down
   // views cleanly. Otherwise pending requests hang the WS server close.
+  if (groupPanel) {
+    try { groupPanel.destroy(); } catch { /* 视图可能已随窗口销毁 */ }
+    groupPanel = null;
+  }
   if (pageManager) {
     try { pageManager.close(); } catch (e) { console.error('[index] pageManager.close error:', e.message); }
     pageManager = null;

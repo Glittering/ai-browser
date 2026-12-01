@@ -2200,6 +2200,52 @@ class PageManager {
     };
   }
 
+  /**
+   * 缩略图：给标签组浮层（宫格）用的低分辨率快照，返回 data URL 或 null。
+   *
+   * 为什么不复用 screenshot()：那条路是"给 agent 的证明"—— 多档回落、密码框探测、
+   * 5s 预算、元数据摘要。人只是想一眼看到每页长什么样，把那一整套跑一遍纯属浪费，
+   * 而且 5s 的预算会让宫格里的图一张张慢慢冒出来。这一档只做一件事：拿视图的
+   * 合成表面，缩到 460 宽，JPEG 交出去。
+   *
+   * 拿不到就是 null（从没画过的页确实没有帧），由浮层显示占位符 —— 绝不把空图
+   * 当成"这页是白的"（同 _shotFromSurface 的判据）。
+   */
+  async thumb(tabId, opts = {}) {
+    const view = this._getView(tabId);
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    const timeoutMs = Math.max(100, Math.min(3000, Number(opts.timeoutMs) || 1200));
+    const width = Math.max(80, Math.min(1200, Number(opts.width) || 460));
+    const quality = Math.max(30, Math.min(90, Number(opts.quality) || 62));
+    const flight = flightBegin('native:capturePage', { tab: tabId, why: 'thumb' });
+    let img = null;
+    try {
+      // 后台页（从来没被顶上来的）第一发是空图 —— 这一发本身会把它踢着画一帧，
+      // 但那一帧不是立刻就有：实测隔 80ms 再发还是空，150ms 才稳定拿得到。
+      // 3 次尝试 + 150ms 间隔是量出来的，不是拍的；再短就退化成"一半格子是空的"。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 150));
+        try { img = await withDeadline(wc.capturePage(), timeoutMs, 'thumb'); }
+        catch (_) { img = null; }
+        if (img && typeof img.isEmpty === 'function' && img.isEmpty()) img = null;
+        if (img) break;
+      }
+    } finally {
+      flightEnd(flight);
+    }
+    if (!img) return null;
+    try {
+      let out = img;
+      const size = typeof img.getSize === 'function' ? img.getSize() : null;
+      if (size && size.width > width) out = img.resize({ width });
+      const buf = out.toJPEG(quality);
+      return buf && buf.length ? 'data:image/jpeg;base64,' + buf.toString('base64') : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // surface 档：capturePage() 把视图已经合成好的那一帧拷一份就走 —— 不发 CDP
   // 命令、不要求页面重新配合出一帧，所以"主线程被页面脚本占死"这一类页面照样截得到。
   //

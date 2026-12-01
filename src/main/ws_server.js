@@ -55,14 +55,14 @@ const serverStartedAt = Math.floor(Date.now() / 1000);
 const TABLESS_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.server_info', 'ui.errors',
   'ui.window', 'ui.window_bounds', 'ui.window_shown', 'ui.quit',
-  'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug',
+  'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug', 'ui.panel_debug',
 ]);
 // 这些方法本来就在"管理标签页"，不能先替调用方开一个工作页再执行。
 const TAB_OWN_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.set_active_tab',
   'ui.server_info', 'ui.errors', 'ui.window', 'ui.window_bounds',
   'ui.window_shown', 'ui.quit', 'ui.subscribe', 'ui.unsubscribe', 'ui.hello',
-  'ui.groups_debug',
+  'ui.groups_debug', 'ui.panel_debug',
 ]);
 
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
@@ -853,6 +853,39 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 ),
               },
             });
+            break;
+          }
+          // 标签组浮层的调试口（人看的那块 UI，不进 MCP 工具表）。
+          // 存在的理由只有一个：浮层挂在悬停上，e2e / 排查没法"把鼠标移过去"，
+          // 没有这个口就只能靠人手点，等于永远没有自动化验证。
+          case 'ui.panel_debug': {
+            const hooks = pageManager._panelHooks;
+            if (!hooks) {
+              send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'panel not available' } });
+              break;
+            }
+            const action = String(params.action || 'state');
+            if (action === 'open') {
+              const opened = hooks.open({
+                group: params.group,
+                mode: params.mode === 'grid' ? 'grid' : 'list',
+                anchorLeft: Number(params.anchor_left) || 8,
+              });
+              send({ jsonrpc: '2.0', id, result: { ok: true, opened: !!opened, state: hooks.state() } });
+            } else if (action === 'thumb') {
+              // 缩略图单发：宫格里的图是异步补的，抓不到时只有"占位符"这一个
+              // 外部现象，分不清是"这一页没画过"还是"这条路坏了"。这个口
+              // 把每一发的真实结果（字节数 / 空）暴露出来。
+              pageManager.thumb(Number(params.tab), { width: Number(params.width) || 460, timeoutMs: 2000 })
+                .then((url) => send({ jsonrpc: '2.0', id, result: { ok: !!url, bytes: url ? url.length : 0 } }))
+                .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String(e && e.message || e) } }));
+              break;
+            } else if (action === 'close') {
+              hooks.hide();
+              send({ jsonrpc: '2.0', id, result: { ok: true, state: hooks.state() } });
+            } else {
+              send({ jsonrpc: '2.0', id, result: { ok: true, state: hooks.state() } });
+            }
             break;
           }
           // === Subscribe/unsubscribe (with response) ===

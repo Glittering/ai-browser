@@ -180,3 +180,67 @@ describe('tab bar 在非 Electron 环境下的降级', () => {
     await expect(window.renderTabs()).resolves.toBeUndefined();
   });
 });
+
+// ── 标签组浮层（2026-12-01）──────────────────────────────────────────────
+// 组不再就地横向摊开，改成"悬停出竖列表 / 点击出缩略图宫格"。这里锁三件事：
+//   TB-7 悬停要**延迟**发请求（过路鼠标不能一碰就弹面板，面板会盖住工具栏）
+//   TB-8 点击 pill 要的是宫格形态，且标签条自己不开整组
+//   TB-9 主进程回推的真实状态要能改 pill 的高亮（否则"面板关了 pill 还亮着"）
+const grouped = () => ([
+  { id: 1, title: 'my page', url: 'https://example.com', active: true, group: 'human' },
+  { id: 2, title: 'a1', url: 'https://example.com/a1', active: false, group: 'agent:a', group_label: 'Claude', group_color: '#7c6cf0' },
+  { id: 3, title: 'a2', url: 'https://example.com/a2', active: false, group: 'agent:a', group_label: 'Claude', group_color: '#7c6cf0' },
+]);
+
+const panelMsgs = (sent) => sent.filter(([ch]) => ch === 'group:panel').map(([, p]) => p);
+
+describe('标签组浮层（jsdom）', () => {
+  it('TB-7: 悬停 pill 延迟后请求竖列表；立刻移开则不请求', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+
+    pill.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    expect(panelMsgs(sent), '还没到点就发了请求 —— 过路鼠标会闪面板').toEqual([]);
+
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent)).toEqual([{ group: 'agent:a', mode: 'list', anchorLeft: 0 }]);
+
+    // 另一个到半路就移开的鼠标：不该再发
+    sent.length = 0;
+    pill.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    pill.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent)).toEqual([]);
+  });
+
+  it('TB-8: 点击 pill 请求宫格，且标签条不摊开整组（只多"当前那一页"）', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+
+    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(panelMsgs(sent)).toEqual([{ group: 'agent:a', mode: 'grid', anchorLeft: 0 }]);
+    // 人的页 + pill，一共两个元素；agent 的两页不摊在标签条上
+    expect(doc.querySelectorAll('#tabs > *').length).toBe(2);
+  });
+
+  it('TB-9: 主进程回推状态 → pill 高亮跟真实状态走', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc } = h;
+    await window.renderTabs();
+    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+
+    window.__panelState({ open: 'agent:a', mode: 'grid' });
+    await flush();
+    await window.renderTabs();
+    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(true);
+
+    window.__panelState({ open: null, mode: 'list' });
+    await flush();
+    await window.renderTabs();
+    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+  });
+});

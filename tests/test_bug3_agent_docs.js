@@ -165,3 +165,22 @@ describe('所有 agent 文档必须声明 MCP 是必配项（不分客户端）'
     }
   });
 });
+
+// 2026-12-01：标签组的交互从"悬停横向摊开 / 点击钉住"换成了
+// "悬停竖列表 / 点击缩略图宫格"。文档里那两句旧描述如果留着，
+// 用户会照着去找一个已经不存在的"钉住"。
+describe('标签组交互的文档描述（2026-12-01 换过模型）', () => {
+  it('DOC-GRP-1: 双语 README 都写清 悬停=竖列表 / 点击=缩略图宫格', () => {
+    const en = read('README.md');
+    expect(en, '英文 README 没提悬停列表').toMatch(/Hover\*\* the pill for a vertical list/);
+    expect(en, '英文 README 没提缩略图宫格').toMatch(/thumbnail grid/);
+    const cn = read('README-CN.md');
+    expect(cn, '中文 README 没提悬停竖列表').toMatch(/悬停\*\* pill 竖着列出/);
+    expect(cn, '中文 README 没提缩略图宫格').toMatch(/缩略图宫格/);
+  });
+
+  it('DOC-GRP-2: 不许再写"点击钉住 / pins on click"', () => {
+    expect(read('README.md')).not.toMatch(/pins on click|expands on hover/);
+    expect(read('README-CN.md')).not.toMatch(/点击钉住|悬停展开/);
+  });
+});

@@ -1,9 +1,17 @@
 // renderer/tab_bar_layout.js — 标签栏的分组布局（纯函数，无 DOM）。
 //
-// 为什么单独一个文件：把"哪些标签页属于哪个组、哪个组展开着、展开后长什么样"
-// 从 DOM 里抽出来，才能在 vitest 里钉住行为（tests/test_tab_bar_layout.js）。
-// 靠人肉把鼠标移上去验证一个折叠交互，等于没验证 —— 它挂了也只会在某个没人
-// 注意的下午被发现。
+// 为什么单独一个文件：把"哪些标签页属于哪个组、面板开着没有、开着的是哪一组、
+// 标签条上要画成什么样"从 DOM 里抽出来，才能在 vitest 里钉住行为
+// （tests/test_tab_bar_layout.js）。靠人肉把鼠标移上去验证一个折叠交互，
+// 等于没验证 —— 它挂了也只会在某个没人注意的下午被发现。
+//
+// 2026-12-01 换过一次模型：组不再"就地横向摊开"，而是悬停出一个**竖向浮层**
+// （list）/ 点击出缩略图宫格（grid）。原因有两条，都是实测出来的：
+//   1. 摊开是横向的。一组 8 页就能把标签条挤满，别的组和人的页被推到滚动区外，
+//      等于"想看点别的先得把某个 agent 的 8 页滚过去"。
+//   2. 摊开只给标题。标题一样的两页（同一个商品的两个编辑页、同一系列的连载）
+//      在标签条上永远分不出来 —— 这正是用户说的"挨个盲目找"。
+// 所以标签条上永远只有 pill（+ 当前正在看的那一页），其余在浮层里看。
 //
 // 两种加载方式：<script src> 挂到 window.TabBarLayout（标签栏），
 // require() 拿到同一份对象（单测）。逻辑只有一处。
@@ -14,71 +22,64 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const HUMAN = 'human';
 
-  /** 初始状态。用数组而不是 Set：状态要能比较、能打印、能断言。 */
+  /** 初始状态：没有面板开着。 */
   function empty() {
-    return { expanded: [], pinned: [] };
+    return { open: null, mode: 'list' };
   }
 
   function norm(s) {
     s = s || {};
-    return { expanded: new Set(s.expanded || []), pinned: new Set(s.pinned || []) };
+    return {
+      open: s.open || null,
+      mode: s.mode === 'grid' ? 'grid' : 'list',
+    };
   }
 
   function dump(s) {
-    return { expanded: Array.from(s.expanded).sort(), pinned: Array.from(s.pinned).sort() };
+    return { open: s.open, mode: s.mode };
   }
 
-  /** 鼠标悬停到某个组：展开它。人的组没有可展开的东西。 */
+  /**
+   * 鼠标悬停到某个组：开竖向列表。
+   * 已经开着同一个组就不动 —— 否则在 pill 上挪一下鼠标（会重复触发 hover）
+   * 就把刚点开的宫格打回列表，人还没看清图就没了。
+   */
   function hover(state, group) {
     const s = norm(state);
-    if (group && group !== HUMAN) s.expanded.add(group);
-    return dump(s);
+    if (!group || group === HUMAN) return dump(s);
+    if (s.open === group) return dump(s);
+    return { open: group, mode: 'list' };
   }
 
-  /** 点击 pill：钉住（鼠标移开也不收起） / 取消钉住。 */
-  function toggle(state, group) {
+  /** 点击 pill：开宫格；已经开着同一个组的宫格就收起（点击是开关）。 */
+  function grid(state, group) {
     const s = norm(state);
     if (!group || group === HUMAN) return dump(s);
-    if (s.pinned.has(group)) {
-      s.pinned.delete(group);
-      s.expanded.delete(group);
-    } else {
-      s.pinned.add(group);
-      s.expanded.add(group);
-    }
-    return dump(s);
+    if (s.open === group && s.mode === 'grid') return empty();
+    return { open: group, mode: 'grid' };
+  }
+
+  /** 收起。 */
+  function close() {
+    return empty();
   }
 
   /**
-   * 鼠标离开标签条：收起没被钉住的组 —— 但**正在看的那一组不收起**。
-   * 否则人切到某个 agent 的页面后，鼠标一移开那一页就从标签条上消失了，
-   * 只能对着地址栏猜"这是谁的页面"。
-   */
-  function leave(state, activeGroup) {
-    const s = norm(state);
-    for (const g of Array.from(s.expanded)) {
-      if (s.pinned.has(g) || g === activeGroup) continue;
-      s.expanded.delete(g);
-    }
-    return dump(s);
-  }
-
-  /**
-   * 渲染清单：把标签页数组摊平成"先人的页、再每个组一个 pill（展开时后面跟它的页）"。
+   * 渲染清单。
    *
-   * 返回 { items, state, activeGroup }：
-   *   items: {type:'tab'|'group', ...} 顺序即标签条上的顺序
-   *   state: 归一化后的展开/钉住状态（"正在看的那一组"会被强制展开）
+   * 标签条上只有两种东西：
+   *   - 人的标签页（平铺）
+   *   - 每个 agent 组一个 pill；**如果这个组里正有被看的那一页**，pill 后面跟
+   *     那**一页**（不是整组），否则人看不出自己正在看谁家的页面、看的是哪一页。
+   *
+   * 返回 { items, state, activeGroup }。
    */
   function build(tabs, state) {
     const s = norm(state);
     const list0 = Array.isArray(tabs) ? tabs : [];
     const active = list0.find((t) => t.active);
     const activeGroup = active ? (active.group || HUMAN) : null;
-    // 正在看的那一页所在的组必须展开，理由见 leave()。
-    if (activeGroup && activeGroup !== HUMAN) s.expanded.add(activeGroup);
 
-    // 按组归拢，组的顺序 = 每组第一页出现的顺序（人的页在它自己的位置上）。
     const order = [];
     const byGroup = new Map();
     for (const t of list0) {
@@ -98,7 +99,6 @@
         continue;
       }
       const head = list[0];
-      const open = s.expanded.has(g);
       items.push({
         type: 'group',
         id: g,
@@ -106,30 +106,36 @@
         count: list.length,
         limit: head.group_limit || null,
         color: head.group_color || null,
-        open: open,
+        open: s.open === g,
+        mode: s.open === g ? s.mode : 'list',
       });
-      if (open) {
-        for (const tab of list) {
-          items.push({ type: 'tab', tab: tab, inGroup: true, color: head.group_color || null });
-        }
+      // 只把"正在看的那一页"露在外面：整组摊开会把标签条挤满，而那正是这次
+      // 要解决的问题；一页则刚好回答"我在看哪一页"。
+      if (g === activeGroup && active && active.id !== undefined) {
+        items.push({ type: 'tab', tab: active, inGroup: true, color: head.group_color || null });
       }
     }
     return { items: items, state: dump(s), activeGroup: activeGroup };
   }
 
-  /** 结构签名：只有它变了才重建 DOM（每 1.5s 重画会把滚动位置冲掉）。 */
+  /**
+   * 结构签名：只有它变了才重建 DOM（每 1.5s 重画会把滚动位置冲掉）。
+   * 活跃页也要算进去 —— 换页会改变 pill 后面挂着的是哪一页。
+   */
   function signature(tabs, state) {
     const list = Array.isArray(tabs) ? tabs : [];
-    const exp = state && state.expanded ? Array.from(state.expanded).slice().sort().join(',') : '';
-    return list.map((t) => t.id + ':' + (t.group || HUMAN)).join(',') + '#' + exp;
+    const s = norm(state);
+    const active = list.find((t) => t.active);
+    return list.map((t) => t.id + ':' + (t.group || HUMAN)).join(',') +
+      '#' + (s.open || '') + ':' + s.mode + ':' + (active ? active.id : '');
   }
 
   return {
     HUMAN: HUMAN,
     empty: empty,
     hover: hover,
-    toggle: toggle,
-    leave: leave,
+    grid: grid,
+    close: close,
     build: build,
     signature: signature,
   };
