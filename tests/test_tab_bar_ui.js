@@ -296,3 +296,80 @@ describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
     expect(sent.filter(([ch]) => ch === 'group:panel-hide')).toEqual([]);
   });
 });
+
+// 2026-12-01 用户报「点击组打开了就关不掉，只能开不能关」。
+// 两个成因：
+//   1. 从宫格移回 pill 的途中，浮层的 mouseleave 已经把面板收了 —— 手到 pill 时
+//      它是关着的，再点只能重新打开（跨视图这一路原本没有任何"撤销收起"的信号）；
+//   2. 点关闭之后鼠标还停在 pill 上，手一抖在 pill 内部跨到另一个 span 就触发
+//      mouseover → 120ms 后自己又弹回来。
+describe('点击 pill 是开关，不是"只能开"（2026-12-01）', () => {
+  it('TB-13: 点一下开宫格、再点一下关；关掉后鼠标在 pill 上晃不再自己弹开', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+
+    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await flush(); await flush();
+    expect(panelMsgs(sent).pop()).toMatchObject({ mode: 'grid' });
+    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(true);
+
+    // 再点一次 = 关（主进程按"同组同形态"判成开关；标签栏这边立刻取消高亮）
+    doc.querySelector('#tabs .group-pill').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await flush(); await flush();
+    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+
+    // 关掉之后在同一个 pill 上再晃：不许再自动弹（suppressHover）
+    sent.length = 0;
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent), '关掉之后又被悬停弹回来了').toEqual([]);
+  });
+
+  it('TB-14: 鼠标回到标签条要发"先别收"（从宫格移回 pill 的必经之路）', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    sent.length = 0;
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    expect(sent.filter(([ch]) => ch === 'gp:enter').length).toBe(1);
+  });
+
+  it('TB-15: 离开 pill 之后，抑制解除 —— 下次悬停照常开', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+
+    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));   // 开
+    await flush();
+    doc.querySelector('#tabs .group-pill').dispatchEvent(new window.MouseEvent('click', { bubbles: true })); // 关
+    await flush();
+
+    // 真的移走
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
+    sent.length = 0;
+    // 再回来
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent).pop(), '移走再回来应该照常开').toMatchObject({ mode: 'list' });
+  });
+});
+
+// 浮层开着时，鼠标可能先挪到标签条空白处（那里撤销了"收起"），再从空白处
+// 直接下到页面 —— 这条路只有标签条自己的 mouseleave 看得见。
+describe('离开标签条要收起（2026-12-01）', () => {
+  it('TB-16: tabs 的 mouseleave 发 group:panel-hide', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    sent.length = 0;
+    doc.getElementById('tabs').dispatchEvent(new window.MouseEvent('mouseleave', { bubbles: false }));
+    expect(sent).toContainEqual(['group:panel-hide', undefined]);
+  });
+});

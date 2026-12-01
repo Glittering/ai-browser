@@ -325,6 +325,8 @@ async function renderTabs() {
 const HOVER_OPEN_MS = 120;
 let hoverTimer = null;
 let hoverGroup = null;
+// 刚被"点击关掉"的组：同一个 pill 上不再自动弹，离开 pill 后恢复。
+let suppressHover = null;
 
 function cancelHover() {
   if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
@@ -346,6 +348,10 @@ tabsEl.addEventListener('click', function (e) {
     // 拿到的是 0 —— 浮层会贴到窗口最左边，看起来像"跳了一下"。
     const anchor = pillLeft(pill);
     layoutState = TabBarLayout.grid(layoutState, g);
+    // 刚被点击关掉：在鼠标离开这个 pill 之前，不要再让悬停把它弹回来。
+    // 不加这条，关掉之后手稍一抖（在 pill 内部跨到另一个 span 也会触发
+    // mouseover）→ 120ms 后自己又开回来，用起来就是"关不掉"。
+    suppressHover = layoutState.open ? null : g;
     renderTabs();
     send('group:panel', { group: g, mode: 'grid', anchorLeft: anchor });
     return;
@@ -370,6 +376,8 @@ tabsEl.addEventListener('mouseover', function (e) {
     // 尤其不能在这里补一发 mode:'grid' —— 主进程把"同组同形态"判成开关，
     // 于是一次悬停就把人刚点开的宫格关掉（2026-12-01 的"点一下闪一下"）。
     if (layoutState.open === g) return;
+    // 刚刚被点击关掉：这一轮悬停不许再弹（见 click 里 suppressHover 的说明）。
+    if (suppressHover === g) return;
     const anchor = pillLeft(pill);
     layoutState = TabBarLayout.hover(layoutState, g);
     renderTabs();
@@ -392,7 +400,30 @@ tabsEl.addEventListener('mouseout', function (e) {
   const to = e.relatedTarget;
   if (to && pill.contains && pill.contains(to)) return;
   if (hoverGroup === pill.dataset.group) hoverGroup = null;
+  if (suppressHover === pill.dataset.group) suppressHover = null;
   cancelHover();
+  send('group:panel-hide');
+});
+
+// 鼠标进入标签条：告诉主进程"先别收"。
+//
+// 为什么需要这一条（2026-12-01 用户报"点击组关不掉"）：浮层在鼠标离开它之后
+// 会给一段宽限再收起，那段宽限原本只认"进了浮层"（gp:enter）。可是从宫格移回
+// pill 根本不经过浮层 —— 手到 pill 时浮层已经被收掉了，于是"点一下"只能重新
+// 打开，永远关不掉。而标签栏这边是知道鼠标回来了的，直接撤销那次收起即可。
+// 顺带也覆盖"pill A → pill B"的换组路径。
+let lastKeepAt = 0;
+tabsEl.addEventListener('mouseover', function () {
+  const now = Date.now();
+  if (now - lastKeepAt < 80) return;      // 同一次移动里不要连发
+  lastKeepAt = now;
+  send('gp:enter');
+});
+
+// 鼠标离开整条标签条 = 去找页面了，浮层该收。
+// 光靠 pill 的 mouseout 不够：浮层开着时用户可能先挪到标签条空白处（那里已经
+// 撤销了收起），再从空白处直接下到页面 —— 这条路一个事件都没有，浮层会一直挂着。
+tabsEl.addEventListener('mouseleave', function () {
   send('group:panel-hide');
 });
 
