@@ -244,3 +244,55 @@ describe('标签组浮层（jsdom）', () => {
     expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
   });
 });
+
+// 2026-12-01 现场：「悬停可以，点击只在松开时闪一下缩略图，没法正常显示」。
+// 两个成因叠在一起，缺一个都不会有这个现象：
+//   1. 点击时 layoutState 变了，而 layoutState 当时算在"结构签名"里 → 重建 DOM
+//      → 鼠标底下那个 pill 节点被替换 → 浏览器补发 mouseout/mouseover；
+//   2. 补发的 mouseover 让悬停计时器再发一次 mode:'grid'，而主进程把
+//      "同组同形态"判成开关 → 刚画出来的宫格被自己关掉。
+// 所以这里钉死两条：点击不换节点；浮层开着时悬停不再发请求。
+describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
+  it('TB-10: 点击 pill 后 DOM 节点原样保留（不重建）', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+
+    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await flush();                        // renderTabs 是异步的，等它跑完
+    await flush();
+
+    const after = doc.querySelector('#tabs .group-pill');
+    expect(after, 'pill 被重建了 —— 鼠标底下那个节点一换，就会补发 mouseout/mouseover').toBe(pill);
+    expect(after.classList.contains('open'), 'pill 的高亮没有走增量更新').toBe(true);
+  });
+
+  it('TB-11: 浮层已经开着时，悬停不再发任何请求（发了就会被判成开关）', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    window.__panelState({ open: 'agent:a', mode: 'grid' });
+    await flush();
+    await window.renderTabs();
+
+    sent.length = 0;
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent), '开着的浮层被悬停重新请求了一次 → 主进程会把它当成收起').toEqual([]);
+  });
+
+  it('TB-12: 已经被从文档里摘掉的 pill 发来的 mouseout 不算"移走"', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pill = doc.querySelector('#tabs .group-pill');
+    const parent = pill.parentNode;
+    parent.removeChild(pill);             // 模拟重建：旧节点脱离文档
+
+    // 浏览器会给"鼠标正停在上面、但刚被移除"的节点补发一次 mouseout
+    pill.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: null }));
+    expect(sent.filter(([ch]) => ch === 'group:panel-hide')).toEqual([]);
+  });
+});

@@ -872,6 +872,11 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 anchorLeft: Number(params.anchor_left) || 8,
               });
               send({ jsonrpc: '2.0', id, result: { ok: true, opened: !!opened, state: hooks.state() } });
+            } else if (action === 'rects') {
+              Promise.resolve(hooks.rects ? hooks.rects() : { ok: false, error: 'no rects hook' })
+                .then((r) => send({ jsonrpc: '2.0', id, result: { ok: true, ...r } }))
+                .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String((e && e.message) || e) } }));
+              break;
             } else if (action === 'thumb') {
               // 缩略图单发：宫格里的图是异步补的，抓不到时只有"占位符"这一个
               // 外部现象，分不清是"这一页没画过"还是"这条路坏了"。这个口

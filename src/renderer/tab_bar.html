@@ -272,7 +272,7 @@ async function renderTabs() {
     const view = TabBarLayout.build(tabs, layoutState);
     layoutState = view.state;
 
-    const sig = TabBarLayout.signature(tabs, view.state) + '#' + view.activeGroup;
+    const sig = TabBarLayout.signature(tabs) + '#' + view.activeGroup;
     if (sig !== lastSig) {
       // 结构变了（增/删 tab、分组变化、浮层状态变化）：重建 DOM，但必须保住
       // 横向滚动位置 —— 否则在右端关掉一个标签后视图会跳回最左。
@@ -296,6 +296,13 @@ async function renderTabs() {
         if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
         const tip = tabTooltip(t);
         if (el.title !== tip) el.title = tip;
+      }
+      // 浮层开合也走增量：换 class，不换节点。重建会让浏览器给鼠标底下那个
+      // pill 补发 mouseout，于是"点开宫格"变成"点开又被自己关掉"。
+      for (const item of view.items) {
+        if (item.type !== 'group') continue;
+        const pill = tabsEl.querySelector('.group-pill[data-group="' + item.id + '"]');
+        if (pill) pill.classList.toggle('open', !!item.open);
       }
     }
 
@@ -329,19 +336,18 @@ function pillLeft(el) {
   return Math.round(r.left);
 }
 
-function askPanel(el, group, mode) {
-  send('group:panel', { group: group, mode: mode, anchorLeft: pillLeft(el) });
-}
-
 tabsEl.addEventListener('click', function (e) {
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
   if (pill) {
     const g = pill.dataset.group;
     cancelHover();
     hoverGroup = null;
+    // 先量再重画：重画会替换节点，对已脱离文档的元素调 getBoundingClientRect
+    // 拿到的是 0 —— 浮层会贴到窗口最左边，看起来像"跳了一下"。
+    const anchor = pillLeft(pill);
     layoutState = TabBarLayout.grid(layoutState, g);
     renderTabs();
-    askPanel(pill, g, 'grid');
+    send('group:panel', { group: g, mode: 'grid', anchorLeft: anchor });
     return;
   }
   const el = e.target.closest ? e.target.closest('.tab') : null;
@@ -360,14 +366,14 @@ tabsEl.addEventListener('mouseover', function (e) {
   cancelHover();
   hoverTimer = setTimeout(function () {
     hoverTimer = null;
-    // 这一组已经开着宫格：别把人的宫格打回列表（他要的是看图）
-    if (layoutState.open === g && layoutState.mode === 'grid') {
-      askPanel(pill, g, 'grid');
-      return;
-    }
+    // 这一组已经开着（列表或宫格）：什么都不发。
+    // 尤其不能在这里补一发 mode:'grid' —— 主进程把"同组同形态"判成开关，
+    // 于是一次悬停就把人刚点开的宫格关掉（2026-12-01 的"点一下闪一下"）。
+    if (layoutState.open === g) return;
+    const anchor = pillLeft(pill);
     layoutState = TabBarLayout.hover(layoutState, g);
     renderTabs();
-    askPanel(pill, g, 'list');
+    send('group:panel', { group: g, mode: 'list', anchorLeft: anchor });
   }, HOVER_OPEN_MS);
 });
 
@@ -380,6 +386,9 @@ tabsEl.addEventListener('mouseover', function (e) {
 tabsEl.addEventListener('mouseout', function (e) {
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
   if (!pill) return;
+  // DOM 重建时浏览器会给"刚被移除、但鼠标正停在上面"的节点补发一次 mouseout，
+  // 它的 relatedTarget 是 null，看起来就像"用户把鼠标移走了"。真移走才收起。
+  if (pill.isConnected === false) return;
   const to = e.relatedTarget;
   if (to && pill.contains && pill.contains(to)) return;
   if (hoverGroup === pill.dataset.group) hoverGroup = null;

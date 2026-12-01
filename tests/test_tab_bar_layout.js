@@ -96,17 +96,18 @@ describe('TBL 悬停 / 点击 / 收起', () => {
 });
 
 describe('TBL 结构签名', () => {
-  it('TBL-10 标签 / 归属 / 浮层状态 / 活跃页任何一项变化都会换签名', () => {
+  it('TBL-10 标签 / 归属 / 活跃页变化会换签名；浮层开合**不会**', () => {
     const tabs = [human(1, { active: true }), agent(2, 'agent:a')];
-    const base = L.signature(tabs, { open: null, mode: 'list' });
-    expect(L.signature(tabs, { open: null, mode: 'list' })).toBe(base);
-    expect(L.signature(tabs, { open: 'agent:a', mode: 'list' })).not.toBe(base);
-    expect(L.signature(tabs, { open: 'agent:a', mode: 'grid' })).not.toBe(base);
-    expect(L.signature([...tabs, agent(3, 'agent:a')], { open: null, mode: 'list' })).not.toBe(base);
+    const base = L.signature(tabs);
+    expect(L.signature([...tabs, agent(3, 'agent:a')])).not.toBe(base);   // 增删页
+    expect(L.signature([{ ...tabs[0] }, { ...tabs[1], group: 'agent:b' }])).not.toBe(base); // 换组
     // 活跃页变了 → 标签条上挂出来的那一页也变，必须重建
     const other = [{ ...tabs[0], active: false }, { ...tabs[1], active: true }];
-    expect(L.signature(other, { open: null, mode: 'list' })).not.toBe(base);
+    expect(L.signature(other)).not.toBe(base);
     // 只是标题变了不算结构变化（标题走轻量更新，重建会把滚动位置冲掉）
-    expect(L.signature([{ ...tabs[0], title: '新标题' }, tabs[1]], { open: null, mode: 'list' })).toBe(base);
+    expect(L.signature([{ ...tabs[0], title: '新标题' }, tabs[1]])).toBe(base);
+    // 浮层开合也不算 —— 算了就会重建 DOM，把鼠标底下那个 pill 换掉，
+    // 于是"点开宫格"变成"点开又被自己关掉"（2026-12-01 的闪烁 bug）。
+    expect(L.signature(tabs, { open: 'agent:a', mode: 'grid' })).toBe(base);
   });
 });

@@ -764,6 +764,24 @@ function createWindow() {
     open: (req) => groupPanel.show(req || {}),
     hide: () => groupPanel.hide(),
     state: () => groupPanel.state(),
+    // 标签栏上每个 pill 的矩形（含屏幕坐标）：悬停/点击都是鼠标事件，
+    // 自动化拿不到这个坐标就只能靠人手点，这块 UI 也就没法自动验证。
+    rects: async () => {
+      if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return { ok: false, error: 'tabbar not alive' };
+      const src = "(function(){var o=[];var ps=document.querySelectorAll('.group-pill');"
+        + "for(var i=0;i<ps.length;i++){var r=ps[i].getBoundingClientRect();"
+        + "o.push({group:ps[i].dataset.group,x:r.left,y:r.top,w:r.width,h:r.height,open:ps[i].classList.contains('open')});}"
+        + "return JSON.stringify(o);})()";
+      let pills = [];
+      try { pills = JSON.parse(await tabBarView.webContents.executeJavaScript(src)); } catch { pills = []; }
+      let c = { x: 0, y: 0 };
+      try { c = mainWindow.getContentBounds(); } catch { /* 窗口正在销毁 */ }
+      return {
+        ok: true,
+        content: c,
+        pills: pills.map((p) => ({ ...p, screen_x: c.x + p.x, screen_y: c.y + p.y })),
+      };
+    },
   };
 
   // 从这里起才有 pageManager，心跳开始带标签数（第一条在 pageManager 就绪后立刻写）。

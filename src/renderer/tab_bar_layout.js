@@ -119,15 +119,21 @@
   }
 
   /**
-   * 结构签名：只有它变了才重建 DOM（每 1.5s 重画会把滚动位置冲掉）。
-   * 活跃页也要算进去 —— 换页会改变 pill 后面挂着的是哪一页。
+   * 结构签名：只有**结构**变了才重建 DOM（每 1.5s 重画会把滚动位置冲掉）。
+   *
+   * 浮层开合（open/mode）**故意不算结构**（2026-12-01 的 bug）：
+   * 算进去的话，点击 pill 打开宫格 = 结构变化 = 重建 DOM = 鼠标底下那个 pill
+   * 节点被换成新的 → 浏览器给被移除的节点补发一次 mouseout → 我们据此请求
+   * 收起 → 宫格刚画出来就没了（用户看到的是"点一下闪一下"）。
+   * 开合状态改成增量更新 class（renderTabs 里那段），DOM 一个节点都不换。
+   *
+   * 活跃页要算：换页会改变 pill 后面挂着的是哪一页。
    */
-  function signature(tabs, state) {
+  function signature(tabs) {
     const list = Array.isArray(tabs) ? tabs : [];
-    const s = norm(state);
     const active = list.find((t) => t.active);
     return list.map((t) => t.id + ':' + (t.group || HUMAN)).join(',') +
-      '#' + (s.open || '') + ':' + s.mode + ':' + (active ? active.id : '');
+      '#' + (active ? active.id : '');
   }
 
   return {
