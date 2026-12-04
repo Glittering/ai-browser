@@ -101,13 +101,15 @@ describe('TBL 无痕组', () => {
   it('TBL-11 无痕组折叠成一个 pill，和 agent 组一样可以悬停/点击', () => {
     const priv = {
       id: 9, group: 'private:1', group_label: '无痕 1', group_color: '#8f8f96',
-      group_limit: 8, private: true, title: 'p', url: 'https://example.com',
+      private: true, title: 'p', url: 'https://example.com',
     };
     const view = L.build([human(1), priv], L.empty());
     const pill = view.items.find((i) => i.type === 'group');
     expect(pill && pill.id).toBe('private:1');
     expect(pill && pill.label).toBe('无痕 1');
     expect(pill && pill.count).toBe(1);
+    // 无痕组没有"每组上限"：别给一个 8 让人以为最多开 8 页（以前就是这样）
+    expect(pill && pill.limit).toBe(null);
     // 悬停/点击对任何非 human 组都成立（判据里没有"是不是 agent"）
     expect(L.hover(L.empty(), 'private:1').open).toBe('private:1');
     expect(L.grid(L.empty(), 'private:1').mode).toBe('grid');

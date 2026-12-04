@@ -1146,6 +1146,12 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 .then((r) => send({ jsonrpc: '2.0', id, result: { ok: true, ...r } }))
                 .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String((e && e.message) || e) } }));
               break;
+            } else if (action === 'eval') {
+              // 只读探针（见 group_panel.inspect）：用来区分"没抓到图"和"推了但界面没变"。
+              Promise.resolve(hooks.eval ? hooks.eval(String(params.js || '')) : { ok: false, error: 'no eval hook' })
+                .then((r) => send({ jsonrpc: '2.0', id, result: r || { ok: false } }))
+                .catch((e) => send({ jsonrpc: '2.0', id, result: { ok: false, error: String((e && e.message) || e) } }));
+              break;
             } else if (action === 'thumb') {
               // 缩略图单发：宫格里的图是异步补的，抓不到时只有"占位符"这一个
               // 外部现象，分不清是"这一页没画过"还是"这条路坏了"。这个口

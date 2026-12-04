@@ -148,6 +148,14 @@ const WINDOW_OPEN_NAV_WAIT_MS = 2000;
 // 为什么要有这个：2026-11-06 用四种姿势在百度上都没能复现用户报的"经常弹验证码"
 // （深链 4 发、表单键入 3 发、空 profile、真实 profile 各 1 发，全 0）。没有那一发
 // 就没法谈判据 —— 那就让它自己把现场留下，别再猜。
+// https 打不开时值得"降级成 http 再试一次"的**连接层**错误。
+// 不含 DNS（-105 ERR_NAME_NOT_RESOLVED）：域名都解析不出来，换 http 也一样；
+// 更不含证书类（-2xx）：那可能是中间人，停下来比降级安全。
+//   -7 ERR_TIMED_OUT / -100 CONNECTION_CLOSED / -101 CONNECTION_RESET
+//   -102 CONNECTION_REFUSED / -104 CONNECTION_FAILED / -107 SSL_PROTOCOL_ERROR
+//   -109 ADDRESS_UNREACHABLE / -118 CONNECTION_TIMED_OUT
+const HTTP_FALLBACK_CODES = new Set([-7, -100, -101, -102, -104, -107, -109, -118]);
+
 const CAPTCHA_WALL_RE = /wappass\.baidu\.com|antispider|\/captcha|captcha\.|verify\.baidu\.com|\/sorry\/|challenge-platform/i;
 // 我们自己加载的错误页（file://…/renderer/error_page.html?url=…&code=…）。
 // 它只是展示层的临时文档，不该被当成"一个可返回的页面"。
@@ -380,6 +388,9 @@ class PageManager {
     // tabId -> Set<url>：这个 tab 上"刚加载失败过"的地址。返回时要跳过它们，
     // 否则会落回那条打不开的条目 → 重新请求 → 又失败（见 did-fail-load 与 back()）。
     this._failedNav = new Map();
+    // https → http 降级记账：tab → 已经降级过的 https 地址集合。
+    // 只为"一个地址只降一次"，不加这个就会在 http 也失败时反复来回。
+    this._httpFallbackTried = new Map();
     this.networkMonitor = new NetworkMonitor({}, { captureEnabled: NETWORK_CAPTURE_DEFAULT });
     this.canvasMonitor = new CanvasMonitor();
     this._canvasBindings = new Map(); // bindingName -> tabId（hook 回传时据此归 tab）
@@ -957,8 +968,12 @@ class PageManager {
       label: '无痕 ' + seq,
       // 灰色：与组色板里那六个彩色区分开 —— 无痕不是一个"agent"，是一种状态。
       color: '#8f8f96',
-      limit: tabGroup.limitFromEnv(process.env),
-      capped: true,
+      // 无痕组**不受**每组上限约束：那个上限是给 agent 的（防它用"再开一页"回避决定），
+      // 而这是人自己点出来的屋子，人想开几页就开几页。以前这里写了 limit=8 却没真的
+      // 拦（decideOpen 只认 `agent:` 前缀），结果是标签栏/浮层显示"10/8" ——
+      // 一个不存在的配额，看着像 bug，也确实误导（2026-12-05 用户报"9 个以上错乱"）。
+      limit: null,
+      capped: false,
       sessions: new Set(),
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
@@ -5445,6 +5460,27 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    * 不该把整个页面换成错误页。aborted 是页面自己取消的请求（通常是正常的
    * 跳转竞态），也不算失败。
    */
+  /**
+   * 这次失败值不值得"降级成 http 再试一次"。值得就返回要重试的地址（并记账），
+   * 否则返回 null。
+   *
+   * 三条判据缺一不可：https、连接层错误、这个 (tab, 地址) 还没降级过。
+   * 用 `AI_BROWSER_HTTPS_FALLBACK=0` 可以整体关掉（诊断"到底是不是这条路径"时用）。
+   */
+  _httpFallbackUrl(tabId, rawUrl, errorCode) {
+    if (process.env.AI_BROWSER_HTTPS_FALLBACK === '0') return null;
+    const url = String(rawUrl || '');
+    const httpUrl = placeholder.httpFallbackOf(url);
+    if (!httpUrl) return null;
+    if (!HTTP_FALLBACK_CODES.has(Number(errorCode))) return null;
+    let tried = this._httpFallbackTried.get(tabId);
+    if (!tried) { tried = new Set(); this._httpFallbackTried.set(tabId, tried); }
+    if (tried.has(url)) return null;
+    tried.add(url);
+    if (tried.size > 20) tried.delete(tried.values().next().value);
+    return httpUrl;
+  }
+
   _attachLoadFailureHooks(tabId, view) {
     if (!view || !view.webContents || view.webContents.isDestroyed()) return;
     if (!this._failureHooked) this._failureHooked = new WeakSet();
@@ -5455,6 +5491,32 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       if (!isMainFrame) return;
       // -3 = ERR_ABORTED：页面自己取消的请求，通常是导航竞态，不是真的失败。
       if (errorCode === -3) return;
+
+      // https 连不上时先降级成 http 再试一次（同一个 tab，不新开页）。
+      //
+      // 为什么：国内不少政务/行业站点只有 80 端口，而搜索结果的链接是 https ——
+      // Chromium 只会给一个 ERR_CONNECTION_TIMED_OUT，人就卡在错误页（2026-12-05
+      // 用户报的"陕西省专业技术人员继续教育网打不开"：443 没有人听，80 是 200）。
+      // 这与 Chrome 的 HTTPS-First 行为一致：https 连不上 → 回落到 http，并告知。
+      const httpRetry = this._httpFallbackUrl(tabId, validatedURL, errorCode);
+      if (httpRetry) {
+        recordError('https_fallback', {
+          tab: tabId, from: String(validatedURL || ''), to: httpRetry, error_code: errorCode,
+        });
+        this._broadcast('https_fallback', {
+          tab: tabId, from: String(validatedURL || ''), to: httpRetry,
+          error_code: errorCode, error: String(errorDescription || ''),
+        });
+        try {
+          if (typeof this._onHttpsFallback === 'function') {
+            this._onHttpsFallback({ tab: tabId, from: String(validatedURL || ''), to: httpRetry });
+          }
+        } catch (_) { /* 提示失败不影响重试 */ }
+        try {
+          view.webContents.loadURL(httpRetry);
+        } catch (_) { /* 连重试都发不出去：落到下面的错误页 */ }
+        return;
+      }
       // 防重入：错误页自己加载失败时不要无限套娃。
       // 用普通 Set 而不是 WeakSet —— tabId 是整数，WeakSet.add(整数) 会抛
       // "Invalid value used in weak set"，而那行异常会从 Electron 的事件回调里

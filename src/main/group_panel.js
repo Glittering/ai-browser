@@ -46,6 +46,7 @@ export function createGroupPanel(deps) {
   let hideTimer = null;
   let thumbToken = 0;
   let lastPayload = null;   // 视图还在加载时 push 会落空，加载完补一次
+  let lastScrolls = false;  // 这一屏放不下（要滚动）—— 面板上要明说，别让人以为少了页
   // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
   // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
   const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null, reuses: 0 };
@@ -136,6 +137,8 @@ export function createGroupPanel(deps) {
       cols: mode === 'grid' ? groupPanel.GRID_COLS : 1,
       group,
       can_add: canAddIn(group),
+      // 放不下时给一句提示：不然人看到"只有 8 格"会以为另外几页丢了。
+      scrolls: lastScrolls,
       label: meta.label,
       color: meta.color,
       limit: meta.limit,
@@ -257,6 +260,7 @@ export function createGroupPanel(deps) {
       windowHeight: bounds.height,
     });
     place(size);
+    lastScrolls = size.scrolls === true;
     setShown(true);
     visible = true;
     cancelHide();
@@ -321,6 +325,7 @@ export function createGroupPanel(deps) {
         windowHeight: bounds.height,
       });
       place(size);
+      lastScrolls = size.scrolls === true;
       push(items);
       const key = mode + '|' + items.map((i) => i.id).join(',');
       if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
@@ -346,10 +351,29 @@ export function createGroupPanel(deps) {
     visible = false;
   }
 
+  /**
+   * 在浮层自己的渲染进程里跑一段 JS，把结果带回来（**只给 ui.panel_debug 用**）。
+   *
+   * 为什么需要：图抓到了、也 time 到了，可格子还停在"加载中" —— 这种"主进程认为
+   * 推成功、界面却没变"的裂缝，从外面只能看到结果，看不到 `body` 里到底有几个
+   * `.cell`、`__thumb` 有没有找到它。宁可开一个只读的探针，也别靠猜。
+   */
+  function inspect(js) {
+    if (!isAlive(view) || !frameAlive(view)) return Promise.resolve({ ok: false, error: 'panel not alive' });
+    try {
+      return Promise.resolve(view.webContents.executeJavaScript(String(js)))
+        .then((v) => ({ ok: true, value: v }))
+        .catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  }
+
   return {
     show,
     hide,
     refresh,
+    inspect,
     scheduleHide,
     cancelHide,
     destroy,

@@ -1565,32 +1565,35 @@ describe('错误页的返回：历史栈要干净，不是另记一个"上一页
     wc.emit('did-fail-load', null, code, desc, failedUrl, true);
   }
 
+  // 注意：这里故意用 **http** 地址。https 连不上会先降级成 http 重试一次
+  // （2026-12-05 加的，见 PM-HTTP-*），那会把这一组"错误页/历史栈"的用例带偏；
+  // 这一组要验的是错误页自己的行为，所以用一个不会触发降级的地址。
   it('PM-70 失败 → 错误页加载完成后，把失败条目从历史里真的删掉', async () => {
     const { tid, wc } = await tabOnAB();
-    failInto(wc, 'https://dead.example/');
-    expect(wc.historyEntries.some((e) => e.url === 'https://dead.example/'), '先确认它确实进了历史').toBe(true);
+    failInto(wc, 'http://dead.example/');
+    expect(wc.historyEntries.some((e) => e.url === 'http://dead.example/'), '先确认它确实进了历史').toBe(true);
 
     wc.emit('did-finish-load');   // 错误页加载完成 → 触发清理
-    expect(wc.historyEntries.some((e) => e.url === 'https://dead.example/'), '失败条目该被删掉').toBe(false);
-    expect(pm._failedNav.get(tid)?.has('https://dead.example/') || false, '删干净了就不该再进跳过名单').toBe(false);
+    expect(wc.historyEntries.some((e) => e.url === 'http://dead.example/'), '失败条目该被删掉').toBe(false);
+    expect(pm._failedNav.get(tid)?.has('http://dead.example/') || false, '删干净了就不该再进跳过名单').toBe(false);
     expect(wc.historyEntries[wc.historyIndex].url).toContain('error_page.html');
   });
 
   it('PM-71 删不掉时退回"跳过名单"，back() 仍然不会踩回失败地址', async () => {
     const { tid, wc } = await tabOnAB();
-    failInto(wc, 'https://dead.example/');
+    failInto(wc, 'http://dead.example/');
     // 内核不提供 / 调用失败：删除能力不可用时，必须退化成"跳过"
     wc.navigationHistory.removeEntryAtIndex = () => false;
     wc.emit('did-finish-load');
 
-    expect(pm._failedNav.get(tid).has('https://dead.example/'), '删不掉就要记进名单').toBe(true);
+    expect(pm._failedNav.get(tid).has('http://dead.example/'), '删不掉就要记进名单').toBe(true);
     expect(pm.back(tid)).toBe(true);
     expect(wc.url, '跳过失败条目和错误页，落到真正的上一页 b').toBe('https://b.example/');
   });
 
   it('PM-72 back() 一步落到上一个真实页面（失败条目已删 / 错误页被跳过）', async () => {
     const { tid, wc } = await tabOnAB();
-    failInto(wc, 'https://dead.example/');
+    failInto(wc, 'http://dead.example/');
     wc.emit('did-finish-load');
     expect(String(wc.url)).toContain('error_page.html');
 
@@ -1602,7 +1605,7 @@ describe('错误页的返回：历史栈要干净，不是另记一个"上一页
   // 这条钉住"继续返回"必须继续往前退，而不是换个死循环。
   it('PM-73 继续返回要能一路往回退，不许退一步又卡回错误页', async () => {
     const { tid, wc } = await tabOnAB();
-    failInto(wc, 'https://dead.example/');
+    failInto(wc, 'http://dead.example/');
     wc.emit('did-finish-load');
 
     expect(pm.back(tid)).toBe(true);
@@ -2037,5 +2040,75 @@ describe('同组开页（newTabInGroup）', () => {
     const id = pm.newTabInGroup('human', 'https://example.com');
     expect(pm.groupOfTab(id)).toBe('human');
     expect(ensured.length, '人的页不该建池').toBe(0);
+  });
+});
+
+// 2026-12-05 用户报：「百度搜陕西继续教育，点陕西省专业技术人员继续教育网，跳转会乱套，
+// 打不开」。落到日志里的现场是两次 nav_fail：https://jxjy.xidian.edu.cn/ -118
+// ERR_CONNECTION_TIMED_OUT（这个站只有 80 端口，80 是 200）。
+// 所以补一条浏览器该有的行为：https 连不上 → 同 tab 降级 http 再试一次，
+// 且**只降一次**；证书错误不降级（那可能是中间人）。
+describe('https 打不开时降级成 http（2026-12-05）', () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  async function tabOn(url) {
+    const tid = pm.newTab(url);
+    const wc = pm.tabs.get(tid).webContents;
+    wc.emit('did-finish-load');   // 占位页就绪 → 真实导航发出
+    await flush();
+    return { tid, wc };
+  }
+
+  /** 失败的那一发会占住当前条目（同 failInto，但可以指定错误码）。 */
+  function fail(wc, url, code, desc) {
+    wc.historyEntries.push({ url });
+    wc.historyIndex = wc.historyEntries.length - 1;
+    wc.url = url;
+    wc.emit('did-fail-load', null, code, desc, url, true);
+  }
+
+  it('PM-HTTP-1: https 连接超时 → 同 tab 用 http 重试，不落到错误页', async () => {
+    const { tid, wc } = await tabOn('https://only80.example/');
+    fail(wc, 'https://only80.example/', -118, 'ERR_CONNECTION_TIMED_OUT');
+    expect(wc.url, '应当已经在加载 http 版本').toBe('http://only80.example/');
+    expect(String(wc.url)).not.toContain('error_page.html');
+    const tried = pm._httpFallbackTried.get(tid);
+    expect(tried instanceof Set && tried.has('https://only80.example/'), '同一个地址只降一次').toBe(true);
+  });
+
+  it('PM-HTTP-2: 同一个地址只降一次 —— http 也失败时才出错误页', async () => {
+    const { tid, wc } = await tabOn('https://only80.example/');
+    fail(wc, 'https://only80.example/', -118, 'ERR_CONNECTION_TIMED_OUT');
+    expect(wc.url).toBe('http://only80.example/');
+    // http 也打不开：这时才该出错误页，而且不许再回头试 https
+    fail(wc, 'http://only80.example/', -102, 'ERR_CONNECTION_REFUSED');
+    expect(String(wc.url), '第二次失败落到错误页').toContain('error_page.html');
+    expect(pm._failedNav.get(tid).has('http://only80.example/')).toBe(true);
+  });
+
+  it('PM-HTTP-3: 证书错误不降级（中间的证书问题不该被"修好"成明文）', async () => {
+    const { tid, wc } = await tabOn('https://mitm.example/');
+    fail(wc, 'https://mitm.example/', -202, 'ERR_CERT_AUTHORITY_INVALID');
+    expect(String(wc.url)).toContain('error_page.html');
+    expect(pm._httpFallbackTried.get(tid) || null, '证书错误不降级，连记账都不该有').toBe(null);
+  });
+
+  it('PM-HTTP-4: 本来就是 http 的地址失败 → 不降级（没有更低的可降）', async () => {
+    const { wc } = await tabOn('http://dead.example/');
+    fail(wc, 'http://dead.example/', -102, 'ERR_CONNECTION_REFUSED');
+    expect(String(wc.url)).toContain('error_page.html');
+  });
+
+  it('PM-HTTP-5: AI_BROWSER_HTTPS_FALLBACK=0 可以整体关掉（诊断时用）', async () => {
+    const prev = process.env.AI_BROWSER_HTTPS_FALLBACK;
+    process.env.AI_BROWSER_HTTPS_FALLBACK = '0';
+    try {
+      const { wc } = await tabOn('https://only80.example/');
+      fail(wc, 'https://only80.example/', -118, 'ERR_CONNECTION_TIMED_OUT');
+      expect(String(wc.url), '关掉之后就是原来的错误页行为').toContain('error_page.html');
+    } finally {
+      if (prev === undefined) delete process.env.AI_BROWSER_HTTPS_FALLBACK;
+      else process.env.AI_BROWSER_HTTPS_FALLBACK = prev;
+    }
   });
 });

@@ -801,6 +801,8 @@ function createWindow() {
     open: (req) => groupPanel.show(req || {}),
     hide: () => groupPanel.hide(),
     state: () => groupPanel.state(),
+    // 只给 ui.panel_debug 的只读探针：在浮层自己的渲染进程里跑一段 JS。
+    eval: (js) => groupPanel.inspect(js),
     // 标签栏上每个 pill 的矩形（含屏幕坐标）：悬停/点击都是鼠标事件，
     // 自动化拿不到这个坐标就只能靠人手点，这块 UI 也就没法自动验证。
     rects: async () => {
@@ -864,6 +866,12 @@ function createWindow() {
         tabBarView.webContents.send('tabbar:notice', prefix + msg);
       }
     } catch (_) { /* 提示失败不影响主流程 */ }
+  };
+
+  // 站点只有 http 时（https 连不上）：page_manager 已经在同一个 tab 里重试了
+  // http，这里只负责**告诉人一声** —— 地址栏悄悄变 scheme 会让人以为是别的问题。
+  pageManager._onHttpsFallback = (info) => {
+    notifyTabBar('', '该站点不支持 HTTPS，已用 HTTP 打开：' + String((info && info.to) || ''));
   };
 
   // { private: true } = 人点的是「+无痕」。判据与失败回执在
