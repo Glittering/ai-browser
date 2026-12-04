@@ -115,7 +115,24 @@ localStorage、IndexedDB、HTTP 缓存、Service Worker），而一个 `webConte
 - **升级兼容**：公共池的 partition 名是 `persist:ai-browser`，一个字都没改，所以老用户的
   登录态不受影响。
 
-## 6. 边界（务必先读）
+## 6. 无痕组（临时池）
+
+人点标签栏 "+" 右边那个眼镜图标，或 agent 走 `ui.new_tab {"private":true}`，开的是
+**临时池**：`profile` 形如 `~private-1`（前缀 `~` 是唯一判据）。
+
+| 与具名池的差别 | 无痕组 | 具名池 |
+|---|---|---|
+| partition | `incognito@p-…`（**无** `persist:`）→ 内存 session | `persist:ai-browser@p-…` |
+| 退出后 | 消失 | 登录态还在 |
+| 注册表 `profiles.json` | 从不写入 | 记名字与创建时间 |
+| 数量上限 | 8（`AI_BROWSER_MAX_INCOGNITO`），**不占**具名池名额 | 16（`AI_BROWSER_MAX_PROFILES`） |
+| 回收 | 关掉这组最后一页 → 组消失 + session 释放 | 手动 `ui.profile_delete` |
+| `profile_list` | 带 `ephemeral: true` | 不带 |
+
+给 agent 的建议：**要复用登录态就用具名 pool**；无痕组是"这次用完什么都不留"的场景
+（临时看一下、不想让 cookie 落盘）。它同样不是安全边界 —— 同机同用户、同 IP、同 UA。
+
+## 7. 边界（务必先读）
 
 1. 同池不能登两个账号 —— 池就是一份 cookie 罐。
 2. 关页 ≠ 登出 —— 要清空得删池。
@@ -124,7 +141,7 @@ localStorage、IndexedDB、HTTP 缓存、Service Worker），而一个 `webConte
 5. **代价是内存与 fd**：每个池是一份独立的 Chromium 存储分区，约等于多开一个浏览器上下文。
 6. 隔离会让"渲染进程共享"失效：不同池的页不会共用一个 renderer process。
 
-## 7. 排查
+## 8. 排查
 
 ```bash
 # 这个页在哪个池、这个池有几个页

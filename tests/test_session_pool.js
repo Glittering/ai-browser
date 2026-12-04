@@ -183,7 +183,9 @@ describe('删除（AC-API-06/07）', () => {
 
     // 模拟重启：新池从注册表把名字读回来，但还没 ensure 过
     const second = makePool({ userDataDir: dir });
-    expect(second.pool.has('a1')).toBe(false);
+    // 注册表里有名字，但这次还没建过 Session（names() 只列已创建的）
+    expect(second.pool.names()).toEqual([]);
+    expect(second.pool.has('a1'), 'has 认注册表：磁盘上那份登录态还在').toBe(true);
     const r = await second.pool.remove('a1');
     expect(r.profile).toBe('a1');
     expect(r.cookies).toBe(0);
@@ -195,6 +197,64 @@ describe('删除（AC-API-06/07）', () => {
     // 删完再重开：工厂被重新调用（新 Session），而不是沿用旧的那一份
     second.pool.ensure('a1');
     expect(second.created.filter((p) => p === second.pool.partitionOf('a1')).length).toBe(1);
+  });
+});
+
+// 无痕组用的是"临时池"：partition 不带 persist:（Electron 给内存 session），
+// 不进注册表、不排队清目录、不占具名池名额。这几条合起来才是"关掉就没了"。
+describe('临时池（无痕组）', () => {
+  it('partition 不带 persist:，名字带 ~ 是唯一判据', () => {
+    const { pool, created } = makePool();
+    const s = pool.ensure('~private-1');
+    expect(created[0]).not.toMatch(/^persist:/);
+    expect(pool.partitionOf('~private-1')).toBe(created[0]);
+    expect(pool.profileOf(s)).toBe('~private-1');
+  });
+
+  it('不进注册表：重启后列表里没有它', () => {
+    const dir = tmpDir();
+    const first = makePool({ userDataDir: dir });
+    first.pool.ensure('~private-1');
+    first.pool.ensure('a1');
+    const reg = JSON.parse(fs.readFileSync(path.join(dir, 'profiles.json'), 'utf8'));
+    expect(Object.keys(reg.profiles)).toEqual(['a1']);
+    const second = makePool({ userDataDir: dir });
+    expect(second.pool.has('~private-1')).toBe(false);
+    expect(second.pool.has('a1')).toBe(true);
+  });
+
+  it('不占具名池名额，另有独立上限', () => {
+    const { pool } = makePool({ limit: 1 });
+    pool.ensure('a1');                       // 具名池已满（limit=1）
+    expect(() => pool.ensure('a2')).toThrow(/profile limit reached/);
+    // 无痕组照开 —— 它不该被"16 个账号"这种配额挡住
+    expect(pool.ensure('~private-1')).toBeTruthy();
+    expect(pool.ephemeralCount()).toBe(1);
+  });
+
+  it('临时池到自己的上限时明确报错', () => {
+    const { pool } = makePool({ ephemeralLimit: 2 });
+    pool.ensure('~private-1');
+    pool.ensure('~private-2');
+    expect(() => pool.ensure('~private-3')).toThrow(/incognito/);
+  });
+
+  it('删除临时池不排队清磁盘目录（内存 session 没有目录）', async () => {
+    const { pool } = makePool();
+    pool.ensure('~private-1');
+    await pool.remove('~private-1');
+    expect(pool._pendingDelete).toEqual([]);
+    expect(pool.has('~private-1')).toBe(false);
+    expect(pool.ephemeralCount()).toBe(0);
+  });
+
+  it('list 里带 ephemeral 标记，ui 层面才分得清"这个池关掉就没了"', () => {
+    const { pool } = makePool();
+    pool.ensure('~private-1');
+    const row = pool.list().find((r) => r.profile === '~private-1');
+    expect(row && row.ephemeral).toBe(true);
+    const pub = pool.list().find((r) => r.profile === 'public');
+    expect(pub.ephemeral).toBe(undefined);
   });
 });
 

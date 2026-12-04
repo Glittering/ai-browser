@@ -248,6 +248,9 @@ class PageManager {
     // 身份池（由 index.js 注入）。没有它时（单测/非 Electron 环境）所有页
     // 仍然走 config.viewPartition —— 与 2.8.3 完全一致。
     this._pool = null;
+    // 无痕组的分组序号（人每点一次「+无痕」加一）。它只用于标签栏上的编号，
+    // 与 agent 的 _groupSeq 分开：两者混用会让 agent 的编号突然跳几十号。
+    this._privateSeq = 0;
     this._hookedSessions = new Set();
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
@@ -931,6 +934,49 @@ class PageManager {
   }
 
   /**
+   * 开一个**无痕组**：一份独立的 cookie 罐 + 一个独立的组，关掉即清空。
+   *
+   * 与"具名 profile"的区别只有两点，但两点都是本质的：
+   *   1. 身份是**临时**的（名字带 `~`）→ partition 不带 `persist:` → 内存 session，
+   *      退出即消失，磁盘上不留目录。具名池是"下次还要用"，无痕组是"这次用完就没了"。
+   *   2. 它总是**新开一组**，不与任何已有组共用。判据简单到不会错：
+   *      想串味的人不会用无痕，用无痕的人要的就是"干净的一间"。
+   *
+   * 失败（池到顶）时把刚建的组撤掉 —— 否则标签栏上会挂一个 0 页的"无痕 N"。
+   */
+  newPrivateTab(url) {
+    const seq = (this._privateSeq += 1);
+    const profile = profileUtil.ephemeralName(seq);
+    const id = 'private:' + seq;
+    const g = {
+      id,
+      kind: 'private',
+      scope: '',
+      profile,
+      seq,
+      label: '无痕 ' + seq,
+      // 灰色：与组色板里那六个彩色区分开 —— 无痕不是一个"agent"，是一种状态。
+      color: '#8f8f96',
+      limit: tabGroup.limitFromEnv(process.env),
+      capped: true,
+      sessions: new Set(),
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+    };
+    this._groups.set(id, g);
+    try {
+      return this.newTab(url, { group: id, profile });
+    } catch (e) {
+      this._groups.delete(id);
+      try {
+        const p = this._pool && this._pool.remove(profile);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* 池没建起来，没什么可清 */ }
+      throw e;
+    }
+  }
+
+  /**
    * 找一个可以被收养的同身份组：同 scope、**没有活跃连接**、闲置够久。
    * 多个候选时取最近用过的 —— agent 刚用完的那一组最可能还想接着干。
    */
@@ -1230,7 +1276,19 @@ class PageManager {
     // 不会从 "Agent 37" 变成 "Agent 41"（那会让人以为又多了一个 agent）。
     if (!this.tabsInGroup(gid).length) {
       const g = this._groups.get(gid);
-      if (g) this._rememberGroupIdentity(g);
+      if (g) {
+        // 无痕组不进行"身份缓存"：它是一次性的，记住编号只会让下一次的
+        // 「无痕 N」从一个奇怪的数字开始。
+        if (g.kind !== 'private') this._rememberGroupIdentity(g);
+        // 组空了就把那份内存 session 也放掉：否则每开一次「+无痕」都留一个
+        // BrowserContext 在池里，内存只涨不落。
+        if (g.kind === 'private' && g.profile && this._pool) {
+          try {
+            const p = this._pool.remove(g.profile);
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) { /* 释放失败不影响关页 */ }
+        }
+      }
       this._groups.delete(gid);
       this._pruneKeyMap();
     }
@@ -6218,6 +6276,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const live = isAlive(view);
       // 非公共池才报 profile：公共是绝大多数，字段省下来是每次 list 的 token。
       const profile = live ? this.profileOfSession(view.webContents.session) : null;
+      // 无痕组单独标记：agent 和人看到 `private:true` 才知道"关掉它就没了"。
+      const isPrivate = g.kind === 'private';
       const pending = this.pendingNavUrl(id);
       list.push({
         id,
@@ -6228,6 +6288,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         // agent 靠它判断"这一页是不是我的"，人靠它在标签栏归拢。
         group: gid,
         ...(profile && profile !== profileUtil.PUBLIC ? { profile } : {}),
+        ...(isPrivate ? { private: true } : {}),
         group_label: g.label,
         ...(g.color ? { group_color: g.color } : {}),
         ...(g.capped === true && g.limit ? { group_limit: g.limit } : {}),

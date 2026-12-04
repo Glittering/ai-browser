@@ -597,3 +597,36 @@ describe('身份池的 WS 契约', () => {
     expect(removed).toBe(null);
   });
 });
+
+// 无痕组：agent 也可以要一份"用完就没"的身份（browse_tabs 没暴露这个参数，
+// 但裸 WS / CLI 能直接用 ui.new_tab {private:true}）。
+describe('无痕组（ui.new_tab private）', () => {
+  it('W-PRIV-1: private:true 走 newPrivateTab，回执标 private 且带组', async () => {
+    let called = 0;
+    pm.newPrivateTab = () => { called += 1; return 91; };
+    pm.groupOfTab = () => 'private:1';
+    pm.groupMeta = () => ({ id: 'private:1', label: '无痕 1', kind: 'private' });
+    pm.bindSessionTab = () => {};
+    pm.listTabs = () => [{ id: 91, profile: '~private-1', private: true }];
+
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com', private: true });
+    expect(called).toBe(1);
+    expect(r.result.tab).toBe(91);
+    expect(r.result.private).toBe(true);
+    expect(r.result.group_id).toBe('private:1');
+    expect(r.result.group).toBe('无痕 1');
+    expect(r.result.profile).toBe('~private-1');
+  });
+
+  it('W-PRIV-2: 无痕组到顶 → 明确报错，不把失败说成成功', async () => {
+    pm.newPrivateTab = () => {
+      const e = new Error('too many incognito groups (8)');
+      e.code = 'profile_limit';
+      throw e;
+    };
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com', private: true });
+    expect(r.error && r.error.message).toBe('profile_limit');
+    expect(r.error.data && r.error.data.private).toBe(true);
+    expect(r.error.data && /incognito/.test(r.error.data.message)).toBe(true);
+  });
+});

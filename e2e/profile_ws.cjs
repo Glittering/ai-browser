@@ -159,6 +159,21 @@ async function main() {
     }
     return last;
   };
+  // 等页面真的落在 http 上（about:blank 阶段读 cookie 一定是空，会把"隔离成功"
+  // 和"还没加载"混成同一个结果）。
+  const waitHttp = async (tab, timeoutMs = 5000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      const r = await evalIn(tab, 'location.protocol');
+      if (r.value === 'http:') return true;
+      await sleep(150);
+    }
+    return false;
+  };
+  const jarOfReady = async (tab) => {
+    await waitHttp(tab);
+    return cookieOf(tab);
+  };
   const cookieValue = (jar, name) => {
     const m = String(jar).split(/;\s*/).find((kv) => kv.startsWith(name + '='));
     return m ? m.slice(name.length + 1) : '';
@@ -345,6 +360,36 @@ async function main() {
   const esc = resultOf(await c2.c('ui.new_tab', { url: `${H1}/read`, profile: 'public' })) || {};
   check('显式 public 落在公共池', esc.profile === 'public', JSON.stringify(esc.profile));
   c2.ws.close();
+
+  console.log('\n[无痕组：人点「+无痕」/ private:true]');
+  const pv1 = resultOf(await call('ui.new_tab', { url: `${H1}/set?k=pv&v=one`, private: true })) || {};
+  check('回执标 private 且进了独立组', pv1.private === true && /^private:/.test(String(pv1.group_id)),
+    JSON.stringify({ g: pv1.group_id, p: pv1.profile, private: pv1.private }));
+  check('身份是临时池（名字带 ~）', String(pv1.profile || '').charAt(0) === '~', String(pv1.profile));
+  const pv2 = (resultOf(await call('ui.new_tab', { url: `${H1}/read`, private: true })) || {});
+  check('每点一次都是独立的一组一池', pv2.group_id !== pv1.group_id && pv2.profile !== pv1.profile,
+    `${pv1.group_id}/${pv1.profile} vs ${pv2.group_id}/${pv2.profile}`);
+
+  const jarPv1 = await cookieUntil(pv1.tab, 'pv=one');
+  check('无痕组能拿到自己的 cookie', jarPv1.includes('pv=one'), jarPv1 || '(empty)');
+  const jarPv2 = await jarOfReady(pv2.tab);
+  check('另一个无痕组看不到它', !jarPv2.includes('pv=one'), jarPv2 || '(empty)');
+  const jarPub2 = await jarOfReady(tp);
+  check('公共池也看不到它', !jarPub2.includes('pv=one'), jarPub2 || '(empty)');
+
+  const rowsPv = (resultOf(await call('ui.profile_list', {})) || {}).profiles || [];
+  check('profile_list 把临时池标成 ephemeral', rowsPv.some((r) => r.ephemeral === true),
+    JSON.stringify(rowsPv.filter((r) => r.ephemeral).map((r) => r.profile)));
+
+  // 关掉无痕组的最后一页：组从标签栏消失，池被释放（内存不涨、下次点开是新的）
+  await call('ui.close_tab', { tab: pv1.tab });
+  await sleep(500);
+  const tabsAfterPv = await tabs();
+  check('关掉后组从标签栏消失', !tabsAfterPv.some((t) => t.group === pv1.group_id),
+    JSON.stringify(tabsAfterPv.map((t) => t.group)));
+  const rowsAfterPv = (resultOf(await call('ui.profile_list', {})) || {}).profiles || [];
+  check('临时池被释放，不留在池列表里', !rowsAfterPv.some((r) => r.profile === pv1.profile),
+    JSON.stringify(rowsAfterPv.map((r) => r.profile)));
 
   console.log('\n[AC-REG-02 公共池名不变]');
   const rows2 = (resultOf(await call('ui.profile_list', {})) || {}).profiles || [];

@@ -59,6 +59,22 @@ browse_tabs {"op":"new","url":"https://example.com","profile":"shop-a"}
 5. **代价是内存**：每个池都是一份独立的 Chromium 存储与缓存分区，等于多开一个浏览器上下文。
    随手开十几个"试一下"的池，主进程内存会明显上涨。
 
+## 无痕组：人点「+无痕」开的那种
+
+标签栏 "+" 右边那个眼镜图标，每点一次开一间**用完就没**的：
+
+- **一组一池**：自己的 cookie，与公共池、别的无痕组、任何具名池都不相通
+- **不落磁盘**：内存 session（partition 不带 `persist:`），退出即清空，也不写注册表
+- **关掉就回收**：这组最后一页关掉 → 组从标签栏消失、session 一起释放
+- **上限 8 组**（`AI_BROWSER_MAX_INCOGNITO`），到顶在状态栏提示
+
+agent 也能要一份（裸 WS / CLI）：`ui.new_tab {"url":"...","private":true}` —— 回执里
+`private:true`、`profile` 形如 `~private-3`（带 `~` 就是临时池）。**MCP 的 `browse_tabs`
+没有暴露这个参数**：agent 要"自己的账号"应该用具名 profile（可复用、有登录态），
+无痕是给"不想留下任何东西"的场景准备的。
+
+排查：`ui.profile_list` 里带 `ephemeral: true` 的就是无痕组；它们不会出现在重启后的列表里。
+
 ### 排查与清理
 
 ```

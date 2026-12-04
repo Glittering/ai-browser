@@ -658,6 +658,41 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               visibleIsStartup: pageManager.activeTab !== null &&
                 pageManager.activeTab === pageManager.startupTab,
             });
+            // 无痕组：一份内存身份 + 一个独立的组。它不看连接默认身份（要的就是
+            // "跟别的都不相通"），也不进注册表（关掉即清空）。
+            if (params.private === true) {
+              let privTab;
+              try {
+                privTab = pageManager.newPrivateTab(params.url || null);
+              } catch (e) {
+                send({
+                  jsonrpc: '2.0', id,
+                  error: {
+                    code: -32602,
+                    message: String((e && e.code) || 'new_tab_failed'),
+                    data: { reason: String((e && e.code) || 'new_tab_failed'), private: true, message: String((e && e.message) || e) },
+                  },
+                });
+                break;
+              }
+              const pg = typeof pageManager.groupMeta === 'function'
+                ? pageManager.groupMeta(pageManager.groupOfTab(privTab)) : null;
+              if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, privTab);
+              send({
+                jsonrpc: '2.0', id,
+                result: {
+                  tab: privTab,
+                  shown: false,
+                  group: pg ? pg.label : null,
+                  group_id: pg ? pg.id : null,
+                  // 身份从 list_tabs 取（那里已经做过 session 反查）——
+                  // 不必为了一个字段直接伸手进 view.webContents。
+                  profile: ((pageManager.listTabs() || []).find((t) => t.id === privTab) || {}).profile || null,
+                  private: true,
+                },
+              });
+              break;
+            }
             // 身份：显式 params.profile > 连接默认 > public。
             // 这里必须归一化并**明确报错**：非法名字静默退回 public 是最坏的失败形态
             // （agent 以为自己在 acct-1，实际在用人的登录态）。
@@ -888,6 +923,8 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 created_at: row.created_at,
                 tabs: count,
                 cookies,
+                // 临时池（无痕组）：调用方看到它就知道"关掉就没了，别指望重启还在"
+                ...(row.ephemeral ? { ephemeral: true } : {}),
               };
             }));
             send({ jsonrpc: '2.0', id, result: { profiles: rows, limit: pool.limit() } });

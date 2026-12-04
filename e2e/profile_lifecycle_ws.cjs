@@ -184,6 +184,10 @@ async function main() {
     console.log('  (跳过 AC-PERF-02：vmmap 不可用)');
   }
 
+  // 无痕组：临时池不该出现在重启后的列表里（它连注册表都没写过）
+  const pv = await b.call('ui.new_tab', { url: `${BASE}/read`, private: true });
+  check('无痕组建得出来', !!(pv.result && pv.result.private === true), JSON.stringify(pv.result || pv.error));
+
   const q1 = await quitAndTime(b, child);
   check('AC-LIFE-01 退出总耗时 ≤ 5s', q1.ok && q1.ms <= 5000, `${q1.ms}ms exited=${q1.ok}`);
 
@@ -193,17 +197,19 @@ async function main() {
   const rows = ((await b.call('ui.profile_list', {})).result || {}).profiles || [];
   check('重启后 16 个池都还在列表里', rows.filter((r) => r.profile !== 'public').length >= MAX_PROFILES,
     `${rows.length - 1} 个具名池`);
+  check('重启后没有临时池残留（无痕真的没落盘）',
+    !rows.some((r) => String(r.profile).charAt(0) === '~'), JSON.stringify(rows.map((r) => r.profile)));
 
   for (const [name, needle] of [['a1', 's1=one'], ['a2', 's2=two'], ['a3', 's3=three']]) {
     const r = await b.call('ui.new_tab', { url: `${BASE}/read`, profile: name });
     const tab = (r.result || {}).tab;
-    let jar = '';
-    for (let i = 0; i < 20 && !jar.includes(needle.split('=')[0]); i++) {
-      await sleep(250);
-      const c = await b.call('ui.evaluate', { tab, js: 'document.cookie' });
-      jar = (c.result || {}).value || '';
-    }
-    check(`重启后 ${name} 仍是登录态`, jar.includes(needle), jar || '(empty)');
+    // 两个前提都要等到，否则测出来的是"还没加载"而不是"没登录态"：
+    //   1. 页面已经落到 http 上（about:blank 阶段读 cookie 一定是空）
+    //   2. 启动时 16 个分区同时在加载，第一页导航可能慢到几秒
+    await pollEval(b, tab, 'location.protocol', (v) => v === 'http:', 12000);
+    const jar = await pollEval(b, tab, 'document.cookie',
+      (v) => String(v || '').includes(needle.split('=')[0]), 12000);
+    check(`重启后 ${name} 仍是登录态`, String(jar || '').includes(needle), jar || '(empty)');
   }
 
   // AC-LIFE-02 前置：删掉 a2 这个池（先关它的页）

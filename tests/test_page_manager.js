@@ -1930,3 +1930,64 @@ describe('具名身份必须先 ensure', () => {
     expect(pm.tabs.size, '失败时不许留下半成品页').toBe(before);
   });
 });
+
+// 无痕组：人点「+无痕」/ agent 传 private:true 时开的东西。
+// 三个判据缺一不可：**新组**（不与任何已有页共用）、**临时身份**（名字带 ~）、
+// **关掉就释放**（组空了连池一起放，否则内存只涨不落）。
+describe('无痕组（private）', () => {
+  it('PM-PRIV-1: 每点一次都是一组一家：组 id、名字、身份都不重复', () => {
+    const ensured = [];
+    pm.setSessionPool({
+      ensure: (n) => { ensured.push(n); },
+      partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null,
+      remove: () => Promise.resolve({}),
+    });
+    const a = pm.newPrivateTab('https://example.com');
+    const b = pm.newPrivateTab('https://example.com');
+    expect(a).not.toBe(b);
+
+    const ga = pm.groupOfTab(a), gb = pm.groupOfTab(b);
+    expect(ga).toMatch(/^private:/);
+    expect(gb).toMatch(/^private:/);
+    expect(ga).not.toBe(gb);
+    expect(pm.groupMeta(ga).kind).toBe('private');
+    // 身份必须带 ~ 前缀（那是"临时池"的唯一判据，见 shared/profile.cjs）
+    expect(ensured.length).toBe(2);
+    expect(ensured[0].charAt(0)).toBe('~');
+    expect(ensured[0]).not.toBe(ensured[1]);
+    // 组要能被人认出来，但编号不能占用 agent 的 _groupSeq
+    expect(pm.groupMeta(ga).label).toMatch(/无痕/);
+  });
+
+  it('PM-PRIV-2: 关掉组里最后一页 → 组没了，池也释放了', async () => {
+    const removed = [];
+    pm.setSessionPool({
+      ensure: () => {},
+      partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null,
+      remove: (n) => { removed.push(n); return Promise.resolve({}); },
+    });
+    const id = pm.newPrivateTab('https://example.com');
+    const gid = pm.groupOfTab(id);
+    expect(pm._groups.has(gid)).toBe(true);
+
+    pm.closeTab(id);
+    expect(pm._groups.has(gid), '空的无痕组不该留在标签栏').toBe(false);
+    // remove 是 fire-and-forget（关页不能等它对磁盘IO），下一拍才看得到
+    await new Promise((r) => setTimeout(r, 0));
+    expect(removed.some((n) => n.charAt(0) === '~')).toBe(true);
+  });
+
+  it('PM-PRIV-3: 池到顶时把刚建的组撤掉，不留 0 页的空组', () => {
+    pm.setSessionPool({
+      ensure: () => { const e = new Error('too many incognito groups (8)'); e.code = 'profile_limit'; throw e; },
+      partitionOf: () => 'incognito',
+      profileOf: () => null,
+      remove: () => Promise.resolve({}),
+    });
+    const before = pm._groups.size;
+    expect(() => pm.newPrivateTab('https://example.com')).toThrow(/incognito/);
+    expect(pm._groups.size, '失败时不许留下空组').toBe(before);
+  });
+});

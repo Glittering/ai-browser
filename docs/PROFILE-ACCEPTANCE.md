@@ -2,6 +2,7 @@
 
 > 版本：v1（2026-12-04）
 > 范围：P0（隔离 + 共享 + 继承 + 生命周期 + 契约 + 回归）
+> v1.1（2026-12-04）：追加 §14 无痕组（人点「+无痕」/ `ui.new_tab {private:true}`）
 > 不在范围：per-profile 代理、UA/时区差异化、agent 间权限隔离、profile 重命名、MCP 独立工具
 >
 > **验收环境**：源码实例 `AI_BROWSER_PORT=9224`、`AI_BROWSER_USER_DATA=~/.ai-browser-dev`。
@@ -164,3 +165,23 @@
 14. 进程默认 + 显式 public → 逃生门正确。
 15. 进程默认切换 + 重启 agent → 不继承旧身份的组。
 16. 16 个池各 1 页 → 稳定、可操作。
+
+---
+
+## 14. 无痕组（v1.1 追加）
+
+人的入口是标签栏 "+" 右边那个眼镜图标；agent 的入口是 `ui.new_tab {"private":true}`。
+两者落到同一套机制（临时池），所以下面这些判据对两条入口都成立。
+
+| ID | 场景 | 通过标准 |
+|---|---|---|
+| AC-PRIV-01 | 点一次「+无痕」 | 出现灰色 pill「无痕 N」，页在该组里；回执 `private:true`、`profile` 以 `~` 开头 |
+| AC-PRIV-02 | 连点两次 | 两个不同的组、两个不同的临时池；互相读不到 cookie |
+| AC-PRIV-03 | 无痕组写 cookie | 公共池、具名池、别的无痕组都读不到 |
+| AC-PRIV-04 | 临时池的 partition | 不带 `persist:`（内存 session）；不写 `profiles.json` |
+| AC-PRIV-05 | 重启 | 临时池不在 `profile_list` 里（无痕真的没落盘） |
+| AC-PRIV-06 | 关掉这组最后一页 | 组从标签栏消失；临时池从池列表消失（session 被释放） |
+| AC-PRIV-07 | 已开 8 个无痕组再开 | 明确报错并在状态栏提示；不静默无响应 |
+| AC-PRIV-08 | 具名池已满（16）时开无痕组 | **仍然能开**（两条上限互不占名额） |
+| AC-PRIV-09 | 点击判据 | 只有 `private === true` 才开无痕组；缺省 / 假值 / 字符串 `"true"` 一律按普通开页 |
+| AC-PRIV-10 | 失败回执 | 主进程catch后给人提示（`tabbar:notice`），且不抛进 IPC 事件循环 |

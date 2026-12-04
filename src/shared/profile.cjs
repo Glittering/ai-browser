@@ -21,6 +21,15 @@ const { createHash } = require('node:crypto');
 const PUBLIC = 'public';
 const MAX_NAME_CHARS = 32;
 const DEFAULT_LIMIT = 16;
+// 临时池（无痕组）的 base。**故意不带 `persist:`** —— Electron 对不带 persist 的
+// partition 给的是内存 session：退出即消失，磁盘上不留目录。无痕的"无"就靠这一条，
+// 不需要另外写清理逻辑。
+const EPHEMERAL_BASE = 'incognito';
+// 临时池的名字前缀。用 `~` 是刻意的：它在名字里罕见、且 normalizeName 允许，
+// 于是"这个名字是临时的"可以从名字本身判定 —— 池、partition、registry 三处
+// 不会因为传参丢了标志而对不上。
+const EPHEMERAL_PREFIX = '~';
+const MAX_EPHEMERAL = 8;
 const PARTITION_SUFFIX = '@p-';
 
 class ProfileError extends Error {
@@ -125,6 +134,23 @@ function isPublic(name) {
   return !name || name === PUBLIC;
 }
 
+/** 这个名字是不是临时池（无痕组）。判据只在名字上，见 EPHEMERAL_PREFIX 的注释。 */
+function isEphemeral(name) {
+  return typeof name === 'string' && name.charAt(0) === EPHEMERAL_PREFIX;
+}
+
+/** 生成一个临时池的名字。seq 由调用方给（人每点一次「+无痕」加一）。 */
+function ephemeralName(seq) {
+  return EPHEMERAL_PREFIX + 'private-' + String(seq);
+}
+
+/** 无痕组数量上限（内存 session 也是 BrowserContext，同样要防爆）。 */
+function ephemeralLimitFromEnv(env) {
+  const n = Number(env && env.AI_BROWSER_MAX_INCOGNITO);
+  if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  return MAX_EPHEMERAL;
+}
+
 /** 池数量上限。不是产品配额，是防爆：每个池都是一个独立的 BrowserContext。 */
 function limitFromEnv(env) {
   const raw = env && env.AI_BROWSER_MAX_PROFILES;
@@ -137,6 +163,9 @@ module.exports = {
   PUBLIC,
   MAX_NAME_CHARS,
   DEFAULT_LIMIT,
+  MAX_EPHEMERAL,
+  EPHEMERAL_BASE,
+  EPHEMERAL_PREFIX,
   PARTITION_SUFFIX,
   ProfileError,
   normalizeName,
@@ -144,5 +173,8 @@ module.exports = {
   partitionFor,
   resolveProfile,
   isPublic,
+  isEphemeral,
+  ephemeralName,
+  ephemeralLimitFromEnv,
   limitFromEnv,
 };

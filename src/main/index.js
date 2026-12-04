@@ -9,6 +9,7 @@ import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import { startWSServer } from './ws_server.js';
 import { PageManager } from './page_manager.js';
+import { handleTabNew } from './tab_new_action.js';
 import { SessionPool } from './session_pool.js';
 import profileUtil from '../shared/profile.cjs';
 // 标签组浮层（悬停竖列表 / 点击缩略图宫格）。视图按需创建，不占启动开销；
@@ -759,6 +760,9 @@ function createWindow() {
     fromPartition: (partition) => session.fromPartition(partition),
     basePartition: config.viewPartition,
     limit: profileUtil.limitFromEnv(process.env),
+    // 无痕组（内存 session）另有一条上限：它不占具名账号的名额，但同样是一个
+    // BrowserContext，不设限就等于"点几十下把内存吃满"。
+    ephemeralLimit: profileUtil.ephemeralLimitFromEnv(process.env),
     userDataDir: config.userDataDir,
     // 新池建好立刻装钩子：下载/权限/client-hint 都必须按 session 各一套。
     onSession: (ses, name) => {
@@ -852,8 +856,22 @@ function createWindow() {
   });
 
   // === Tab bar IPC ===
-  ipcMain.on('tab:new', () => {
-    pageManager.newTab(START_URL);
+  // { private: true } = 人点的是「+无痕」。判据与失败回执在
+  // main/tab_new_action.js（那里能被单测覆盖），这里只做接线。
+  ipcMain.on('tab:new', (_e, opts) => {
+    handleTabNew({
+      pageManager,
+      startUrl: START_URL,
+      notify: (msg) => {
+        try {
+          if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+            // 专门的提示通道：不能借 nav:state —— 那是个**完整状态快照**，
+            // 缺字段会把地址栏清空、前进后退变灰。
+            tabBarView.webContents.send('tabbar:notice', '无法新建标签页：' + msg);
+          }
+        } catch (_) { /* 提示失败不影响主流程 */ }
+      },
+    }, opts);
     refreshTabBar();
   });
   ipcMain.on('tab:close', (_e, tabId) => {

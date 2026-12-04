@@ -1,6 +1,7 @@
 # 身份池（profile）验收报告
 
 > 日期：2026-12-04 · 分支 `feat/profile-isolation`（基于 `main` v2.8.3）
+> 更新（v1.1）：加入**无痕组**（人点「+无痕」/ `ui.new_tab {private:true}`）的实现与验收
 > 标准：`docs/PROFILE-ACCEPTANCE.md`（v1）· 流程：`docs/PROFILE-IMPLEMENTATION-PLAN.md`
 > 环境：源码实例 `AI_BROWSER_PORT=9224`；`/Applications` 里正在使用的 2.8.3 **全程未动**
 > Electron 45.5.0 / Node 24（Chromium 156）
@@ -13,8 +14,9 @@
 | P0 验收项 AC-ISO / AC-INH / AC-API / AC-LIFE / AC-REG | 全部通过 |
 | AC-PERF | 4 项均达标（实测见 §4） |
 | AC-OBS / AC-DOC / AC-SEC | 全部落地 |
-| 单测 | `npm test` 113 文件 / 1718 用例，0 失败 |
-| 黑盒 | `e2e/profile_ws.cjs` 39/39、`e2e/profile_lifecycle_ws.cjs` 18/18 |
+| AC-PRIV（v1.1 追加：无痕组） | 10 项全过 |
+| 单测 | `npm test` 114 文件 / **1741** 用例，0 失败 |
+| 黑盒 | `e2e/profile_ws.cjs` **48/48**、`e2e/profile_lifecycle_ws.cjs` **20/20** |
 | 回归 | smoke 31/31、nav 25/25、window_open 30/30、multiagent 79/80（唯一红是本机环境前提，见 §7） |
 
 一句话：**一个标签页在创建时选一个具名身份池，同名共享、异名隔离、跳转/弹窗/跨域都继承，重启不掉登录**。
@@ -132,6 +134,35 @@ fixture：本地 HTTP 服务，两个 host（`127.0.0.1` 与 `localhost`）指�
 不带 profile 的调用行为与 2.8.3 一致：`ui.new_tab` 不带 profile 落在 `persist:ai-browser`，
 人的 "+" 仍进 human 组、公共池（`newTab` 的 `partition` 默认值没变，`test_page_manager` 的旧用例全绿）。
 
+## 4.4 无痕组（AC-PRIV，v1.1）
+
+人点标签栏 "+" 右边那个眼镜图标 = 开一间"用完就没"的；agent 走
+`ui.new_tab {"private":true}`。两者落到同一个机制：**临时池**（名字带 `~`，
+partition 走不带 `persist:` 的 base → Electron 给内存 session）。
+
+| 断言 | 证据 |
+|---|---|
+| 每次点击 = 独立的一组一池 | e2e：`private:1/~private-1` vs `private:2/~private-2` |
+| 与公共池、别的无痕组互不可见 | e2e：`pv=one` 只在第一组里读得到 |
+| `profile_list` 标出 `ephemeral` | e2e：`["~private-1","~private-2"]` |
+| 关掉最后一页 → 组没了、池释放 | e2e：关后 `list_tabs` 无该组、`profile_list` 无该池 |
+| 重启后不残留（没落盘） | lifecycle 阶段 B：列表里 0 个 `~` 前缀 |
+| 不占具名池名额 / 自己那条上限 | 单测 `临时池不占具名池名额，另有独立上限`、`到自己的上限时报错` |
+| 只有 `private === true` 才开无痕 | 单测 TN-1..TN-3（含字符串 `"true"`、`1`、`{}` 全按普通开页） |
+| 失败有回执、不抛进 IPC | 单测 TN-4；渲染层 TB-18 验状态栏提示 |
+
+**UI 这条路是怎么验的**（不能只靠"我点了一下"）：
+
+| 缝隙 | 证据 |
+|---|---|
+| 按钮存在、点击发了什么 | jsdom：TB-17 断言点击 `#new-private` 发 `tab:new{private:true}`，点 "+" 不带该参数 |
+| 主进程收到后怎么处理 | `tests/test_tab_new_action.js` TN-1..TN-5（判据 + 失败回执 + 无 pageManager 时不炸） |
+| 组与池真的建对了吗 | `tests/test_page_manager.js` PM-PRIV-1..3 + 黑盒 AC-PRIV 全链 |
+
+> 没做的一步：**真鼠标点在这台机器上没跑**。原因是你正在用的 2.8.3 窗口在前台，
+> 自动化点击有可能落进你正在操作的浏览器里 —— 装到本机后你点一次最快。
+> 三处缝隙都有闸门，唯独"指针能不能命中那个 16px 图标"没有机器验证。
+
 ## 5. 可观测性
 
 - 错误码可区分：`invalid_profile` / `profile_limit` / `profile_in_use` / `profile_not_supported` /
@@ -161,7 +192,9 @@ fixture：本地 HTTP 服务，两个 host（`127.0.0.1` 与 `localhost`）指�
    依赖前几条留下的页状态与时序。与 profile 无关（这些场景里身份都是 public）。
 3. **`install_app.cjs` 不能用**：本次只在源码实例上验（9224 + 临时 userData），
    `/Applications` 里的 2.8.3 未动。要装到本机、发版、合 main 需要单独确认。
-4. **UI 未接**：`+` 开独立组（无痕）这次没做，人开的页仍在公共池。要不要做、什么时候做由用户定。
+4. ~~UI 未接~~ —— v1.1 已补：标签栏 "+" 右边的眼镜图标开无痕组（见 §4.4）。
+   `browse_tabs` 仍**没有** `private` 参数（schema 预算只剩几十字节）：agent 要无痕走
+   `ui.new_tab {"private":true}`，要可复用的账号走具名 `profile`。
 
 ## 8. 复现命令
 

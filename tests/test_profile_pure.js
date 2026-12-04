@@ -120,3 +120,29 @@ describe('orPublic / isPublic / limitFromEnv', () => {
     expect(limitFromEnv({ AI_BROWSER_MAX_PROFILES: 'abc' })).toBe(16);
   });
 });
+
+// 无痕组（临时池）的判据全在纯函数层：名字带 ~、partition 走不带 persist 的 base。
+describe('临时池的判据（PRIV-*）', () => {
+  it('PRIV-P1 isEphemeral 只看名字前缀；ephemeralName 生成的都带 ~', () => {
+    expect(profile.isEphemeral('~private-1')).toBe(true);
+    expect(profile.isEphemeral('private-1')).toBe(false);
+    expect(profile.isEphemeral('')).toBe(false);
+    expect(profile.isEphemeral(undefined)).toBe(false);
+    expect(profile.ephemeralName(3)).toBe('~private-3');
+    expect(profile.isEphemeral(profile.ephemeralName(3))).toBe(true);
+  });
+
+  it('PRIV-P2 临时池的 partition 不带 persist:（Electron 才会给内存 session）', () => {
+    const p = profile.partitionFor('~private-1', profile.EPHEMERAL_BASE);
+    expect(p.startsWith('persist:')).toBe(false);
+    expect(p).toContain('@p-');
+    // 与持久池不可能是同一个字符串
+    expect(p).not.toBe(profile.partitionFor('~private-1', 'persist:ai-browser'));
+  });
+
+  it('PRIV-P3 无痕上限默认 8，可被环境变量覆盖', () => {
+    expect(profile.ephemeralLimitFromEnv({})).toBe(profile.MAX_EPHEMERAL);
+    expect(profile.ephemeralLimitFromEnv({ AI_BROWSER_MAX_INCOGNITO: '3' })).toBe(3);
+    expect(profile.ephemeralLimitFromEnv({ AI_BROWSER_MAX_INCOGNITO: 'x' })).toBe(profile.MAX_EPHEMERAL);
+  });
+});

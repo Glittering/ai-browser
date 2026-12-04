@@ -639,6 +639,12 @@ Five boundaries worth reading before you rely on it:
 Names are normalized (NFKC + trim + lowercase, so `Acct-1` and `acct-1` are the same pool), up to
 32 code points, no inner whitespace or path separators. Full write-up: [`docs/PROFILE.md`](docs/PROFILE.md).
 
+**Humans get the same thing with one click**: the glasses icon right of `+` in the tab bar opens an
+**incognito group** — its own cookie jar in memory (no `persist:` partition, nothing written to
+`profiles.json`), its own grey "无痕 N" pill, recycled the moment you close its last tab, up to 8 at
+a time (`AI_BROWSER_MAX_INCOGNITO`). It isolates cookies and local storage only — same IP, same UA;
+it is not Tor.
+
 ---
 
 ## Raw WebSocket API

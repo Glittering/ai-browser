@@ -37,6 +37,13 @@ class SessionPool {
     this._fromPartition = opts.fromPartition;
     this._basePartition = opts.basePartition;
     this._limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : profileUtil.DEFAULT_LIMIT;
+    // 临时池（无痕组）单独一个 base 和上限：
+    //   · base 不带 persist: → 内存 session，退出即消失（这就是"无痕"本身）
+    //   · 上限独立 —— 无痕组不该吃掉持久账号的名额，但它照样是 BrowserContext，
+    //     所以也不能无限开
+    this._ephemeralBase = opts.ephemeralBase || profileUtil.EPHEMERAL_BASE;
+    this._ephemeralLimit = Number.isFinite(opts.ephemeralLimit) && opts.ephemeralLimit > 0
+      ? Math.floor(opts.ephemeralLimit) : profileUtil.MAX_EPHEMERAL;
     this._userDataDir = opts.userDataDir || null;
     this._onSession = opts.onSession || null;
     this._now = opts.now || Date.now;
@@ -63,7 +70,17 @@ class SessionPool {
   // ---- 名字 → Session --------------------------------------------------
 
   partitionOf(name) {
-    return profileUtil.partitionFor(name, this._basePartition);
+    // 临时池用另一个 base（不带 persist:）。判据只有名字一处 —— 见
+    // profile.cjs 的 EPHEMERAL_PREFIX。
+    const base = profileUtil.isEphemeral(name) ? this._ephemeralBase : this._basePartition;
+    return profileUtil.partitionFor(name, base);
+  }
+
+  /** 当前临时池数量（无痕组）。 */
+  ephemeralCount() {
+    let n = 0;
+    for (const name of this._sessions.keys()) if (profileUtil.isEphemeral(name)) n += 1;
+    return n;
   }
 
   /** 取（必要时创建）一个身份池。同名永远同一个 Session。 */
@@ -81,7 +98,14 @@ class SessionPool {
     const hit = this._sessions.get(id);
     if (hit) return hit;
 
-    if (this._sessions.size >= this._limit) {
+    if (profileUtil.isEphemeral(id)) {
+      if (this.ephemeralCount() >= this._ephemeralLimit) {
+        throw new profileUtil.ProfileError(
+          'profile_limit',
+          `too many incognito groups (${this._ephemeralLimit}); close one before opening another`
+        );
+      }
+    } else if (this._sessions.size - this.ephemeralCount() >= this._limit) {
       throw new profileUtil.ProfileError(
         'profile_limit',
         `profile limit reached (${this._limit}); delete one with ui.profile_delete before creating "${id}"`
@@ -92,8 +116,12 @@ class SessionPool {
     const session = this._fromPartition(partition);
     this._sessions.set(id, session);
     this._bySession.set(session, id);
-    if (!this._meta.has(id)) this._meta.set(id, { created_at: this._now() });
-    this._save();
+    // 临时池**不进注册表**：注册表是"下次启动还在"的意思，而无痕的全部意义
+    // 就是不留下任何下次还能认出来的东西。
+    if (!profileUtil.isEphemeral(id)) {
+      if (!this._meta.has(id)) this._meta.set(id, { created_at: this._now() });
+      this._save();
+    }
     if (this._onSession) {
       try { this._onSession(session, id); } catch (_) { /* 装钩子失败不该让建页失败，调用方另有日志 */ }
     }
@@ -107,10 +135,15 @@ class SessionPool {
     return this._bySession.get(session) || null;
   }
 
+  /**
+   * 这个名字有没有池。**注册表里登记过也算**（重启后还没开页，但磁盘上的
+   * 登录态还在）—— 否则调用方会得出"这个账号不存在"的错误结论，而它恰恰
+   * 是上次用过、这次还没碰的那个。
+   */
   has(name) {
     const id = profileUtil.orPublic(name);
     if (id === profileUtil.PUBLIC) return true;
-    return this._sessions.has(id);
+    return this._sessions.has(id) || this._meta.has(id);
   }
 
   /** 已创建的具名池（不含 public）。 */
@@ -152,6 +185,7 @@ class SessionPool {
         partition: this.partitionOf(name),
         created_at: meta ? meta.created_at : null,
         session,
+        ...(profileUtil.isEphemeral(name) ? { ephemeral: true } : {}),
       });
     }
     return out;
@@ -191,11 +225,15 @@ class SessionPool {
 
     // 顺序很重要：先摘名字、再清存储。反过来的话，清理 await 期间并发
     // ensure(同一个名字) 会拿回这个马上要被清空的 Session（见 ensure 的注释）。
+    const ephemeral = profileUtil.isEphemeral(id);
     this._deleting.add(id);
     this._sessions.delete(id);
     this._meta.delete(id);
-    this._pendingDelete.push(this.partitionOf(id));
-    this._save();
+    if (!ephemeral) {
+      // 临时池没有磁盘目录可清（内存 session），排进去只会让下次启动白扫一遍。
+      this._pendingDelete.push(this.partitionOf(id));
+    }
+    if (!ephemeral) this._save();
     try { this._bySession.delete(session); } catch (_) { /* WeakMap.delete 不该抛 */ }
     try {
       const cleared = await this._clearSession(session);
@@ -264,7 +302,7 @@ class SessionPool {
     for (const [name, meta] of Object.entries(profiles)) {
       try {
         const id = profileUtil.normalizeName(name);
-        if (id === profileUtil.PUBLIC) continue;
+        if (id === profileUtil.PUBLIC || profileUtil.isEphemeral(id)) continue;
         this._meta.set(id, { created_at: Number(meta && meta.created_at) || null });
       } catch (_) { /* 旧版本/手改坏的名字直接丢 */ }
     }
