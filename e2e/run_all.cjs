@@ -71,6 +71,12 @@ const SUITES = [
   // 不许击穿主进程、标签栏自动重建、横幅自动收敛。用 selftest=chrome-gone 受控
   // 复现，隐藏模式即可（与窗口可见性无关）。红→绿对照见套件头注释。
   'lifecycle',
+  // profile（身份池）：一页建的时候选一个具名 cookie 罐 —— 同名共享、异名隔离、
+  // 弹窗/跨域继承、关页≠登出。它自己起一台双 host 的 fixture（127.0.0.1 与
+  // localhost），并把 AI_BROWSER_MAX_PROFILES 调小到 4，这样"到顶报错"能在
+  // 四个池里验完。lifecycle 是它的跨重启兄弟：同一个 userData 连开三次进程，
+  // 验登录态还在、删池后是空的、退出不拖时间。
+  'profile', 'profile_lifecycle',
   // flicker（帧级：加载时画面不许缩成一小块）**故意不在这里**：它要屏幕录制权限、
   // 窗口必须真的在屏幕上、且一轮要录 7 秒 × 3 轮。单独跑：`npm run flicker`。
 ];

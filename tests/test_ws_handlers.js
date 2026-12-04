@@ -472,3 +472,161 @@ describe('ws_server 枚举/必填参数（静默空转 = 最贵的失败形态�
     expect(res.result.satisfied).toBe(true);
   });
 });
+
+// ── 身份池的 WS 契约（Gate 4 / AC-API-01/02/05/06、AC-INH-08）──────────────
+// 这一组跑在同一个连接上，顺序有意义：hello 先把连接默认身份设成 acct-1，
+// 后面几条都在验"这个默认有没有真的传到建页/自动工作区"。
+describe('身份池的 WS 契约', () => {
+  it('W-PROF-1: hello 回组 id 与归一后的身份；非法名字明确报错', async () => {
+    pm.ensureGroup = () => ({ id: 'agent:test', label: 'Agent T' });
+    pm.sessionTabOf = () => null;
+
+    const ok = await rpc(client, 'ui.hello', { label: 't', key: 'k-prof', profile: 'Acct-1' });
+    expect(ok.result.ok).toBe(true);
+    expect(ok.result.group_id).toBe('agent:test');
+    expect(ok.result.group).toBe('Agent T');
+    expect(ok.result.profile).toBe('acct-1');
+
+    const bad = await rpc(client, 'ui.hello', { profile: 'a b' });
+    expect(bad.result.ok).toBe(false);
+    expect(bad.result.error).toBe('invalid_profile');
+  });
+
+  it('W-PROF-2: 连接内身份不可变（换账号要新连接）', async () => {
+    const r = await rpc(client, 'ui.hello', { profile: 'other-account' });
+    expect(r.result.ok).toBe(false);
+    expect(r.result.error).toBe('profile_locked');
+  });
+
+  it('W-PROF-3: new_tab 把身份传到 PageManager，回执带 group_id/profile', async () => {
+    let captured = null;
+    pm.newTab = (url, opts) => { captured = { url, opts }; return 42; };
+    pm.bindSessionTab = () => {};
+    pm.canOpenInGroup = () => ({ allowed: true });
+
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com/', profile: 'a2' });
+    expect(r.result.tab).toBe(42);
+    expect(r.result.profile).toBe('a2');
+    expect(r.result.group_id).toBe('agent:test');
+    expect(captured.opts.profile).toBe('a2');
+  });
+
+  it('W-PROF-4: 不传 profile 时用连接默认（不是 public）', async () => {
+    let captured = null;
+    pm.newTab = (url, opts) => { captured = opts; return 43; };
+    const r = await rpc(client, 'ui.new_tab', {});
+    expect(r.result.profile).toBe('acct-1');
+    expect(captured.profile).toBe('acct-1');
+  });
+
+  // 空串不能当成"没传"：agent 的 profile 常常来自变量，未赋值时是 ''。
+  // 静默落回公共池 = 它以为在用自己的账号，其实在用人的登录态。
+  it('W-PROF-4b: 显式空串按 invalid_profile 拒绝，不退回连接默认', async () => {
+    let called = 0;
+    pm.newTab = () => { called += 1; return 1; };
+    const r = await rpc(client, 'ui.new_tab', { profile: '' });
+    expect(r.error.message).toBe('invalid_profile');
+    expect(called).toBe(0);
+  });
+
+  it('W-PROF-5: 非法名字不建页', async () => {
+    let called = 0;
+    pm.newTab = () => { called += 1; return 1; };
+    const r = await rpc(client, 'ui.new_tab', { profile: 'a/b' });
+    expect(r.error.message).toBe('invalid_profile');
+    expect(called).toBe(0);
+  });
+
+  it('W-PROF-6: profile_limit 从 PageManager 透传到回执（带 reason）', async () => {
+    pm.newTab = () => {
+      const e = new Error('profile limit reached (16)');
+      e.code = 'profile_limit';
+      throw e;
+    };
+    const r = await rpc(client, 'ui.new_tab', { profile: 'a9' });
+    expect(r.error.message).toBe('profile_limit');
+    expect(r.error.data.reason).toBe('profile_limit');
+    expect(r.error.data.profile).toBe('a9');
+  });
+
+  it('W-PROF-7: navigate 带 profile 直接拒绝，且不调用底层导航', async () => {
+    let called = 0;
+    pm.navigate = async () => { called += 1; return true; };
+    pm.sessionTabOf = () => 1;
+    const r = await rpc(client, 'ui.navigate', { url: 'https://example.com/', tab: 1, profile: 'a2' });
+    expect(r.result.ok).toBe(false);
+    expect(r.result.error).toBe('profile_not_supported');
+    expect(called).toBe(0);
+  });
+
+  it('W-PROF-8: 自动工作区的第一页用连接默认身份（不是公共池）', async () => {
+    let captured = null;
+    pm.sessionTabOf = () => null;
+    pm.newTab = (url, opts) => { captured = opts; return 44; };
+    pm.bindSessionTab = () => {};
+    pm.listTabs = () => [];
+    await rpc(client, 'ui.get_tree', {});
+    expect(captured, '应该自动开了一页工作页').toBeTruthy();
+    expect(captured.profile).toBe('acct-1');
+  });
+
+  it('W-PROF-9: profile_list 汇总页数与 cookie 数；profile_delete 有页则拒绝', async () => {
+    pm.listTabs = () => [
+      { id: 1, profile: 'a1', url: 'https://x/', title: 'a1 页' },
+      { id: 2, url: 'https://y/', title: '公共页' },
+    ];
+    let removed = null;
+    pm._pool = {
+      limit: () => 16,
+      list: () => [
+        { profile: 'public', partition: 'persist:ai-browser', created_at: null, session: { cookies: { get: async () => [{}, {}] } } },
+        { profile: 'a1', partition: 'persist:ai-browser@p-xx', created_at: 1, session: { cookies: { get: async () => [{}] } } },
+      ],
+      remove: async (n) => { removed = n; return { profile: n, cookies: 1 }; },
+    };
+
+    const list = await rpc(client, 'ui.profile_list');
+    expect(list.result.limit).toBe(16);
+    expect(list.result.profiles.find((p) => p.profile === 'public').tabs).toBe(1);
+    expect(list.result.profiles.find((p) => p.profile === 'public').cookies).toBe(2);
+    expect(list.result.profiles.find((p) => p.profile === 'a1').tabs).toBe(1);
+
+    const busy = await rpc(client, 'ui.profile_delete', { profile: 'a1' });
+    expect(busy.result.ok).toBe(false);
+    expect(busy.result.error).toBe('profile_in_use');
+    expect(removed).toBe(null);
+  });
+});
+
+// 无痕组：agent 也可以要一份"用完就没"的身份（browse_tabs 没暴露这个参数，
+// 但裸 WS / CLI 能直接用 ui.new_tab {private:true}）。
+describe('无痕组（ui.new_tab private）', () => {
+  it('W-PRIV-1: private:true 走 newPrivateTab，回执标 private 且带组', async () => {
+    let called = 0;
+    pm.newPrivateTab = () => { called += 1; return 91; };
+    pm.groupOfTab = () => 'private:1';
+    pm.groupMeta = () => ({ id: 'private:1', label: '无痕 1', kind: 'private' });
+    pm.bindSessionTab = () => {};
+    pm.listTabs = () => [{ id: 91, profile: '~private-1', private: true }];
+
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com', private: true });
+    expect(called).toBe(1);
+    expect(r.result.tab).toBe(91);
+    expect(r.result.private).toBe(true);
+    expect(r.result.group_id).toBe('private:1');
+    expect(r.result.group).toBe('无痕 1');
+    expect(r.result.profile).toBe('~private-1');
+  });
+
+  it('W-PRIV-2: 无痕组到顶 → 明确报错，不把失败说成成功', async () => {
+    pm.newPrivateTab = () => {
+      const e = new Error('too many incognito groups (8)');
+      e.code = 'profile_limit';
+      throw e;
+    };
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com', private: true });
+    expect(r.error && r.error.message).toBe('profile_limit');
+    expect(r.error.data && r.error.data.private).toBe(true);
+    expect(r.error.data && /incognito/.test(r.error.data.message)).toBe(true);
+  });
+});

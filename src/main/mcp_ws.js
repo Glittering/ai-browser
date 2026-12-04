@@ -172,7 +172,15 @@ export function createWsClient({
       }, waitMs);
       _pending.set(id, (msg) => {
         clearTimeout(timer);
-        if (msg.error) reject(new Error(msg.error.message || 'RPC error'));
+        if (msg.error) {
+          // 把 code / data 一并带到 Error 上：服务端把"可操作的细节"放在 data 里
+          // （reason / profile / hint）。只留 message 的话，agent 拿到的是
+          // `Error: invalid_profile` —— 知道错了、不知道改什么。
+          const err = new Error(msg.error.message || 'RPC error');
+          if (msg.error.code !== undefined) err.code = msg.error.code;
+          if (msg.error.data !== undefined) err.data = msg.error.data;
+          reject(err);
+        }
         else resolve(msg.result);
       });
       try {

@@ -604,6 +604,47 @@ Two practical consequences for the agent:
 - **Login state persists.** Tabs live in the `persist:ai-browser` session partition, so cookies and
   sessions survive a restart; usually a human only has to step in once per site per machine.
 
+### Separate logins: one browser, several accounts
+
+Give the tab a name at creation time and it gets its own cookie jar. Same name = same jar
+(shared across tabs, connections, and restarts); different names cannot see each other.
+
+```json
+{"tool":"browse_tabs","args":{"op":"new","url":"https://example.com","profile":"shop-a"}}
+```
+
+```bash
+ai-browser call ui.new_tab '{"url":"https://example.com","profile":"shop-a"}'
+ai-browser call ui.profile_list
+ai-browser call ui.profile_delete '{"profile":"shop-a"}'
+```
+
+Omit `profile` and you land in the `public` pool — i.e. exactly the login state you already have,
+so upgrading does not log anyone out. Identity is bound to the **tab**, not to the origin: popups,
+`target=_blank`, `window.open` and cross-domain 302s opened from that tab inherit the same jar.
+It is fixed at creation; there is no "move this tab to another pool" call (`ui.navigate` with a
+`profile` fails with `profile_not_supported` rather than silently ignoring it).
+
+Five boundaries worth reading before you rely on it:
+
+1. **One pool = one account.** Logging a second account into the same pool kicks the first out.
+2. **Closing a tab is not logging out.** Cookies live on disk (`<userData>/Partitions/`); use
+   `ui.profile_delete` (refused while tabs are still in that pool) to actually wipe it.
+3. **Not a security boundary.** Anyone who can read your disk can read those directories. It
+   prevents account mix-ups, not people.
+4. **Not an agent ACL.** Any agent that knows the name can use the same pool.
+5. **It costs memory.** Each pool is a separate Chromium storage/cache partition, roughly another
+   browser context. Limit is 16 by default (`AI_BROWSER_MAX_PROFILES`).
+
+Names are normalized (NFKC + trim + lowercase, so `Acct-1` and `acct-1` are the same pool), up to
+32 code points, no inner whitespace or path separators. Full write-up: [`docs/PROFILE.md`](docs/PROFILE.md).
+
+**Humans get the same thing with one click**: the glasses icon right of `+` in the tab bar opens an
+**incognito group** — its own cookie jar in memory (no `persist:` partition, nothing written to
+`profiles.json`), its own grey "无痕 N" pill, recycled the moment you close its last tab, up to 8 at
+a time (`AI_BROWSER_MAX_INCOGNITO`). It isolates cookies and local storage only — same IP, same UA;
+it is not Tor.
+
 ---
 
 ## Raw WebSocket API

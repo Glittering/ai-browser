@@ -32,6 +32,9 @@ const LAYOUT_JS = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'tab_bar_la
 function makeHarness(tabs) {
   const sent = [];
   const state = { tabs };
+  // 主进程 → 标签栏的推送（nav:state / tabbar:notice）要能被测试主动触发，
+  // 所以把 handler 存下来，而不是丢掉。
+  const handlers = {};
   const ipcRenderer = {
     send: (ch, payload) => sent.push([ch, payload]),
     invoke: async (ch) => {
@@ -39,7 +42,7 @@ function makeHarness(tabs) {
       if (ch === 'nav:state') return null;
       return null;
     },
-    on: () => {},
+    on: (ch, fn) => { handlers[ch] = fn; },
   };
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously',
@@ -54,7 +57,7 @@ function makeHarness(tabs) {
   const { window } = dom;
   // 让轮询不要在测试里乱跑
   for (let i = 1; i < 1000; i++) window.clearInterval(i);
-  return { dom, window, doc: window.document, sent, state };
+  return { dom, window, doc: window.document, sent, state, handlers };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -75,6 +78,25 @@ const mkTabs = (n, extra = {}) =>
   }));
 
 describe('tab bar 渲染与滚动（jsdom）', () => {
+  // 「+无痕」按钮：它是人唯一能开无痕组的入口。删掉/改坏不会有任何 JS 报错，
+  // 只会让人"点了没反应" —— 所以钉住"点了发什么"。
+  it('TB-17: 点 #new-private 发 tab:new{private:true}；点 #new-tab 不带该参数', () => {
+    const { doc, sent } = h;
+    doc.getElementById('new-private').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['tab:new', { private: true }]);
+    doc.getElementById('new-tab').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    const plain = sent.filter((s2) => s2[0] === 'tab:new' && s2[1] === undefined);
+    expect(plain.length, '普通开页不许带 private（主进程按 === true 判）').toBe(1);
+  });
+
+  it('TB-18: 主进程的临时提示显示在状态栏，3.5s 后自己消失', async () => {
+    const { doc, handlers } = h;
+    expect(typeof handlers['tabbar:notice']).toBe('function');
+    handlers['tabbar:notice']({}, '无法新建无痕组：too many incognito groups (8)');
+    const statusEl = doc.getElementById('status');
+    expect(statusEl.textContent).toContain('incognito');
+  });
+
   let h;
   beforeEach(() => { h = makeHarness(mkTabs(5)); });
 

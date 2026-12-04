@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { config } from '../shared/config.js';
 import identityUtil from '../shared/browser_identity.cjs';
 import acceptCh from '../shared/accept_ch.cjs';
+// 身份池：partition 由名字纯函数推导（见 shared/profile.cjs 顶部）。
+import profileUtil from '../shared/profile.cjs';
 import axExtractor from './axExtractor.js';
 import { NetworkMonitor, MAX_POST_DATA_SIZE } from './network_monitor.js';
 import { CanvasMonitor, isCanvasHookEnabled } from './canvas_monitor.js';
@@ -243,6 +245,15 @@ class PageManager {
     // 而 `preload: undefined` 不报任何错，只表现为"页面读不到树、全超时"。
     this._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
     this.tabs = new Map();       // tabId -> WebContentsView
+    // 身份池（由 index.js 注入）。没有它时（单测/非 Electron 环境）所有页
+    // 仍然走 config.viewPartition —— 与 2.8.3 完全一致。
+    this._pool = null;
+    // 无痕组的分组序号（人每点一次「+无痕」加一）。它只用于标签栏上的编号，
+    // 与 agent 的 _groupSeq 分开：两者混用会让 agent 的编号突然跳几十号。
+    this._privateSeq = 0;
+    this._hookedSessions = new Set();
+    this._clientHintAdded = 0;
+    this._clientHintBridge = false;
     this.activeTab = null;
     // 启动时那一个标签页。它存在的唯一用途是判断"人眼前这一页是不是还没人动过"：
     // 是的话，agent 开的第一个标签页可以直接顶上去（否则用户会盯着百度首页，
@@ -432,12 +443,13 @@ class PageManager {
     this._installPermissionHandler();
   }
 
-  _installPermissionHandler() {
+  _installPermissionHandler(session) {
+    const ses = session || this._session;
     try {
       // 延迟到 app ready 之后由 index.js 调 installSessionHooks(session)；
       // 这里只存回调，避免在模块加载期碰 Electron session（vitest 起不来）。
-      if (this._session) {
-        this._session.setPermissionRequestHandler(this._onPermission);
+      if (ses) {
+        ses.setPermissionRequestHandler(this._onPermission);
         // **必须同时装 check 这一个**（2026-11-06 实测）：只装 request 一侧时，
         // `navigator.permissions.query()` 对**每一项**都回 "granted" —— 定位、
         // 摄像头、麦克风、剪贴板读取全是 granted，而真 Chrome 全新 profile 全是
@@ -448,23 +460,53 @@ class PageManager {
         // 决定：true → granted，false → denied。它给不出 "prompt" 这个中间态，
         // 所以在"全 granted"和"没授权过的都不给"之间只能选后者 —— 后者是隐私设置
         // 严格时的常见形状，前者在现实中不存在。
-        if (typeof this._session.setPermissionCheckHandler === 'function') {
-          this._session.setPermissionCheckHandler(this._onPermissionCheck);
+        if (typeof ses.setPermissionCheckHandler === 'function') {
+          ses.setPermissionCheckHandler(this._onPermissionCheck);
         }
       }
     } catch (_) { /* 无 session（单测/非 Electron 环境） */ }
   }
 
+  // ---- 身份池 ----------------------------------------------------------
+
+  setSessionPool(pool) {
+    this._pool = pool || null;
+  }
+
+  /** 这个 session 属于哪个身份池。没有池/未知 → null（调用方按 public 处理）。 */
+  profileOfSession(session) {
+    if (!this._pool || !session) return null;
+    try { return this._pool.profileOf(session); } catch (_) { return null; }
+  }
+
+  /** 建页时用哪个 partition。公共身份或没有池子 → 老路径（INV-1）。 */
+  resolvePartition(profile) {
+    if (!profile || profile === profileUtil.PUBLIC) return config.viewPartition;
+    if (!this._pool) return config.viewPartition;
+    return this._pool.partitionOf(profile);
+  }
+
+  /**
+   * 把 session 级钩子装到**某一个** session 上。可以对多个池反复调用。
+   *
+   * 必须按 session 隔离，不能像以前那样只装 base：
+   *   - 下载：装错 session = 页面点了导出、will-download 从不触发、文件不落盘；
+   *   - 权限：装错 = 每个请求静默被拒；
+   *   - client-hint 授权桶：共用一份 = A 账号收到的 Accept-CH 让 B 账号也多发
+   *     高熵头，两个身份在同一指纹上串味。
+   */
   installSessionHooks(session) {
-    this._session = session;
-    this.downloadMonitor.session = session;
-    this.downloadMonitor.install();
-    // 与 will-download / 权限钩子同一条 session（见 config.viewPartition 的注释：
-    // 装错 session 的后果是"什么都没发生"）。
+    if (!session) return;
+    if (!this._hookedSessions) this._hookedSessions = new Set();
+    if (this._hookedSessions.has(session)) return;
+    this._hookedSessions.add(session);
+    // 兼容：第一个装钩子的 session 仍是 this._session（旧代码/旧测试读它）
+    if (!this._session) this._session = session;
+    this.downloadMonitor.attach(session);
     // AI_BROWSER_MEDIA_INLINE=0 关掉它 → 回到"图片也被当文件下载"的旧行为，
     // 用于二分"某站点的显示问题是不是这条钩子造成的"。
     if (process.env.AI_BROWSER_MEDIA_INLINE !== '0') this.mediaInline.install(session);
-    this._installPermissionHandler();
+    this._installPermissionHandler(session);
     this._installClientHintBridge(session);
   }
 
@@ -496,11 +538,16 @@ class PageManager {
    * 关闭：AI_BROWSER_CLIENT_HINTS=0（只用于二分定位，不是常规配置）。
    */
   _installClientHintBridge(session) {
-    this._clientHintBridge = false;
-    this._clientHintAdded = 0;
-    this._acceptChGrants = acceptCh.createGrantStore(512);
-    if (!identityUtil.isEnabledByDefault(process.env.AI_BROWSER_CLIENT_HINTS)) return false;
+    if (!this._grantsBySession) this._grantsBySession = new WeakMap();
     if (!session || typeof session.webRequest?.onBeforeSendHeaders !== 'function') return false;
+    // 每个 session 一份授权桶。共用一份的话，A 账号在某个 origin 收到的
+    // Accept-CH 会让 B 账号也补上高熵头 —— 两个身份在同一指纹上串味。
+    if (this._grantsBySession.has(session)) return this._clientHintBridge === true;
+    const grants = acceptCh.createGrantStore(512);
+    this._grantsBySession.set(session, grants);
+    // 兼容：第一个池仍可从 this._acceptChGrants 读到（外部没有别处用它）
+    if (!this._acceptChGrants) this._acceptChGrants = grants;
+    if (!identityUtil.isEnabledByDefault(process.env.AI_BROWSER_CLIENT_HINTS)) return false;
     const critical = identityUtil.uaClientHintsOf(config.identity.metadata);
     const highEntropy = identityUtil.highEntropyClientHintsOf(config.identity.metadata);
     const filter = { urls: ['https://*/*', 'wss://*/*'] };
@@ -516,7 +563,7 @@ class PageManager {
         session.webRequest.onResponseStarted(filter, (details) => {
           try {
             const names = acceptCh.parseGrant(details && details.responseHeaders);
-            if (names.length) this._acceptChGrants.add(details.url, names);
+            if (names.length) grants.add(details.url, names);
           } catch (e) {
             recordError('accept_ch_parse_failed', { message: String((e && e.message) || e).slice(0, 200) });
           }
@@ -526,7 +573,7 @@ class PageManager {
         try {
           const req = (details && details.requestHeaders) || {};
           const has = (name) => Object.keys(req).some((k) => k.toLowerCase() === name);
-          const granted = this._acceptChGrants.grantedFor(details.url);
+          const granted = grants.grantedFor(details.url);
           const wanted = { ...critical };
           if (granted) {
             for (const name of Object.keys(highEntropy)) {
@@ -638,6 +685,10 @@ class PageManager {
       //   - show：opener 是后台页时不显示（登录/预览/下载弹窗不抢视野）
       const parentGroup = sourceTabId !== null ? this.groupOfTab(sourceTabId) : tabGroup.HUMAN_GROUP;
       const show = shouldShowChildTab({ openerIsVisible: sourceTabId !== null && sourceTabId === this.activeTab });
+      // 身份跟 opener 走，而且是从**发送者 webContents 的 session** 反查：
+      // 这条 IPC 的 sender 就是 opener，身份已经写在它的 session 里。比"传一个
+      // profile 字符串"可靠 —— tab id 丢失、组被回收都不影响反查。
+      const openerProfile = this.profileOfSession(_event.sender.session) || undefined;
       // 弹窗把组撑满时不能拒绝（站点的脚本在等这个窗口），只能牺牲一页：
       // 最久没用、不在人眼前、没有挂着对话框的那一页。
       if (!this.canOpenInGroup(parentGroup).allowed) {
@@ -661,6 +712,7 @@ class PageManager {
       const childId = this.newTab(url && url !== 'about:blank' ? url : null, {
         show,
         group: parentGroup,
+        ...(openerProfile ? { profile: openerProfile } : {}),
         ...(popupRect ? { popupRect } : {}),
       });
       this._windowOpenTokens.set(token, { tabId: childId, sourceTabId });
@@ -789,12 +841,15 @@ class PageManager {
     const wantLabel = String(label || '').trim().slice(0, 24);
     const scope = String(o.scope || '').slice(0, 80);
     const sid = o.sessionId ? String(o.sessionId) : '';
+    // 组的"出生身份"。它不是配额、不参与标签页归属，只用于一件事：
+    // 收养时要求身份一致 —— 换了账号的 agent 不能接手上一个账号的旧页面。
+    const wantProfile = o.profile ? String(o.profile) : null;
 
-    // ① 本连接已绑定且组还活着
+    // ① 本连接已绑定且组还活着（身份必须一致）
     if (sid) {
       const bound = this._sessionGroup.get(sid);
       const bg = bound ? this._groups.get(bound) : null;
-      if (bg) {
+      if (bg && (bg.profile || null) === wantProfile) {
         if (wantLabel) bg.label = wantLabel;
         if (o.capped === true) bg.capped = true;
         if (scope && !bg.scope) bg.scope = scope;
@@ -802,13 +857,14 @@ class PageManager {
       }
     }
 
-    // ② 这个进程的 key 命中
+    // ② 这个进程的 key 命中（身份不一致就当没命中）
     let gid = this._keyToGroup.get(key);
     let g = gid ? this._groups.get(gid) : null;
+    if (g && (g.profile || null) !== wantProfile) { g = null; gid = null; }
 
-    // ③ 进程换了（新会话）：同 scope 的空闲组就是"我上一次那个"
+    // ③ 进程换了（新会话）：同 scope、**同身份**的空闲组才是"我上一次那个"
     if (!g && scope) {
-      const cand = this._adoptableGroup(scope);
+      const cand = this._adoptableGroup(scope, wantProfile);
       if (cand) { g = cand; gid = cand.id; }
     }
 
@@ -816,7 +872,8 @@ class PageManager {
       // ④ 新建。编号/颜色优先复用身份缓存 —— 组被回收过也不换号。
       //    缓存按 **scope** 存（没有 scope 才退回组 id）：进程换了 key 也就换了 id，
       //    按 id 存的话同一个 agent 每次新会话都会拿到新编号。
-      const id = tabGroup.groupIdForSession(key);
+      // 身份参与 id：同一个 key 换账号时必须是一个新组，不能覆盖旧组的记录。
+      const id = tabGroup.groupIdForSession(wantProfile ? key + '@' + wantProfile : key);
       const identKey = scope || id;
       let ident = this._groupIdent.get(identKey);
       // 身份缓存只在"那个号没人用"时才复用。并发场景下同一个 scope 会有两组
@@ -828,6 +885,7 @@ class PageManager {
         id,
         kind: 'agent',
         scope,
+        profile: wantProfile,
         seq,
         label: wantLabel || (ident && ident.label) || ('Agent ' + seq),
         // 颜色按组的诞生顺序取，不按 key 哈希：人记的是"紫色的那个"，
@@ -876,15 +934,62 @@ class PageManager {
   }
 
   /**
+   * 开一个**无痕组**：一份独立的 cookie 罐 + 一个独立的组，关掉即清空。
+   *
+   * 与"具名 profile"的区别只有两点，但两点都是本质的：
+   *   1. 身份是**临时**的（名字带 `~`）→ partition 不带 `persist:` → 内存 session，
+   *      退出即消失，磁盘上不留目录。具名池是"下次还要用"，无痕组是"这次用完就没了"。
+   *   2. 它总是**新开一组**，不与任何已有组共用。判据简单到不会错：
+   *      想串味的人不会用无痕，用无痕的人要的就是"干净的一间"。
+   *
+   * 失败（池到顶）时把刚建的组撤掉 —— 否则标签栏上会挂一个 0 页的"无痕 N"。
+   */
+  newPrivateTab(url) {
+    const seq = (this._privateSeq += 1);
+    const profile = profileUtil.ephemeralName(seq);
+    const id = 'private:' + seq;
+    const g = {
+      id,
+      kind: 'private',
+      scope: '',
+      profile,
+      seq,
+      label: '无痕 ' + seq,
+      // 灰色：与组色板里那六个彩色区分开 —— 无痕不是一个"agent"，是一种状态。
+      color: '#8f8f96',
+      limit: tabGroup.limitFromEnv(process.env),
+      capped: true,
+      sessions: new Set(),
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+    };
+    this._groups.set(id, g);
+    try {
+      return this.newTab(url, { group: id, profile });
+    } catch (e) {
+      this._groups.delete(id);
+      try {
+        const p = this._pool && this._pool.remove(profile);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* 池没建起来，没什么可清 */ }
+      throw e;
+    }
+  }
+
+  /**
    * 找一个可以被收养的同身份组：同 scope、**没有活跃连接**、闲置够久。
    * 多个候选时取最近用过的 —— agent 刚用完的那一组最可能还想接着干。
    */
-  _adoptableGroup(scope) {
+  _adoptableGroup(scope, wantProfile) {
     const now = Date.now();
+    const want = wantProfile || null;
     let best = null;
     let bestAt = -1;
     for (const g of this._groups.values()) {
       if (g.kind !== 'agent' || g.scope !== scope) continue;
+      // 换了账号就不收养：旧组里是上一个身份的页面，接过来等于让新身份
+      // 直接看/操作别人的登录态。宁可多一个新组。
+      if ((g.profile || null) !== want) continue;
       if (g.sessions instanceof Set && g.sessions.size) continue;  // 有人正在用，不抢
       const idle = Number(g.idleSince) || 0;
       if (idle && now - idle < GROUP_ADOPT_IDLE_MS) continue;      // 刚断开，可能在重连
@@ -1171,7 +1276,19 @@ class PageManager {
     // 不会从 "Agent 37" 变成 "Agent 41"（那会让人以为又多了一个 agent）。
     if (!this.tabsInGroup(gid).length) {
       const g = this._groups.get(gid);
-      if (g) this._rememberGroupIdentity(g);
+      if (g) {
+        // 无痕组不进行"身份缓存"：它是一次性的，记住编号只会让下一次的
+        // 「无痕 N」从一个奇怪的数字开始。
+        if (g.kind !== 'private') this._rememberGroupIdentity(g);
+        // 组空了就把那份内存 session 也放掉：否则每开一次「+无痕」都留一个
+        // BrowserContext 在池里，内存只涨不落。
+        if (g.kind === 'private' && g.profile && this._pool) {
+          try {
+            const p = this._pool.remove(g.profile);
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) { /* 释放失败不影响关页 */ }
+        }
+      }
       this._groups.delete(gid);
       this._pruneKeyMap();
     }
@@ -4959,6 +5076,20 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     }
     const tabId = ++this.tabCounter;
     const self = this;
+    // 具名身份必须**先** ensure 再建视图。
+    // 只把 partition 字符串交给 Electron 的话，它会隐式建一个没人登记的
+    // session：钩子没装（下载/权限静默失效）、profileOf 反查不到（继承断链）、
+    // 也不计入上限。ensure 是唯一入口。
+    let partition = config.viewPartition;
+    if (opts.profile && opts.profile !== profileUtil.PUBLIC) {
+      if (!this._pool) {
+        // 没有池子就**不能**悄悄落到公共池：调用方点名了身份，静默给一份别人的
+        // 登录态是最坏的失败形态。这里只会在单测/非 Electron 环境发生。
+        throw new profileUtil.ProfileError('profile_not_supported', 'named profiles require the session pool');
+      }
+      this._pool.ensure(opts.profile);   // 可能抛 profile_limit / invalid_profile / profile_busy
+      partition = this._pool.partitionOf(opts.profile);
+    }
     const view = createView({
       webPreferences: {
         preload: this._preloadPath,
@@ -4970,10 +5101,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         // nodeIntegration stays false + contextIsolation true, so page code
         // has no Node access regardless of the OS-level renderer sandbox.
         sandbox: false,
-        // 与 installSessionHooks 用的 session.fromPartition(config.viewPartition)
-        // 必须一致 —— 否则 will-download / 权限钩子装到了另一个 session 上，
-        // 表现是"页面确实请求了下载，但什么都没发生"（实测踩过，见 config.js）。
-        partition: config.viewPartition,
+        // 身份在**创建这一刻**定死（webContents 的 session 终身不可换）。
+        // 公共身份/没有池子时仍是 config.viewPartition —— 与 2.8.3 完全一致。
+        // 钩子由 installSessionHooks(同一个 session) 装，两处必须用同一份解析。
+        partition,
         persistStorage: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
@@ -5072,6 +5203,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
 
     // Intercept window.open / new-window → create new tab instead
     view.webContents.setWindowOpenHandler(({ url: urlToOpen, features }) => {
+      // 身份从 opener 自己的 session 反查（同上：能推导就不要传参）。
+      const openerProfile = self.profileOfSession(view.webContents.session) || undefined;
       // 派生标签页跟**打开它的那一个**走：可见页里弹出来的照旧弹到人眼前
       // （浏览器惯例），后台页里弹出来的留在后台 —— agent 流程里登录/预览/
       // 下载这类弹窗极多，每弹一个就抢一次视野等于人没法用电脑。
@@ -5102,6 +5235,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const childId = self.newTab(urlToOpen, {
         show: shouldShowChildTab({ openerIsVisible: tabId === self.activeTab }),
         group: parentGroup,
+        ...(openerProfile ? { profile: openerProfile } : {}),
         ...(popupRect ? { popupRect } : {}),
       });
       // Track which source tab opened a new tab so `executeAction` can report the
@@ -6140,6 +6274,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       // isAlive 守卫不是洁癖：视图在遍历这一圈时被销毁，getURL/getTitle 会抛，
       // 一条抛错会让整个 list_tabs 失败，等于别的 tab 也一起消失。
       const live = isAlive(view);
+      // 非公共池才报 profile：公共是绝大多数，字段省下来是每次 list 的 token。
+      const profile = live ? this.profileOfSession(view.webContents.session) : null;
+      // 无痕组单独标记：agent 和人看到 `private:true` 才知道"关掉它就没了"。
+      const isPrivate = g.kind === 'private';
       const pending = this.pendingNavUrl(id);
       list.push({
         id,
@@ -6149,6 +6287,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         // 归属：'human' = 人的页，'agent:<session>' = 某个 agent 的工作区。
         // agent 靠它判断"这一页是不是我的"，人靠它在标签栏归拢。
         group: gid,
+        ...(profile && profile !== profileUtil.PUBLIC ? { profile } : {}),
+        ...(isPrivate ? { private: true } : {}),
         group_label: g.label,
         ...(g.color ? { group_color: g.color } : {}),
         ...(g.capped === true && g.limit ? { group_limit: g.limit } : {}),
