@@ -229,7 +229,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_tabs',
     title: 'Tabs',
-    description: 'Tabs: list/new/close/switch/window. Yours are grouped and capped; new never steals the view unless show:true.',
+    description: 'Tabs: list/new/close/switch/window. Grouped, capped; new stays background unless show. new+profile = separate cookie jar.',
     // 合并前是 4 个工具（list / new / close / set_active），每个只承载一个动词。
     // 合并后 destructiveHint 只能是 false —— 否则 op=list 也会被标成破坏性操作；
     // close 的破坏性写在 description 里。这是合并的唯一语义代价，接受。
@@ -237,11 +237,12 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list/new/close/switch/window; switch = default.' },
-        tab: { type: 'integer', description: 'close / switch: the target tab id; omit → session default.' },
-        url: { type: 'string', description: 'new: open at this URL (default about:blank).' },
-        show: { type: 'boolean', description: 'new: bring it to the front (default: background); switch: same (default: false).' },
-        visible: { type: 'boolean', description: 'window: true = show, false = hide.' }
+        op: { type: 'string', enum: ['list', 'new', 'close', 'switch', 'window'], description: 'list | new | close | switch | window; switch = default.' },
+        tab: { type: 'integer', description: 'close/switch: tab id; omit → session default.' },
+        url: { type: 'string', description: 'new: URL (default about:blank).' },
+        show: { type: 'boolean', description: 'new/switch: bring to front.' },
+        visible: { type: 'boolean', description: 'window: true=show.' },
+        profile: { type: 'string', description: 'new: private cookie jar; same name = same jar; omit = public.' }
       },
       required: ['op']
     }
@@ -249,7 +250,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_network',
     title: 'Inspect network',
-    description: 'Query captured HTTP requests: list/get/clear/configure. Headers and POST bodies captured; sensitive headers redacted. Each op reads its own group.',
+    description: 'Captured HTTP: list/get/clear/configure; headers + POST bodies, sensitive redacted.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
