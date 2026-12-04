@@ -5024,10 +5024,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 也不计入上限。ensure 是唯一入口。
     let partition = config.viewPartition;
     if (opts.profile && opts.profile !== profileUtil.PUBLIC) {
-      if (this._pool) {
-        this._pool.ensure(opts.profile);   // 可能抛 profile_limit / invalid_profile
-        partition = this._pool.partitionOf(opts.profile);
+      if (!this._pool) {
+        // 没有池子就**不能**悄悄落到公共池：调用方点名了身份，静默给一份别人的
+        // 登录态是最坏的失败形态。这里只会在单测/非 Electron 环境发生。
+        throw new profileUtil.ProfileError('profile_not_supported', 'named profiles require the session pool');
       }
+      this._pool.ensure(opts.profile);   // 可能抛 profile_limit / invalid_profile / profile_busy
+      partition = this._pool.partitionOf(opts.profile);
     }
     const view = createView({
       webPreferences: {

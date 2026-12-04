@@ -761,7 +761,17 @@ function createWindow() {
     limit: profileUtil.limitFromEnv(process.env),
     userDataDir: config.userDataDir,
     // 新池建好立刻装钩子：下载/权限/client-hint 都必须按 session 各一套。
-    onSession: (ses) => pageManager.installSessionHooks(ses),
+    onSession: (ses, name) => {
+      pageManager.installSessionHooks(ses);
+      // 记一条轨迹：事后要能回答"这个账号什么时候出现的、partition 是哪个"。
+      // 只记名字与 partition 尾号 —— cookie 值永不进日志（AC-SEC-02）。
+      try {
+        recordDiag('profile_created', {
+          profile: name,
+          partition_tail: String(profilePool.partitionOf(name)).slice(-8),
+        });
+      } catch (_) { /* 日志失败不影响建池 */ }
+    },
   });
   pageManager.setSessionPool(profilePool);
   profilePool.base();

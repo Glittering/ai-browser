@@ -10,7 +10,7 @@ import actParams from '../shared/act_params.cjs';
 import findRefUtil from '../shared/find_ref.cjs';
 // 错误日志：RPC 层异常必须落盘（此前只回一句 JSON-RPC error，现场永久丢失），
 // 每次调用的摘要进环形缓冲，作为崩溃时的上下文。
-import { recordError, noteCall, recentErrors, flightBegin, flightEnd } from './error_log.js';
+import { recordError, recordDiag, noteCall, recentErrors, flightBegin, flightEnd } from './error_log.js';
 // 默认目标标签页的判据（explicit > session > active > first），理由与两条不可
 // 退让的约束见 shared/tab_route.cjs 顶部（多 agent 并用时"目标被别人改掉"）。
 import tabRoute from '../shared/tab_route.cjs';
@@ -655,10 +655,25 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               visibleIsStartup: pageManager.activeTab !== null &&
                 pageManager.activeTab === pageManager.startupTab,
             });
+            // 身份：显式 params.profile > 连接默认 > public。
+            // 这里必须归一化并**明确报错**：非法名字静默退回 public 是最坏的失败形态
+            // （agent 以为自己在 acct-1，实际在用人的登录态）。
+            //
+            // 顺序上必须**先定身份再定组**：组记着自己出生时的身份（收养要求一致），
+            // 反过来的话"连接默认 a1、这一页显式 public"会生出一个标着 a1、页却在
+            // 公共池的组，下次同 scope 收养时就对不上了。
+            let profileName = connProfile;
+            if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
+              try { profileName = profileUtil.normalizeName(params.profile); }
+              catch (e) {
+                send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'invalid_profile', data: { reason: 'invalid_profile', message: String(e.message || e) } } });
+                break;
+              }
+            }
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
             const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: connProfile }) : null;
+              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: profileName }) : null;
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
@@ -692,16 +707,6 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 },
               });
               break;
-            }
-            // 身份：显式 params.profile > 连接默认 > public。
-            // 这里必须归一化并**明确报错**：非法名字静默退回 public 是最坏的失败形态。
-            let profileName = connProfile;
-            if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
-              try { profileName = profileUtil.normalizeName(params.profile); }
-              catch (e) {
-                send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'invalid_profile', data: { reason: 'invalid_profile', message: String(e.message || e) } } });
-                break;
-              }
             }
             let newTabId;
             try {
@@ -915,6 +920,14 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             }
             try {
               const cleared = await pool.remove(name);
+              // 轨迹：删池是破坏性的，事后必须能查到"什么时候删的"。
+              try {
+                recordDiag('profile_deleted', {
+                  profile: name,
+                  partition_tail: String(pool.partitionOf(name)).slice(-8),
+                  cookies_cleared: cleared && cleared.cookies,
+                });
+              } catch (_) { /* 同上 */ }
               send({ jsonrpc: '2.0', id, result: { ok: true, profile: name, cleared } });
             } catch (e) {
               send({

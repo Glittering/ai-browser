@@ -317,7 +317,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         } catch (e) {
           // group-full 这类执行期错误必须回到 agent 为止，以 isError 工具结果
           // 呈现（tool-result-form），而不是逃成 JSON-RPC protocol error。
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          //
+          // 错误码在 message 里，可操作的细节在 data 里（reason / profile / message）。
+          // 只回 message 的话，agent 看到 `Error: invalid_profile` 仍然不知道该改
+          // 名字、该删池还是该换 tab；把 data.message 一起带上它才能自己修好。
+          const d = (e && e.data) || {};
+          const reason = d.reason || (e && e.message) || 'error';
+          const msg = d.message && d.message !== reason ? reason + ' — ' + d.message : reason;
+          return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };
         }
       }
       if (op === 'close') {

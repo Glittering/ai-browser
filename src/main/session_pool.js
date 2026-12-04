@@ -44,6 +44,7 @@ class SessionPool {
     this._bySession = new WeakMap();     // Session -> name
     this._meta = new Map();              // name -> { created_at }
     this._pendingDelete = [];            // partition 字符串，下次启动尽力清目录
+    this._deleting = new Set();          // 正在删的名字（删除要 await 清存储，期间不许再开）
     this._base = null;
     this._load();
   }
@@ -69,6 +70,13 @@ class SessionPool {
   ensure(name) {
     const id = profileUtil.orPublic(name);
     if (id === profileUtil.PUBLIC) return this.base();
+
+    // 正在删的那个名字不能"顺手开一个"：清存储是异步的，这时候拿到的
+    // Session 会在几百毫秒后被清空 —— 页面看着开好了、登录态却在脚下消失。
+    // 报一个可区分的错误让调用方重试，比静默给一个将被清空的池安全。
+    if (this._deleting.has(id)) {
+      throw new profileUtil.ProfileError('profile_busy', `profile "${id}" is being deleted; retry in a moment`);
+    }
 
     const hit = this._sessions.get(id);
     if (hit) return hit;
@@ -166,19 +174,35 @@ class SessionPool {
     }
     const session = this._sessions.get(id);
     if (!session) {
+      // 注册表里有、这次还没建过 Session（重启后直接来删）——不能当成"不存在"：
+      // 磁盘上那个分区的登录态还在，报 profile_not_found 会让人以为删成功了。
+      if (this._meta.has(id)) {
+        this._meta.delete(id);
+        const partition = this.partitionOf(id);
+        this._pendingDelete.push(partition);
+        this._save();
+        return { profile: id, cookies: 0, storages: 0, cache: false, partition };
+      }
       throw new profileUtil.ProfileError('profile_not_found', `no such profile: ${id}`);
     }
     if (opts.inUse) {
       throw new profileUtil.ProfileError('profile_in_use', `profile "${id}" still has open tabs`);
     }
 
-    const cleared = await this._clearSession(session);
+    // 顺序很重要：先摘名字、再清存储。反过来的话，清理 await 期间并发
+    // ensure(同一个名字) 会拿回这个马上要被清空的 Session（见 ensure 的注释）。
+    this._deleting.add(id);
     this._sessions.delete(id);
     this._meta.delete(id);
-    try { this._bySession.delete(session); } catch (_) { /* WeakMap.delete 不该抛 */ }
     this._pendingDelete.push(this.partitionOf(id));
     this._save();
-    return { profile: id, ...cleared };
+    try { this._bySession.delete(session); } catch (_) { /* WeakMap.delete 不该抛 */ }
+    try {
+      const cleared = await this._clearSession(session);
+      return { profile: id, ...cleared };
+    } finally {
+      this._deleting.delete(id);
+    }
   }
 
   async _clearSession(session) {

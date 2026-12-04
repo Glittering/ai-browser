@@ -149,10 +149,52 @@ describe('删除（AC-API-06/07）', () => {
     expect(s.__state.storageCleared).toBe(0);
   });
 
+  // 删除要 await 清存储（几百毫秒）。这期间并发 ensure 同一个名字，老实现会
+  // 把正在被清空的 Session 返回给调用方 —— 页面开好了，登录态随后在脚下消失。
+  it('删除进行中再 ensure 同一个名字：明确报 profile_busy，不给将被清空的 Session', async () => {
+    const { pool } = makePool();
+    const first = pool.ensure('a1');
+    let release = () => {};
+    first.clearStorageData = () => new Promise((r) => { release = () => { first.__state.storageCleared += 1; r(); }; });
+    const pending = pool.remove('a1');
+    // 让 remove 走到 clearStorageData（它前面还有一次 cookies.get 的 await）
+    await new Promise((r) => setImmediate(r));
+    expect(() => pool.ensure('a1')).toThrow(/being deleted/);
+    release();
+    await pending;
+    // 删完就能正常再开
+    expect(pool.ensure('a1')).toBeTruthy();
+  });
+
   it('公共池不可删；不存在的池报 profile_not_found', async () => {
     const { pool } = makePool();
     await expect(pool.remove('public')).rejects.toMatchObject({ code: 'public_protected' });
     await expect(pool.remove('nope')).rejects.toMatchObject({ code: 'profile_not_found' });
+  });
+
+  // 重启后直接删（没有先 list 过）是最容易漏的一条：注册表里有名字、这次还没建
+  // Session。老实现报 profile_not_found，调用方会以为"没有这个池"，而磁盘上那份
+  // 登录态其实还在 —— 接下来同名重开还是登录状态，用户以为删失败了。
+  it('注册表里有、这次还没建 Session 的池：删得掉，且同名重开是空池', async () => {
+    const dir = tmpDir();
+    const first = makePool({ userDataDir: dir });
+    first.pool.ensure('a1');
+    expect(first.pool.has('a1')).toBe(true);
+
+    // 模拟重启：新池从注册表把名字读回来，但还没 ensure 过
+    const second = makePool({ userDataDir: dir });
+    expect(second.pool.has('a1')).toBe(false);
+    const r = await second.pool.remove('a1');
+    expect(r.profile).toBe('a1');
+    expect(r.cookies).toBe(0);
+
+    // 注册表里也不该再留着它（要在重开之前看：重开会重新登记）
+    const reg = JSON.parse(fs.readFileSync(path.join(dir, 'profiles.json'), 'utf8'));
+    expect(Object.keys(reg.profiles || {})).not.toContain('a1');
+
+    // 删完再重开：工厂被重新调用（新 Session），而不是沿用旧的那一份
+    second.pool.ensure('a1');
+    expect(second.created.filter((p) => p === second.pool.partitionOf('a1')).length).toBe(1);
   });
 });
 
