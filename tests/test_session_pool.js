@@ -200,3 +200,18 @@ describe('findPartitionDir：只在 Partitions 下找，且不猜单一编码', 
     expect(findPartitionDir(root, 'persist:nope')).toBe(null);
   });
 });
+
+describe('注册表里的名字即使这次没开页也要出现在 list（退出固化依赖它）', () => {
+  it('重启后 list 仍能看到上次的池，并懒建出 session', () => {
+    const dir = tmpDir();
+    const first = makePool({ userDataDir: dir });
+    first.pool.ensure('a1');
+    expect(fs.existsSync(path.join(dir, 'profiles.json'))).toBe(true);
+
+    const second = makePool({ userDataDir: dir });
+    const rows = second.pool.list();
+    const row = rows.find((r) => r.profile === 'a1');
+    expect(row, '上次用过的池必须出现在列表里').toBeTruthy();
+    expect(row.session, 'list 时懒建 session，退出固化才拿得到它').toBeTruthy();
+  });
+});

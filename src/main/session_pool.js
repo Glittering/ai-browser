@@ -13,11 +13,9 @@
 // 为什么注册表不是真相：
 //   它可能丢、可能写一半、可能被手删。partition 由名字纯函数推导（profile.cjs），
 //   所以注册表丢了的后果只是"列表里看不到名字"，而不是"账号掉登录"。
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
-const profileUtil = require('../shared/profile.cjs');
+import fs from 'node:fs';
+import path from 'node:path';
+import profileUtil from '../shared/profile.cjs';
 
 const REGISTRY_VERSION = 1;
 
@@ -131,7 +129,15 @@ class SessionPool {
       created_at: null,
       session: this.base(),
     }];
-    for (const [name, session] of this._sessions) {
+    // 注册表里的名字也要列：它们是"上次用过、这次还没开页"的账号。
+    // 退出固化靠 list() 拿到全部 session —— 漏掉这些，就等于这些账号
+    // 每次重启都掉登录（而这正是我们要修的症状）。
+    const names = new Set([...this._sessions.keys(), ...this._meta.keys()]);
+    for (const name of names) {
+      let session = this._sessions.get(name) || null;
+      if (!session) {
+        try { session = this.ensure(name); } catch (_) { session = null; }
+      }
       const meta = this._meta.get(name);
       out.push({
         profile: name,
@@ -288,4 +294,4 @@ function findPartitionDir(root, partition) {
   return null;
 }
 
-module.exports = { SessionPool, REGISTRY_VERSION, findPartitionDir };
+export { SessionPool, REGISTRY_VERSION, findPartitionDir };
