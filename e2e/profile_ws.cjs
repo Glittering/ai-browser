@@ -47,7 +47,7 @@ const HOME = page('ProfileHome', `
 `);
 
 // iframe 里写 cookie：验"帧里的写入落在这一页的池"
-const FRAME = page('Frame', `<script>document.cookie='from_frame=1; path=/; max-age=3600';</script>frame`);
+const FRAME = page('Frame', `<script>document.cookie='from_frame='+Math.random().toString(36).slice(2)+'; path=/; max-age=3600';</script>frame`);
 
 function startServer() {
   return new Promise((resolve) => {
@@ -147,6 +147,22 @@ async function main() {
     const r = await evalIn(tab, 'document.cookie');
     return r.value === undefined ? '' : String(r.value);
   };
+  // 建页/导航之后立刻读 cookie 会读到 about:blank 的空串 —— 这不是隔离失败，
+  // 是导航还没提交。等到"出现了期望的内容"或超时为止。
+  const cookieUntil = async (tab, needle, timeoutMs = 4000) => {
+    const t0 = Date.now();
+    let last = '';
+    while (Date.now() - t0 < timeoutMs) {
+      last = await cookieOf(tab);
+      if (!needle || last.includes(needle)) return last;
+      await sleep(200);
+    }
+    return last;
+  };
+  const cookieValue = (jar, name) => {
+    const m = String(jar).split(/;\s*/).find((kv) => kv.startsWith(name + '='));
+    return m ? m.slice(name.length + 1) : '';
+  };
   const setCookieVia = async (tab, k, v) => {
     // 服务端 Set-Cookie（持久），比页面 document.cookie 写入更接近真实站点
     await call('ui.navigate', { tab, url: `${H1}/set?k=${encodeURIComponent(k)}&v=${encodeURIComponent(v)}` });
@@ -169,21 +185,22 @@ async function main() {
   const t2 = (resultOf(await newTab('a2', `${H1}/read`)) || {}).tab;
   await setCookieVia(t1.tab, 'sess', 'a1token');
   const c1 = await cookieOf(t1.tab);
-  const c2 = await cookieOf(t2);
+  const cookieA2 = await cookieOf(t2);
   check('a1 自己的页能读到 sess', c1.includes('sess=a1token'), c1);
-  check('a2 读不到 a1 的 cookie', !c2.includes('sess=a1token'), c2 || '(empty)');
+  check('a2 读不到 a1 的 cookie', !cookieA2.includes('sess=a1token'), cookieA2 || '(empty)');
 
   console.log('\n[AC-ISO-02 同名同池共享]');
   const t1b = (resultOf(await newTab('a1', `${H1}/read`)) || {}).tab;
-  const c1b = await cookieOf(t1b);
+  const c1b = await cookieUntil(t1b, 'sess=a1token');
   check('同池第二页读到同一 cookie', c1b.includes('sess=a1token'), c1b);
 
   console.log('\n[AC-ISO-03 公共池互不可见]');
   const tp = (resultOf(await newTab(undefined, `${H1}/read`)) || {}).tab;
   const cp = await cookieOf(tp);
   check('公共页读不到 a1 的 cookie', !cp.includes('sess=a1token'), cp || '(empty)');
-  check('公共页回执 profile=public', (await tabById(tp)) && !(await tabById(tp)).profile,
-    JSON.stringify(await tabById(tp)));
+  const tpRow = await tabById(tp);
+  check('公共页在 list_tabs 里不带 profile 字段', tpRow && tpRow.profile === undefined,
+    JSON.stringify(tpRow && tpRow.profile));
 
   console.log('\n[AC-ISO-04 localStorage 同池共享、异池隔离]');
   await evalIn(t1.tab, "localStorage.setItem('k','v1'); 'ok'");
@@ -194,6 +211,8 @@ async function main() {
 
   console.log('\n[AC-INH-03/04/05 弹窗与派生页继承]');
   const before = new Set((await tabs()).map((t) => t.id));
+  await call('ui.navigate', { tab: t1.tab, url: `${H1}/` });
+  await sleep(900);
   await call('ui.act', { tab: t1.tab, action: 'click', target: 'lnk' });
   await sleep(1200);
   const afterLink = (await tabs()).filter((t) => !before.has(t.id));
@@ -233,18 +252,21 @@ async function main() {
   await sleep(700);
   await call('ui.close_tab', { tab: tc });
   const tc2 = (resultOf(await newTab('a1', `${H1}/read`)) || {}).tab;
-  const cKeep = await cookieOf(tc2);
+  const cKeep = await cookieUntil(tc2, 'keep=yes');
   check('关掉再开同 profile 仍带 cookie', cKeep.includes('keep=yes'), cKeep);
 
   console.log('\n[iframe 内的写入落在本池]');
   const tf = (resultOf(await newTab('a1', `${H1}/`)) || {}).tab;
-  await sleep(1200);
-  const cFrame = await cookieOf(tf);
-  check('iframe 写的 from_frame 落在 a1', cFrame.includes('from_frame=1'), cFrame);
+  const cFrame = await cookieUntil(tf, 'from_frame=');
+  const vFrameA1 = cookieValue(cFrame, 'from_frame');
+  check('iframe 写的 from_frame 落在 a1', !!vFrameA1, cFrame);
   const tf2 = (resultOf(await newTab('a2', `${H1}/`)) || {}).tab;
-  await sleep(1200);
-  const cFrame2 = await cookieOf(tf2);
-  check('a2 看不到 iframe 写的 cookie', !cFrame2.includes('from_frame=1'), cFrame2 || '(empty)');
+  const cFrame2 = await cookieUntil(tf2, 'from_frame=');
+  const vFrameA2 = cookieValue(cFrame2, 'from_frame');
+  // 同一个 fixture 里每个池各写各的：两边都有，但值不同 —— 这才证明"帧里的写入
+  // 落在本页的池里"，而不是"所有人共用一份"或"谁都没写进去"。
+  check('a2 的那份是它自己写的（值不同）', !!vFrameA2 && vFrameA2 !== vFrameA1,
+    `a1=${vFrameA1} a2=${vFrameA2}`);
 
   console.log('\n[AC-API-02 导航不能换池]');
   const beforeUrl = (await tabById(t2)) && (await tabById(t2)).url;
@@ -263,12 +285,13 @@ async function main() {
   check('带空格的名字被拒绝', !!bad2 && /invalid_profile/.test(JSON.stringify(bad2)), JSON.stringify(bad2));
 
   console.log('\n[AC-API-04 上限]');
-  // public + a1 + a2 + acct-1 = 4 个（public 不占名额，所以还差一个才到 4 个具名上限）
-  const over = errorOf(await newTab('a5', `${H1}/read`));
+  // 具名池已有 a1 / a2 / acct-1（3 个），补一个 a3 到 4 个（= AI_BROWSER_MAX_PROFILES）
+  const fill = resultOf(await newTab('a3', `${H1}/read`));
+  check('第 4 个具名池可以建', !!fill && fill.profile === 'a3', JSON.stringify(fill && fill.profile));
+  const over = errorOf(await newTab('a4', `${H1}/read`));
   const overText = JSON.stringify(over || {});
-  check('到上限后明确报 profile_limit（或本用例已用满）',
-    /profile_limit/.test(overText) || /a5.*ok/.test(JSON.stringify(resultOf(await newTab('a5', `${H1}/read`)) || {})),
-    overText);
+  check('第 5 个报 profile_limit', /profile_limit/.test(overText), overText);
+  check('上限错误里带释放方法', /delete one|profile_delete|profile limit reached/i.test(overText), overText);
 
   console.log('\n[AC-API-06/07 删池]');
   const delInUse = resultOf(await call('ui.profile_delete', { profile: 'a2' }));
@@ -287,12 +310,41 @@ async function main() {
   check('删除后同名重开 cookie 为空', !cAfterDel.includes('xhost=1'), cAfterDel || '(empty)');
 
   console.log('\n[AC-INH-08/09 连接默认身份（hello）]');
-  // 新开一条连接显式 hello：这条连接的第一页必须落在 hello 指定的池里
-  const helloRes = resultOf(await call('ui.hello', { label: 'e2e-profile-default', profile: 'a1', auto_workspace: true }));
-  check('hello 回执带 profile', helloRes && helloRes.profile === 'a1', JSON.stringify(helloRes));
-  const autoTabs = (await tabs()).filter((t) => t.group && String(t.group).includes('e2e-profile-default'));
-  check('hello 后的自动工作页落在 a1', autoTabs.length > 0 && autoTabs.every((t) => t.profile === 'a1'),
+  // 必须开**第二条连接**：本连接早就绑过工作页了，auto_workspace 不会再发一次。
+  const WS = require('ws');
+  const openClient = async (hello) => {
+    const ws = new WS(`ws://127.0.0.1:${WS_PORT}`);
+    await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+    let id = 0;
+    const c = (method, params) => new Promise((resolve) => {
+      const myId = ++id;
+      const onMsg = (raw) => {
+        const m = JSON.parse(raw.toString());
+        if (m.id === myId) { ws.off('message', onMsg); resolve(m); }
+      };
+      ws.on('message', onMsg);
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id: myId, method, params }));
+    });
+    const h = await c('ui.hello', hello);
+    return { ws, c, hello: h };
+  };
+
+  const c2 = await openClient({ label: 'e2e-default', key: 'e2e-default-key', profile: 'a1', auto_workspace: true });
+  const h2 = resultOf(c2.hello);
+  check('hello 回执带归一杯里的 profile', h2 && h2.profile === 'a1', JSON.stringify(h2));
+  // 第一条"需要 tab 的调用"会触发自动工作页
+  const wsNote = resultOf(await c2.c('ui.get_tree', { subset: 'interactive' })) || {};
+  const note = wsNote.workspace || null;
+  check('自动工作页落在 a1', note && note.profile === 'a1', JSON.stringify(note));
+  const autoTabs = (await tabs()).filter((t) => note && t.id === note.tab);
+  check('该页在 list_tabs 里也是 a1', autoTabs.length === 1 && autoTabs[0].profile === 'a1',
     JSON.stringify(autoTabs.map((t) => ({ id: t.id, p: t.profile }))));
+  check('hello 回执带 group_id', h2 && !!h2.group_id, String(h2 && h2.group_id));
+
+  // AC-INH-09：进程默认 a1，显式传 public 是逃生门
+  const esc = resultOf(await c2.c('ui.new_tab', { url: `${H1}/read`, profile: 'public' })) || {};
+  check('显式 public 落在公共池', esc.profile === 'public', JSON.stringify(esc.profile));
+  c2.ws.close();
 
   console.log('\n[AC-REG-02 公共池名不变]');
   const rows2 = (resultOf(await call('ui.profile_list', {})) || {}).profiles || [];

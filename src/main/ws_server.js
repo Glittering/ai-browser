@@ -195,7 +195,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // 连接级默认身份。归一化失败要**明确报错**（不能静默退回公共池：
       // agent 会以为自己在 acct-1，实际用的是人的登录态）。
       let prof = null;
-      if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
+      // 显式给了就一定要归一化 —— 包括空串：把 `""` 当"没传"是宽容，代价是
+      // agent 拼错变量（`profile: someVar` 为 undefined/''）时静默落回公共池，
+      // 而它以为自己已经指定了账号。空串按 invalid_profile 拒绝更安全。
+      if (params.profile !== undefined && params.profile !== null) {
         try { prof = profileUtil.normalizeName(params.profile); }
         catch (e) { return { ok: false, error: 'invalid_profile', message: e.message }; }
       }
@@ -663,7 +666,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 反过来的话"连接默认 a1、这一页显式 public"会生出一个标着 a1、页却在
             // 公共池的组，下次同 scope 收养时就对不上了。
             let profileName = connProfile;
-            if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
+            if (params.profile !== undefined && params.profile !== null) {
               try { profileName = profileUtil.normalizeName(params.profile); }
               catch (e) {
                 send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'invalid_profile', data: { reason: 'invalid_profile', message: String(e.message || e) } } });

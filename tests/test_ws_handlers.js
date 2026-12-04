@@ -519,6 +519,16 @@ describe('身份池的 WS 契约', () => {
     expect(captured.profile).toBe('acct-1');
   });
 
+  // 空串不能当成"没传"：agent 的 profile 常常来自变量，未赋值时是 ''。
+  // 静默落回公共池 = 它以为在用自己的账号，其实在用人的登录态。
+  it('W-PROF-4b: 显式空串按 invalid_profile 拒绝，不退回连接默认', async () => {
+    let called = 0;
+    pm.newTab = () => { called += 1; return 1; };
+    const r = await rpc(client, 'ui.new_tab', { profile: '' });
+    expect(r.error.message).toBe('invalid_profile');
+    expect(called).toBe(0);
+  });
+
   it('W-PROF-5: 非法名字不建页', async () => {
     let called = 0;
     pm.newTab = () => { called += 1; return 1; };
