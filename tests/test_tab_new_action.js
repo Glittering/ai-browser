@@ -61,3 +61,73 @@ describe('tab:new 的判据', () => {
     expect(handleTabNew().ok).toBe(false);
   });
 });
+
+// 2026-12-04：无痕组里开不出第二页（用户报的）。两条路都钉住 ——
+//   浮层上的「+」显式点名组；标签栏的「+」跟着当前页走（只认无痕组）。
+// 判据的关键是"**不**跟着走"的那两种情况：agent 组与人的普通页。
+describe('tab:new 进已有组（TN-6..）', () => {
+  function makePmWithGroups() {
+    const calls = [];
+    const kinds = { 'private:1': 'private', 'agent:7': 'agent' };
+    return {
+      calls,
+      newTab: (url) => { calls.push({ kind: 'plain', url }); return 1; },
+      newPrivateTab: (url) => { calls.push({ kind: 'private', url }); return 2; },
+      newTabInGroup: (g, url) => { calls.push({ kind: 'inGroup', group: g, url }); return 9; },
+      groupMeta: (g) => ({ id: g, kind: kinds[g] || 'agent', label: g }),
+    };
+  }
+
+  it('TN-6 显式 group：走 newTabInGroup，不新建组也不新建池', () => {
+    const pm = makePmWithGroups();
+    const r = handleTabNew({ pageManager: pm, startUrl: 'https://example.com' }, { group: 'private:1' });
+    expect(r).toEqual({ ok: true, group: 'private:1', tab: 9 });
+    expect(pm.calls).toEqual([{ kind: 'inGroup', group: 'private:1', url: 'https://example.com' }]);
+  });
+
+  it('TN-7 显式 group 但这一版没有该能力：明确报错，不静默落公共池', () => {
+    const pm = makePm();
+    const notes = [];
+    const r = handleTabNew({ pageManager: pm, notify: (m) => notes.push(m) }, { group: 'private:1' });
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe('group_not_supported');
+    expect(pm.calls).toEqual([]);
+    expect(notes.length).toBe(1);
+  });
+
+  it('TN-8 当前页在无痕组 → 「+」跟着进同一组（浏览器惯例）', () => {
+    const pm = makePmWithGroups();
+    const r = handleTabNew({
+      pageManager: pm,
+      startUrl: 'about:blank',
+      activeGroup: () => 'private:1',
+    });
+    expect(r).toEqual({ ok: true, group: 'private:1', tab: 9 });
+    expect(pm.calls[0].kind).toBe('inGroup');
+  });
+
+  it('TN-9 当前页在 agent 组 / 人的页 → 不跟（人的页跑进 agent 组会打乱它的页数与清理）', () => {
+    for (const gid of ['agent:7', null]) {
+      const pm = makePmWithGroups();
+      const r = handleTabNew({ pageManager: pm, activeGroup: () => gid });
+      expect(r, String(gid)).toEqual({ ok: true });
+      expect(pm.calls, String(gid)).toEqual([{ kind: 'plain', url: undefined }]);
+    }
+  });
+
+  it('TN-10 activeGroup 自己抛错也不许把开页带崩（按普通开页处理）', () => {
+    const pm = makePmWithGroups();
+    const r = handleTabNew({ pageManager: pm, activeGroup: () => { throw new Error('boom'); } });
+    expect(r).toEqual({ ok: true });
+    expect(pm.calls[0].kind).toBe('plain');
+  });
+
+  it('TN-11 group 传空串/非字符串 = 没点名（不能因此报错，也不能乱进组）', () => {
+    for (const v of ['', 0, null, undefined, {}, []]) {
+      const pm = makePmWithGroups();
+      const r = handleTabNew({ pageManager: pm }, { group: v });
+      expect(r, JSON.stringify(v)).toEqual({ ok: true });
+      expect(pm.calls[0].kind, JSON.stringify(v)).toBe('plain');
+    }
+  });
+});

@@ -1991,3 +1991,51 @@ describe('无痕组（private）', () => {
     expect(pm._groups.size, '失败时不许留下空组').toBe(before);
   });
 });
+
+// 2026-12-04：无痕组里开第二页（用户报「想在无痕组里操作，做不到」）。
+// 关键不是"能再开一页"，而是**必须是同一份身份** —— 换个池就等于换了个人。
+describe('同组开页（newTabInGroup）', () => {
+  function poolOf(ensured) {
+    return {
+      ensure: (n) => { ensured.push(n); },
+      partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null,
+      remove: () => Promise.resolve({}),
+    };
+  }
+
+  it('PM-PRIV-4: 无痕组里再开一页 → 同组、同池（同一个 session）', () => {
+    const ensured = [];
+    pm.setSessionPool(poolOf(ensured));
+    const a = pm.newPrivateTab('https://example.com/a');
+    const gid = pm.groupOfTab(a);
+
+    const b = pm.newTabInGroup(gid, 'https://example.com/b');
+    expect(b).not.toBe(a);
+    expect(pm.groupOfTab(b), '必须留在同一组').toBe(gid);
+    expect(ensured[1], '身份要沿用组上的那个临时池').toBe(ensured[0]);
+    // 身份池的物证：两个页用的是**同一个 partition**（Electron 里 partition 就是
+    // session 的键，同键必同 session）。假 electron 的 `session` 每次访问都新建
+    // 对象，所以比对象引用会假红 —— 比 partition 才对得上真实语义。
+    const partOf = (id) => pm.tabs.get(id).opts.webPreferences.partition;
+    expect(partOf(b)).toBe(partOf(a));
+    expect(partOf(a)).not.toMatch(/^persist:/);
+    expect(pm.tabsInGroup(gid).length).toBe(2);
+  });
+
+  it('PM-PRIV-5: 组不存在 → group_not_found，且不留下半成品页', () => {
+    const ensured = [];
+    pm.setSessionPool(poolOf(ensured));
+    const before = pm.tabs.size;
+    expect(() => pm.newTabInGroup('private:999', 'https://example.com')).toThrow(/no such tab group/);
+    expect(pm.tabs.size).toBe(before);
+  });
+
+  it('PM-PRIV-6: 人的组没有"组身份"可继承 → 按普通开页（公共池）', () => {
+    const ensured = [];
+    pm.setSessionPool(poolOf(ensured));
+    const id = pm.newTabInGroup('human', 'https://example.com');
+    expect(pm.groupOfTab(id)).toBe('human');
+    expect(ensured.length, '人的页不该建池').toBe(0);
+  });
+});

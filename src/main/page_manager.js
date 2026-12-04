@@ -977,6 +977,34 @@ class PageManager {
   }
 
   /**
+   * 在**已有的组**里再开一页（无痕组浮层上的「+」走这里）。
+   *
+   * 与 newPrivateTab 是两件不同的事：那个是"再开一间屋子"（新组 + 新池），
+   * 这个是"同一间屋子里再开一扇门" —— **不新建组、不新建池**，身份从组上继承。
+   * 无痕组尤其需要它：组里只有一页时，人在这个身份下开不了第二个页
+   * （点标签栏的「+」会落到公共池，那是另一个人）。
+   *
+   * 组满（agent 组的上限）时明确报错，不走"悄悄淘汰一页"那条路：淘汰是给
+   * 站点自己的弹窗用的（它们的脚本在等窗口），人点「+」应该看到一句解释。
+   */
+  newTabInGroup(groupId, url = null) {
+    if (!groupId || groupId === tabGroup.HUMAN_GROUP) return this.newTab(url);
+    const g = this._groups.get(groupId);
+    if (!g) {
+      throw new profileUtil.ProfileError('group_not_found', `no such tab group: ${groupId}`);
+    }
+    const cap = this.canOpenInGroup(groupId);
+    if (!cap.allowed) {
+      throw new profileUtil.ProfileError(
+        'group_full',
+        `this tab group is full (${cap.count}/${cap.limit}); close a page in it first`
+      );
+    }
+    // 身份从组上读：无痕组是 `~private-N`，具名组是 a1，人的组没有身份（走公共池）。
+    return this.newTab(url, { group: groupId, profile: g.profile || undefined });
+  }
+
+  /**
    * 找一个可以被收养的同身份组：同 scope、**没有活跃连接**、闲置够久。
    * 多个候选时取最近用过的 —— agent 刚用完的那一组最可能还想接着干。
    */

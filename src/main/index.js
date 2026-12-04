@@ -856,21 +856,29 @@ function createWindow() {
   });
 
   // === Tab bar IPC ===
+  // 状态栏提示：不能借 nav:state —— 那是个**完整状态快照**，缺字段会把地址栏
+  // 清空、前进后退变灰。IPC 回调里出任何错都只能走这条通道告诉人。
+  const notifyTabBar = (prefix, msg) => {
+    try {
+      if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+        tabBarView.webContents.send('tabbar:notice', prefix + msg);
+      }
+    } catch (_) { /* 提示失败不影响主流程 */ }
+  };
+
   // { private: true } = 人点的是「+无痕」。判据与失败回执在
   // main/tab_new_action.js（那里能被单测覆盖），这里只做接线。
   ipcMain.on('tab:new', (_e, opts) => {
     handleTabNew({
       pageManager,
       startUrl: START_URL,
-      notify: (msg) => {
-        try {
-          if (tabBarView && !tabBarView.webContents.isDestroyed()) {
-            // 专门的提示通道：不能借 nav:state —— 那是个**完整状态快照**，
-            // 缺字段会把地址栏清空、前进后退变灰。
-            tabBarView.webContents.send('tabbar:notice', '无法新建标签页：' + msg);
-          }
-        } catch (_) { /* 提示失败不影响主流程 */ }
+      // 「+」跟着当前页走：正看着无痕组里的页时，新页也进那个组、那份身份。
+      // 判据在 tab_new_action（只认 kind === 'private'），这里只回答"当前是哪组"。
+      activeGroup: () => {
+        const act = (pageManager.listTabs() || []).find((t) => t.active);
+        return act && act.group ? act.group : null;
       },
+      notify: (msg) => notifyTabBar('无法新建标签页：', msg),
     }, opts);
     refreshTabBar();
   });
@@ -910,6 +918,20 @@ function createWindow() {
     pageManager.closeTab(tabId);
     refreshTabBar();
     if (groupPanel) groupPanel.refresh();
+  });
+  // 浮层上的「+」：在同一组、同一份身份里再开一页。无痕组只能这样加页 ——
+  // 标签栏的「+」虽然也会跟着当前页走，但那要求人先切到那一组。
+  ipcMain.on('gp:new-tab', (_e, groupId) => {
+    try {
+      const id = pageManager.newTabInGroup(String(groupId || ''), START_URL);
+      // 人点这个按钮就是想看新页：收起浮层、切过去。留在浮层上会盖住刚开的那页。
+      if (groupPanel) groupPanel.hide();
+      if (typeof id === 'number') pageManager.setActive(id);
+    } catch (e) {
+      notifyTabBar('无法在这一组新建页面：', String((e && e.message) || e));
+      console.error('[index] new tab in group failed:', (e && e.message) || e);
+    }
+    refreshTabBar();
   });
 
   // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，

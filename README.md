@@ -642,7 +642,9 @@ Names are normalized (NFKC + trim + lowercase, so `Acct-1` and `acct-1` are the 
 **Humans get the same thing with one click**: the glasses icon right of `+` in the tab bar opens an
 **incognito group** — its own cookie jar in memory (no `persist:` partition, nothing written to
 `profiles.json`), its own grey "无痕 N" pill, recycled the moment you close its last tab, up to 8 at
-a time (`AI_BROWSER_MAX_INCOGNITO`). It isolates cookies and local storage only — same IP, same UA;
+a time (`AI_BROWSER_MAX_INCOGNITO`). To add another page *inside* that group, use the "＋ 新建一页"
+row at the bottom of its panel — or just hit "+" while an incognito tab is active (it stays in the
+group); `ui.new_tab {"group":"private:1"}` does the same from the CLI. It isolates cookies and local storage only — same IP, same UA;
 it is not Tor.
 
 ---

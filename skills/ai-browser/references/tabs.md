@@ -73,6 +73,11 @@ agent 也能要一份（裸 WS / CLI）：`ui.new_tab {"url":"...","private":tru
 没有暴露这个参数**：agent 要"自己的账号"应该用具名 profile（可复用、有登录态），
 无痕是给"不想留下任何东西"的场景准备的。
 
+在这个组里再开一页（同一份身份）：`ui.new_tab {"url":"https://…","group":"private:1"}`
+—— 组 id 从 `ui.list_tabs` 的 `group` 字段拿，回执里的 `profile` 与组里其它页相同。
+`group` 和 `profile` 互斥（组已经有身份了，再指定一个等于自相矛盾，会报 `invalid_params`）。
+人的入口是组浮层底部的「＋ 新建一页」，或者正看着这一组的页时点标签栏的 "+"。
+
 排查：`ui.profile_list` 里带 `ephemeral: true` 的就是无痕组；它们不会出现在重启后的列表里。
 
 ### 排查与清理

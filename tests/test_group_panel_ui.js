@@ -156,3 +156,36 @@ describe('GP-UI 缩略图三态', () => {
     expect(h.doc.querySelector('.cell[data-id="2"] .ph').textContent).toContain('加载中');
   });
 });
+
+// 2026-12-04（用户报"无痕组里没法再开页"）：无痕组浮层末尾多一个「+」。
+// 三条都要钉：**出现**（can_add 才画）、**发对消息**（带组 id，不是切页）、
+// **不出现**（agent 组/人的组没有它 —— 人的页跑进 agent 组会打乱它的页数）。
+describe('GP-UI 「+」在同一组开页', () => {
+  const withAdd = (mode) => ({ ...payload(mode, items()), group: 'private:1', can_add: true });
+
+  it('GPN-11: 列表末尾一行「+」，点它发 gp:new-tab(组 id)，不触发切页', () => {
+    const h = makeHarness();
+    h.window.__render(withAdd('list'));
+    const addRow = h.doc.querySelector('.row.new');
+    expect(addRow, '无痕组的列表末尾必须有「+」').toBeTruthy();
+    addRow.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:new-tab', 'private:1']]);
+  });
+
+  it('GPN-12: 宫格末尾一格「+」，点它同样发 gp:new-tab', () => {
+    const h = makeHarness();
+    h.window.__render(withAdd('grid'));
+    const cell = h.doc.querySelector('.cell.new');
+    expect(cell).toBeTruthy();
+    cell.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:new-tab', 'private:1']]);
+  });
+
+  it('GPN-13: can_add 缺省（agent 组 / 人的组）→ 两种形态都不画「+」', () => {
+    for (const mode of ['list', 'grid']) {
+      const h = makeHarness();
+      h.window.__render(payload(mode, items()));
+      expect(h.doc.querySelector('.new'), mode).toBe(null);
+    }
+  });
+});

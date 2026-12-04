@@ -51,6 +51,7 @@ ai-browser call ui.evaluate '{"frame_ref":"frame-1","js":"document.body.innerTex
 ai-browser call ui.wait '{"condition":"text_contains","text":"加载完成"}'
 ai-browser call ui.network_list '{"tab":1}'
 ai-browser call ui.screenshot '{"tab":1}'
+ai-browser call ui.new_tab '{"group":"private:1","url":"https://example.com"}'   # 在这一组里开页
 ```
 
 `ui.act` 的 `target` 只认树里的 `id`（形如 `e:a-3`），不认页面上的文字。

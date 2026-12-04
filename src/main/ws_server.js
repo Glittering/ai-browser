@@ -693,6 +693,57 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               });
               break;
             }
+            // 在**已有的组**里再开一页（无痕组浮层上的「+」是同一个能力）。
+            // 身份从组上继承 —— 这一条与 params.profile 是互斥的：同时给等于
+            // "在 a1 的组里开一页、但用 a2 的身份"，怎么解释都是错的，明确拒绝。
+            if (params.group !== undefined && params.group !== null) {
+              if (params.profile !== undefined && params.profile !== null) {
+                send({
+                  jsonrpc: '2.0', id,
+                  error: {
+                    code: -32602,
+                    message: 'invalid_params',
+                    data: {
+                      reason: 'invalid_params',
+                      message: 'group and profile are mutually exclusive: a tab group already owns an identity',
+                    },
+                  },
+                });
+                break;
+              }
+              let gTab;
+              try {
+                gTab = pageManager.newTabInGroup(String(params.group), params.url || null);
+              } catch (e) {
+                send({
+                  jsonrpc: '2.0', id,
+                  error: {
+                    code: -32602,
+                    message: String((e && e.code) || 'new_tab_failed'),
+                    data: {
+                      reason: String((e && e.code) || 'new_tab_failed'),
+                      group: String(params.group),
+                      message: String((e && e.message) || e),
+                    },
+                  },
+                });
+                break;
+              }
+              const gm = typeof pageManager.groupMeta === 'function'
+                ? pageManager.groupMeta(String(params.group)) : null;
+              if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, gTab);
+              send({
+                jsonrpc: '2.0', id,
+                result: {
+                  tab: gTab,
+                  shown: false,
+                  group: gm ? gm.label : null,
+                  group_id: gm ? gm.id : String(params.group),
+                  profile: ((pageManager.listTabs() || []).find((t) => t.id === gTab) || {}).profile || 'public',
+                },
+              });
+              break;
+            }
             // 身份：显式 params.profile > 连接默认 > public。
             // 这里必须归一化并**明确报错**：非法名字静默退回 public 是最坏的失败形态
             // （agent 以为自己在 acct-1，实际在用人的登录态）。

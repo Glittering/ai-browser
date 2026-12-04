@@ -2,6 +2,7 @@
 
 > 日期：2026-12-04 · 分支 `feat/profile-isolation`（基于 `main` v2.8.3）
 > 更新（v1.1）：加入**无痕组**（人点「+无痕」/ `ui.new_tab {private:true}`）的实现与验收
+> 更新（v1.2）：无痕组里**继续开页**（组浮层「＋」/ "+" 跟随当前无痕页 / `ui.new_tab {group}`）
 > 标准：`docs/PROFILE-ACCEPTANCE.md`（v1）· 流程：`docs/PROFILE-IMPLEMENTATION-PLAN.md`
 > 环境：源码实例 `AI_BROWSER_PORT=9224`；`/Applications` 里正在使用的 2.8.3 **全程未动**
 > Electron 45.5.0 / Node 24（Chromium 156）
@@ -15,8 +16,8 @@
 | AC-PERF | 4 项均达标（实测见 §4） |
 | AC-OBS / AC-DOC / AC-SEC | 全部落地 |
 | AC-PRIV（v1.1 追加：无痕组） | 10 项全过 |
-| 单测 | `npm test` 114 文件 / **1741** 用例，0 失败 |
-| 黑盒 | `e2e/profile_ws.cjs` **48/48**、`e2e/profile_lifecycle_ws.cjs` **20/20** |
+| 单测 | `npm test` 114 文件 / **1756** 用例，0 失败 |
+| 黑盒 | `e2e/profile_ws.cjs` **52/52**、`e2e/profile_lifecycle_ws.cjs` **20/20** |
 | 回归 | smoke 31/31、nav 25/25、window_open 30/30、multiagent 79/80（唯一红是本机环境前提，见 §7） |
 
 一句话：**一个标签页在创建时选一个具名身份池，同名共享、异名隔离、跳转/弹窗/跨域都继承，重启不掉登录**。
@@ -159,9 +160,38 @@ partition 走不带 `persist:` 的 base → Electron 给内存 session）。
 | 主进程收到后怎么处理 | `tests/test_tab_new_action.js` TN-1..TN-5（判据 + 失败回执 + 无 pageManager 时不炸） |
 | 组与池真的建对了吗 | `tests/test_page_manager.js` PM-PRIV-1..3 + 黑盒 AC-PRIV 全链 |
 
-> 没做的一步：**真鼠标点在这台机器上没跑**。原因是你正在用的 2.8.3 窗口在前台，
-> 自动化点击有可能落进你正在操作的浏览器里 —— 装到本机后你点一次最快。
-> 三处缝隙都有闸门，唯独"指针能不能命中那个 16px 图标"没有机器验证。
+> 上一版留下的缺口是"真鼠标点那个 16px 图标"。v1.2 补上了（见 §4.5 最后一段）。
+> 注意：无痕按钮本身的真实点击仍未重跑 —— 那一轮验证时前台是你正在用的 2.9.0 窗口，
+> 自动化点击有风险；装上 2.9.1 后点一次最快。
+
+## 4.5 在无痕组里继续开页（AC-PRIV-11..15，v1.2）
+
+用户报的原始问题：「我打开无痕可以成功，但是我想在一个无痕标签组里操作，现在好像做不到」。
+根因不是"没做多页"，而是**没有入口**：无痕组初始只有一页，而标签栏的 "+" 永远落公共池
+（那是另一个人）。两条入口都补上了，落到同一个原语 `pageManager.newTabInGroup`。
+
+| 断言 | 证据 |
+|---|---|
+| 浮层底部有「＋ 新建一页（同一身份）」 | jsdom GPN-11（竖列表）/ GPN-12（宫格）：点了发 `gp:new-tab("private:1")`，**不**触发切页 |
+| agent 组 / 人的组没有这个入口 | jsdom GPN-13：`can_add` 缺省时两种形态都不画 |
+| 浮层高度把「＋」算进去 | 实测：1 页的无痕组面板 82px → 修后 112px（`geomCount = items + 1`）；宫格 3 页 + 「＋」= 2 行 364px |
+| 同一组 = 同一身份 | 黑盒：`ui.new_tab {group:"private:1"}` 回执 `profile` 与组里其它页相同（`~private-1`），第二页读到第一页写的 `pv=one` |
+| "+" 跟着当前页走（只认无痕组） | 单测 TN-8（无痕 → 进组）/ TN-9（agent 组、人的页 → 不跟）；TN-11（`group:""`/非字符串 = 没点名） |
+| 组不存在 / 组满 / 参数矛盾 | 单测 PM-PRIV-5、W-PRIV-5、W-PRIV-4；`group`+`profile` 同时给 → `invalid_params` |
+| 关一页 ≠ 收组 | 黑盒：关掉 2 页组的其中一页 → 组仍在；关掉最后一页 → 组与池都回收 |
+
+**真鼠标验证**（这次做了，在 9224 的开发实例上，不碰你正在用的那个）：
+
+| 动作 | 结果 |
+|---|---|
+| 悬停 pill 打开竖列表 | 面板 `bounds 320×112`，可见两行：`Example Domain` / `＋ 新建一页（同一身份）` |
+| 点击「＋」那一行 | `list_tabs` 多出 `id=3, group=private:1, profile=~private-1, active=true`，组 `count` 1→2 |
+| 正看着无痕页时点标签栏 "+" | 再多一页，仍在 `private:1`（`id=4`） |
+| 切到人的页再点 "+" | 新页在 `human`、无 `profile`（公共池）—— 证明"只跟无痕组" |
+| 打开宫格点末尾的「＋」格 | 再多一页 `id=6`，仍在 `private:1`；宫格 4 格（3 页 + ＋）不被裁 |
+
+> 无痕组页数上限沿用组的上限（8），到顶时状态栏给提示，不静默。MCP 的 `browse_tabs`
+> 仍**没有** `group` 参数（schema 预算）：agent 走 `ui.new_tab {"group":"…"}`。
 
 ## 5. 可观测性
 

@@ -630,3 +630,41 @@ describe('无痕组（ui.new_tab private）', () => {
     expect(r.error.data && /incognito/.test(r.error.data.message)).toBe(true);
   });
 });
+
+// 在一个已有的组里再开一页（无痕组浮层的「+」用的同一条能力）。
+// 关键是**身份不被参数改写**：组已经有身份了，再传 profile 就是自相矛盾。
+describe('在已有组里开页（ui.new_tab group）', () => {
+  it('W-PRIV-3: group → newTabInGroup，回执带组与组上的身份', async () => {
+    const seen = [];
+    pm.newTabInGroup = (g, url) => { seen.push([g, url]); return 92; };
+    pm.groupMeta = (g) => ({ id: g, label: '无痕 1', kind: 'private' });
+    pm.bindSessionTab = () => {};
+    pm.listTabs = () => [{ id: 92, profile: '~private-1', private: true }];
+
+    const r = await rpc(client, 'ui.new_tab', { url: 'https://example.com/x', group: 'private:1' });
+    expect(seen).toEqual([['private:1', 'https://example.com/x']]);
+    expect(r.result.tab).toBe(92);
+    expect(r.result.group_id).toBe('private:1');
+    expect(r.result.profile).toBe('~private-1');
+  });
+
+  it('W-PRIV-4: group 与 profile 同时给 → invalid_params，且不建页', async () => {
+    let called = 0;
+    pm.newTabInGroup = () => { called += 1; return 93; };
+    const r = await rpc(client, 'ui.new_tab', { group: 'private:1', profile: 'a1' });
+    expect(r.error && r.error.message).toBe('invalid_params');
+    expect(r.error.data && /mutually exclusive/.test(r.error.data.message)).toBe(true);
+    expect(called).toBe(0);
+  });
+
+  it('W-PRIV-5: 组不存在/组满 → 错误码原样透传（agent 才能自己决定关哪一页）', async () => {
+    pm.newTabInGroup = () => {
+      const e = new Error('this tab group is full (8/8); close a page in it first');
+      e.code = 'group_full';
+      throw e;
+    };
+    const r = await rpc(client, 'ui.new_tab', { group: 'agent:7' });
+    expect(r.error && r.error.message).toBe('group_full');
+    expect(r.error.data && /full/.test(r.error.data.message)).toBe(true);
+  });
+});

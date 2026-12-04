@@ -381,11 +381,28 @@ async function main() {
   check('profile_list 把临时池标成 ephemeral', rowsPv.some((r) => r.ephemeral === true),
     JSON.stringify(rowsPv.filter((r) => r.ephemeral).map((r) => r.profile)));
 
-  // 关掉无痕组的最后一页：组从标签栏消失，池被释放（内存不涨、下次点开是新的）
+  // 在同一组里再开一页（浮层上的「+」走的就是这条能力）：
+  // 必须是**同一份身份** —— 换个池就等于换了个人，那正是"无痕组里没法操作"的病根。
+  const pv1b = resultOf(await call('ui.new_tab', { url: `${H1}/read`, group: pv1.group_id })) || {};
+  check('同组开页：留在同一组', pv1b.group_id === pv1.group_id,
+    `${pv1b.group_id} vs ${pv1.group_id}`);
+  check('同组开页：沿用组上的身份', pv1b.profile === pv1.profile,
+    `${pv1b.profile} vs ${pv1.profile}`);
+  const jarPv1b = await cookieUntil(pv1b.tab, 'pv=one');
+  check('同组第二页看得到第一页写的 cookie', jarPv1b.includes('pv=one'), jarPv1b || '(empty)');
+
+  // 关掉其中一页：组还在（这一组还有页），池也还在
   await call('ui.close_tab', { tab: pv1.tab });
   await sleep(500);
+  const tabsMidPv = await tabs();
+  check('关一页后组仍在（还有第二页）', tabsMidPv.some((t) => t.group === pv1.group_id),
+    JSON.stringify(tabsMidPv.map((t) => t.group)));
+
+  // 关掉无痕组的最后一页：组从标签栏消失，池被释放（内存不涨、下次点开是新的）
+  await call('ui.close_tab', { tab: pv1b.tab });
+  await sleep(700);
   const tabsAfterPv = await tabs();
-  check('关掉后组从标签栏消失', !tabsAfterPv.some((t) => t.group === pv1.group_id),
+  check('关掉最后一页后组从标签栏消失', !tabsAfterPv.some((t) => t.group === pv1.group_id),
     JSON.stringify(tabsAfterPv.map((t) => t.group)));
   const rowsAfterPv = (resultOf(await call('ui.profile_list', {})) || {}).profiles || [];
   check('临时池被释放，不留在池列表里', !rowsAfterPv.some((r) => r.profile === pv1.profile),

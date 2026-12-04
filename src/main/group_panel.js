@@ -57,6 +57,25 @@ export function createGroupPanel(deps) {
   const thumbCache = new Map();
   let thumbKey = '';
 
+  /**
+   * 这一组能不能再加一页（只有无痕组有「+」）。判据是 pageManager 的 kind ——
+   * 不从 group id 的前缀反推（那会造出第二个真相源）。
+   */
+  function canAddIn(groupId) {
+    const pm = getPageManager();
+    if (!pm || typeof pm.groupMeta !== 'function') return false;
+    try { return (pm.groupMeta(groupId) || {}).kind === 'private'; } catch (_) { return false; }
+  }
+
+  /**
+   * 几何要用几个"格"来算：页面数 **+1**（那一格是「+」）。
+   * 少了这个 +1，浮层按"只有页面"的高度开出来，最后那行「+」被自己的边界裁掉 ——
+   * 人看到的是"这一组没有加页的入口"（2026-12-04 实测：320×82 只放得下一行）。
+   */
+  function geomCount(items) {
+    return items.length + (canAddIn(group) ? 1 : 0);
+  }
+
   function windowUsable() {
     const win = getWindow();
     return win && !win.isDestroyed() ? win : null;
@@ -107,11 +126,16 @@ export function createGroupPanel(deps) {
   }
 
   function payload(items) {
-    const tabs = (getPageManager() && getPageManager().listTabs()) || [];
+    const pm = getPageManager();
+    const tabs = (pm && pm.listTabs()) || [];
     const meta = groupPanel.groupMeta(tabs, group);
+    // 能不能在这一组里再加一页：只给无痕组开。agent 的组归它自己管（人的页跑进去
+    // 会打乱它的页数与清理），人的组本来就能随便开。
     return {
       mode,
       cols: mode === 'grid' ? groupPanel.GRID_COLS : 1,
+      group,
+      can_add: canAddIn(group),
       label: meta.label,
       color: meta.color,
       limit: meta.limit,
@@ -227,7 +251,7 @@ export function createGroupPanel(deps) {
     const bounds = win.getContentBounds();
     const size = groupPanel.panelSize({
       mode,
-      count: items.length,
+      count: geomCount(items),
       anchorLeft,
       windowWidth: bounds.width,
       windowHeight: bounds.height,
@@ -291,7 +315,7 @@ export function createGroupPanel(deps) {
       const bounds = win.getContentBounds();
       const size = groupPanel.panelSize({
         mode,
-        count: items.length,
+        count: geomCount(items),
         anchorLeft,
         windowWidth: bounds.width,
         windowHeight: bounds.height,
@@ -304,7 +328,7 @@ export function createGroupPanel(deps) {
       const bounds = win.getContentBounds();
       const size = groupPanel.panelSize({
         mode,
-        count: items.length,
+        count: geomCount(items),
         anchorLeft,
         windowWidth: bounds.width,
         windowHeight: bounds.height,

@@ -61,6 +61,19 @@
   .row:hover .x { visibility: visible; }
   .row .x:hover { background: #45454c; color: #fff; }
 
+  /* ---- 「+」：在这一组里再开一页（只有无痕组有）----
+     为什么必须有它：无痕组里只有一页时，人在这个身份下开不出第二页 ——
+     标签栏的「+」会落到公共池（那是另一个人）。加页的入口只能挂在组上。 */
+  .row.new .t { color: #8fb7e8; }
+  .row.new:hover .t { color: #b9d6f7; }
+  .cell.new .thumb {
+    display: flex; align-items: center; justify-content: center;
+    border-style: dashed; border-color: #41414a; background: #1c1c20;
+    color: #6f8fb5; font-size: 24px; font-weight: 300;
+  }
+  .cell.new:hover .thumb { border-color: #5580ad; color: #9cc2e8; }
+  .cell.new .cap { color: #7f94aa; }
+
   /* ---- 缩略图宫格 ---- */
   #grid { display: grid; gap: 8px; }
   .cell { cursor: pointer; }
@@ -157,6 +170,14 @@ window.__render = function (p) {
         '<div class="cap">' + esc(it.title) + '</div>';
       grid.appendChild(cell);
     }
+    if (p.can_add && p.group) {
+      const cell = document.createElement('div');
+      cell.className = 'cell new';
+      cell.dataset.act = 'new';
+      cell.title = '在这一组、这份身份里新建一页';
+      cell.innerHTML = '<div class="thumb">＋</div><div class="cap">新建一页（同一身份）</div>';
+      grid.appendChild(cell);
+    }
     bodyEl.appendChild(grid);
   } else {
     for (const it of items) {
@@ -167,6 +188,14 @@ window.__render = function (p) {
       row.title = it.title + (it.url ? '\n' + it.url : '');
       row.innerHTML = '<span class="mark"></span><span class="t">' + esc(it.title) + '</span>' +
         '<span class="x" data-close="' + it.id + '" title="关闭这一页">&times;</span>';
+      bodyEl.appendChild(row);
+    }
+    if (p.can_add && p.group) {
+      const row = document.createElement('div');
+      row.className = 'row new';
+      row.dataset.act = 'new';
+      row.title = '在这一组、这份身份里新建一页';
+      row.innerHTML = '<span class="mark"></span><span class="t">＋ 新建一页（同一身份）</span>';
       bodyEl.appendChild(row);
     }
   }
@@ -199,6 +228,13 @@ window.__thumb = function (id, dataUrl) {
 };
 
 bodyEl.addEventListener('click', function (e) {
+  // 「+」必须先判：它的 data-act 不是 switch，但里面没有 tab id，
+  // 落到下面的 switch 分支会 parseInt(undefined) → NaN 并被当成"切到 NaN 页"。
+  const addEl = e.target.closest ? e.target.closest('[data-act="new"]') : null;
+  if (addEl) {
+    send('gp:new-tab', current.group);
+    return;
+  }
   const closeEl = e.target.closest ? e.target.closest('[data-close]') : null;
   if (closeEl) {
     e.stopPropagation();
