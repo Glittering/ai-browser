@@ -1,6 +1,6 @@
 {
   "name": "@glittering0717/ai-browser",
-  "version": "2.8.3",
+  "version": "2.9.1",
   "description": "AI-native browser — renders pixels for humans, structured semantic-tree API for agents. No screenshots, no OCR, no coordinate guessing.",
   "main": "src/main/index.js",
   "bin": {
@@ -59,6 +59,8 @@
     "release": "node scripts/release.cjs",
     "test:watch": "vitest",
     "smoke": "node e2e/smoke_ws.cjs",
+    "profile": "node e2e/profile_ws.cjs",
+    "profile:life": "node e2e/profile_lifecycle_ws.cjs",
     "capabilities": "node e2e/capabilities_ws.cjs",
     "richtext": "node e2e/richtext_ws.cjs",
     "network": "node e2e/network_ws.cjs",

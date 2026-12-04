@@ -95,6 +95,25 @@ describe('TBL 悬停 / 点击 / 收起', () => {
   });
 });
 
+// 无痕组（人点「+无痕」开的那种）：走的是同一套 pill 渲染，但语义不同 ——
+// 它是一次性的，所以组名/颜色由主进程给，布局层只负责"不是 human 就折叠"。
+describe('TBL 无痕组', () => {
+  it('TBL-11 无痕组折叠成一个 pill，和 agent 组一样可以悬停/点击', () => {
+    const priv = {
+      id: 9, group: 'private:1', group_label: '无痕 1', group_color: '#8f8f96',
+      group_limit: 8, private: true, title: 'p', url: 'https://example.com',
+    };
+    const view = L.build([human(1), priv], L.empty());
+    const pill = view.items.find((i) => i.type === 'group');
+    expect(pill && pill.id).toBe('private:1');
+    expect(pill && pill.label).toBe('无痕 1');
+    expect(pill && pill.count).toBe(1);
+    // 悬停/点击对任何非 human 组都成立（判据里没有"是不是 agent"）
+    expect(L.hover(L.empty(), 'private:1').open).toBe('private:1');
+    expect(L.grid(L.empty(), 'private:1').mode).toBe('grid');
+  });
+});
+
 describe('TBL 结构签名', () => {
   it('TBL-10 标签 / 归属 / 活跃页变化会换签名；浮层开合**不会**', () => {
     const tabs = [human(1, { active: true }), agent(2, 'agent:a')];

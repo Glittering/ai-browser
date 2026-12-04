@@ -31,15 +31,20 @@ export class MediaInline {
     // 工具条只在**当前页就是它**时才显示下载按钮，所以这里存最近一次即可。
     this._byTab = new Map();
     this._installed = false;
+    // 每个身份池一个 session，webRequest 回调也得分着装（见 install）。
+    this._sessions = new WeakSet();
     this.stats = { seen: 0, inlined: 0 };
   }
 
   install(session) {
-    if (session) this.session = session;
-    if (this._installed || !this.session || typeof this.session.webRequest !== 'object') return;
+    const s = session || this.session;
+    if (!s || typeof s.webRequest !== 'object') return false;
+    if (this._sessions.has(s)) return false;
+    this._sessions.add(s);
+    if (!this.session) this.session = s;
     this._installed = true;
     try {
-      this.session.webRequest.onHeadersReceived(
+      s.webRequest.onHeadersReceived(
         { urls: ['*://*/*'], resourceType: ['mainFrame'] },
         (details, callback) => {
           let out = null;
@@ -53,8 +58,10 @@ export class MediaInline {
       );
     } catch (_) {
       // 装不上只是回到"图片被下载"的旧行为，不该让启动失败。
-      this._installed = false;
+      this._sessions.delete(s);
+      return false;
     }
+    return true;
   }
 
   _maybeInline(details) {

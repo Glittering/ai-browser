@@ -110,6 +110,33 @@ describe('mcp_ws persistent client', () => {
     await expect(client.call('ui.no_such_method', {})).rejects.toThrow('Method not found');
   });
 
+  // 为什么钉这条：服务端把可操作的细节放在 error.data 里（reason / profile /
+  // hint）。客户端只把 message 提出来，agent 收到的就是 `Error: profile_limit`
+  // —— 知道错了，但不知道该删池、该改名字还是该换 tab。
+  it('MW-5 服务端 error.data / code 一并挂到 rejected Error 上', async () => {
+    const bad = makeMockPM();
+    bad.newTab = () => {
+      const e = new Error('profile limit reached (16); delete one first');
+      e.code = 'profile_limit';
+      throw e;
+    };
+    const s2 = makeServer(bad);
+    await s2.server.ready;
+    const c2 = createWsClient({ url: `ws://127.0.0.1:${s2.server.port}`, timeout: 800 });
+    try {
+      let err = null;
+      try { await c2.call('ui.new_tab', { url: 'about:blank', profile: 'a1' }); } catch (e) { err = e; }
+      expect(err, '服务端报错时 call 必须 reject').toBeTruthy();
+      expect(err.message).toBe('profile_limit');
+      expect(err.data && err.data.reason).toBe('profile_limit');
+      expect(err.data && err.data.profile).toBe('a1');
+      expect(err.data && err.data.message).toContain('delete one first');
+    } finally {
+      try { c2.close(); } catch (_e) {}
+      try { s2.server.close(); } catch (_e) {}
+    }
+  });
+
   it('MW-4 reconnects after the underlying socket is closed', async () => {
     const before = pm._connections;
     client.close();

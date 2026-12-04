@@ -9,6 +9,9 @@ import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import { startWSServer } from './ws_server.js';
 import { PageManager } from './page_manager.js';
+import { handleTabNew } from './tab_new_action.js';
+import { SessionPool } from './session_pool.js';
+import profileUtil from '../shared/profile.cjs';
 // 标签组浮层（悬停竖列表 / 点击缩略图宫格）。视图按需创建，不占启动开销；
 // 几何与开关判据在 shared/group_panel.cjs（纯函数），这里只接线。
 import { createGroupPanel } from './group_panel.js';
@@ -559,6 +562,7 @@ let wsServer = null;
 let tabBarView = null;
 let groupPanel = null;
 let pageManager = null;
+let profilePool = null;
 let tabRefreshInterval = null;
 let navStateInterval = null;
 let networkWatchdog = null;
@@ -749,6 +753,39 @@ function createWindow() {
   // 否则"页面上这一帧的问题"和"这条路的问题"永远分不开。
   pageManager.renderPath = { gpu: !gpuDisabled, reason: gpuPref === 'off' ? 'env' : (gpuDisabled ? 'fallback' : 'default') };
   pageManager._preloadPath = path.join(__dirname, '../preload/bridge.cjs');
+
+  // 身份池。base 的钩子稍后由 app.whenReady 里那次 installSessionHooks 装；
+  // 这里先把 base 登记进池（popup 继承要能反查到 public），再清上次删除的目录。
+  profilePool = new SessionPool({
+    fromPartition: (partition) => session.fromPartition(partition),
+    basePartition: config.viewPartition,
+    limit: profileUtil.limitFromEnv(process.env),
+    // 无痕组（内存 session）另有一条上限：它不占具名账号的名额，但同样是一个
+    // BrowserContext，不设限就等于"点几十下把内存吃满"。
+    ephemeralLimit: profileUtil.ephemeralLimitFromEnv(process.env),
+    userDataDir: config.userDataDir,
+    // 新池建好立刻装钩子：下载/权限/client-hint 都必须按 session 各一套。
+    onSession: (ses, name) => {
+      pageManager.installSessionHooks(ses);
+      // 记一条轨迹：事后要能回答"这个账号什么时候出现的、partition 是哪个"。
+      // 只记名字与 partition 尾号 —— cookie 值永不进日志（AC-SEC-02）。
+      try {
+        recordDiag('profile_created', {
+          profile: name,
+          partition_tail: String(profilePool.partitionOf(name)).slice(-8),
+        });
+      } catch (_) { /* 日志失败不影响建池 */ }
+    },
+  });
+  pageManager.setSessionPool(profilePool);
+  profilePool.base();
+  try {
+    const swept = profilePool.sweepDeleted();
+    if (swept.removed || swept.kept) {
+      console.log('[index] profile dir sweep:', JSON.stringify(swept));
+    }
+  } catch (_) { /* 清理失败不阻塞启动 */ }
+
   // 标签组浮层。挂在 pageManager 之后：它的"开/关"要读 listTabs，"宫格"要抓缩略图。
   groupPanel = createGroupPanel({
     getWindow: () => mainWindow,
@@ -819,8 +856,30 @@ function createWindow() {
   });
 
   // === Tab bar IPC ===
-  ipcMain.on('tab:new', () => {
-    pageManager.newTab(START_URL);
+  // 状态栏提示：不能借 nav:state —— 那是个**完整状态快照**，缺字段会把地址栏
+  // 清空、前进后退变灰。IPC 回调里出任何错都只能走这条通道告诉人。
+  const notifyTabBar = (prefix, msg) => {
+    try {
+      if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+        tabBarView.webContents.send('tabbar:notice', prefix + msg);
+      }
+    } catch (_) { /* 提示失败不影响主流程 */ }
+  };
+
+  // { private: true } = 人点的是「+无痕」。判据与失败回执在
+  // main/tab_new_action.js（那里能被单测覆盖），这里只做接线。
+  ipcMain.on('tab:new', (_e, opts) => {
+    handleTabNew({
+      pageManager,
+      startUrl: START_URL,
+      // 「+」跟着当前页走：正看着无痕组里的页时，新页也进那个组、那份身份。
+      // 判据在 tab_new_action（只认 kind === 'private'），这里只回答"当前是哪组"。
+      activeGroup: () => {
+        const act = (pageManager.listTabs() || []).find((t) => t.active);
+        return act && act.group ? act.group : null;
+      },
+      notify: (msg) => notifyTabBar('无法新建标签页：', msg),
+    }, opts);
     refreshTabBar();
   });
   ipcMain.on('tab:close', (_e, tabId) => {
@@ -859,6 +918,20 @@ function createWindow() {
     pageManager.closeTab(tabId);
     refreshTabBar();
     if (groupPanel) groupPanel.refresh();
+  });
+  // 浮层上的「+」：在同一组、同一份身份里再开一页。无痕组只能这样加页 ——
+  // 标签栏的「+」虽然也会跟着当前页走，但那要求人先切到那一组。
+  ipcMain.on('gp:new-tab', (_e, groupId) => {
+    try {
+      const id = pageManager.newTabInGroup(String(groupId || ''), START_URL);
+      // 人点这个按钮就是想看新页：收起浮层、切过去。留在浮层上会盖住刚开的那页。
+      if (groupPanel) groupPanel.hide();
+      if (typeof id === 'number') pageManager.setActive(id);
+    } catch (e) {
+      notifyTabBar('无法在这一组新建页面：', String((e && e.message) || e));
+      console.error('[index] new tab in group failed:', (e && e.message) || e);
+    }
+    refreshTabBar();
   });
 
   // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，
@@ -1569,16 +1642,29 @@ app.whenReady().then(() => {
 // 落盘资格；服务端本来就认的是 value，本地过期时间不影响校验）。
 // before-quit / window-all-closed / ui.quit 三条退出路径都经 cleanupAndQuit，
 // 在那里先等这一步做完再真正 app.quit()。
-async function persistSessionCookies() {
+/**
+ * 退出前把"会话 cookie"改成长期持久 cookie（值不变，只获得落盘资格）。
+ *
+ * ⚠️ 多身份池之后这里有两个新约束：
+ *   1. 必须覆盖**每一个**池 —— 只处理 base 的话，其他账号每次重启都掉登录；
+ *   2. 不能串行逐个 set：5 个池 × 几百个 cookie 会把退出拖到十几秒，
+ *      而 cleanupAndQuit 是等它跑完才真正退出的。改成按池并行 + 总预算，
+ *      超时就带着"哪些池可能没存全"的日志退出，而不是静默卡死。
+ */
+async function persistOneSession(ses, budgetMs) {
+  const started = Date.now();
+  let n = 0;
+  let total = 0;
+  let timedOut = false;
   try {
-    const ses = session.fromPartition(config.viewPartition);
     const all = await ses.cookies.get({});
     const nowSec = Math.floor(Date.now() / 1000);
     const horizon = nowSec + 400 * 24 * 3600; // ~13 个月，长于任何服务端会话
     const isDurable = (c) => !!(c.expirationDate && c.expirationDate > nowSec + 7 * 24 * 3600);
     const todo = all.filter((c) => !isDurable(c));
-    let n = 0;
+    total = todo.length;
     for (let i = 0; i < todo.length; i++) {
+      if (Date.now() - started > budgetMs) { timedOut = true; break; }
       const c = todo[i];
       const host = (c.domain || '').replace(/^\./, '');
       if (!host) continue;
@@ -1601,17 +1687,10 @@ async function persistSessionCookies() {
       } catch (e) {
         console.error('[index] persist cookie failed:', c.name, e && e.message);
       }
-      // 分批让出：Chromium 的 cookie store 是 grouped commit（几十毫秒一批），
-      // 一口气把全部 set 发完，提交永远追不上 —— app.quit() 一到，没提交的
-      // 全丢（实测 86 个 set 全部"成功"但磁盘只剩 2 个，2026-10-19）。
-      // 每 10 个停 100ms，让每一批都有机会落盘。
+      // 分批让出：Chromium 的 cookie store 是 grouped commit，一口气发完
+      // 提交永远追不上（实测 86 个 set"成功"但磁盘只剩 2 个，2026-10-19）。
       if (i % 10 === 9) await new Promise((r) => setTimeout(r, 100));
     }
-    // 最后强制落盘。`cookies.set()` resolve 只代表"已经排进 store"：Chromium 的
-    // cookie store 是 grouped commit，提交永远追不上（实测 86 个 set 全部"成功"
-    // 但磁盘只剩 2 个，2026-10-19）。此前这里靠"固定睡 2 秒"碰运气，退出因此
-    // 白等 2s 而且不保证成功；`flushStore()` 正是为此存在的原语：强制写盘并
-    // 等它完成。老版本 Electron 没有这个 API 时退回原来的等待。
     if (n > 0) {
       let flushed = false;
       try {
@@ -1623,14 +1702,41 @@ async function persistSessionCookies() {
         console.error('[index] cookie flushStore failed:', e && e.message);
       }
       if (!flushed) await new Promise((r) => setTimeout(r, 2000));
-      // 留一点余量给紧随其后的进程退出路径（不参与正确性，只是别让写盘和
-      // 销毁撞在同一毫秒）。有了 flushStore 之后这 2s 不再需要。
       await new Promise((r) => setTimeout(r, 300));
-      console.log(`[index] persisted ${n} session cookies before quit (flushStore=${flushed})`);
     }
   } catch (e) {
     console.error('[index] persistSessionCookies failed:', e && e.message);
   }
+  return { persisted: n, total, ms: Date.now() - started, timedOut };
+}
+
+async function persistSessionCookies(sessions) {
+  const list = (Array.isArray(sessions) ? sessions : []).filter(Boolean);
+  if (!list.length) return;
+  const budget = Math.max(1200, Number(process.env.AI_BROWSER_COOKIE_FLUSH_MS) || 4000);
+  const started = Date.now();
+  const work = Promise.allSettled(list.map((ses) => persistOneSession(ses, budget)));
+  // 硬上限：即使某个池的 cookie 特别多，也不让退出无限期挂着。
+  const results = await Promise.race([
+    work,
+    new Promise((resolve) => setTimeout(() => resolve(null), budget + 1000)),
+  ]);
+  const ms = Date.now() - started;
+  if (results === null) {
+    console.error(`[index] cookie persist deadline hit at ${ms}ms across ${list.length} pool(s) — some cookies may not be durable`);
+    return;
+  }
+  let ok = 0;
+  let n = 0;
+  let partial = 0;
+  for (const r of results) {
+    if (r.status !== 'fulfilled') { console.error('[index] pool persist failed:', r.reason && r.reason.message); continue; }
+    ok += 1;
+    n += r.value.persisted;
+    if (r.value.timedOut) partial += 1;
+  }
+  console.log(`[index] persisted ${n} session cookies across ${ok}/${list.length} pool(s) in ${ms}ms`
+    + (partial ? ` (${partial} pool(s) hit the per-pool budget)` : ''));
 }
 
 function cleanupAndQuit() {
@@ -1647,7 +1753,10 @@ function cleanupAndQuit() {
   // 固化中的重入走 _finishCleanup，其他重入直接忽略。
   if (!cookiePersistDone) {
     cookiePersistDone = true;
-    persistSessionCookies()
+    const cookieSessions = profilePool
+      ? profilePool.list().map((row) => row.session)
+      : [session.fromPartition(config.viewPartition)];
+    persistSessionCookies(cookieSessions)
       .catch(() => {})
       .finally(() => { _finishCleanup(); });
     return;

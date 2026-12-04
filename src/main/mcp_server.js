@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import ensureMod from '../../scripts/ensure_running.cjs';
 import skillMod from '../../scripts/skill.cjs';
 import { MCP_TOOLS } from './mcp_tools.js';
+import profileUtil from '../shared/profile.cjs';
 import { MCP_INSTRUCTIONS } from './mcp_instructions.js';
 import { actParams, networkParams } from './mcp_args.js';
 import { evaluateGuardError } from '../shared/guards.js';
@@ -80,6 +81,14 @@ const wsClient = createWsClient({
   // AI_BROWSER_DEBUG_HELLO=1 时把这几个字段打到 stderr —— 排查"组怎么分的"用。
   hello: (() => {
     const payload = { label: agentLabel(), auto_workspace: true, key: AGENT_KEY, scope: AGENT_SCOPE };
+    // 进程默认身份：一个 agent 干一个账号时，全程不用每次带参数。
+    // 非法值只在 stderr 提示、不发出去 —— 发出去会让 hello 直接失败，
+    // 整个 MCP 进程连不上浏览器，代价远大于"退回公共池"。
+    const rawProfile = String(process.env.AI_BROWSER_PROFILE || '').trim();
+    if (rawProfile) {
+      try { payload.profile = profileUtil.normalizeName(rawProfile); }
+      catch (e) { console.error('[hello] invalid AI_BROWSER_PROFILE ignored:', e.message); }
+    }
     if (process.env.AI_BROWSER_DEBUG_HELLO) console.error('[hello]', JSON.stringify(payload));
     return payload;
   })(),
@@ -156,6 +165,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   switch (name) {
     case 'browse_navigate': {
+      if (args.profile !== undefined && args.profile !== null) {
+        // 导航不能换身份（session 在创建时定死）。以前多传的参数会被丢掉、
+        // 页面照常跳转，agent 以为换了账号，其实还在原池里。
+        return {
+          content: [{ type: 'text', text: JSON.stringify({
+            ok: false,
+            error: 'profile_not_supported',
+            hint: 'profile is fixed at tab creation: browse_tabs {op:"new", profile:"...", url:"..."} then act on that tab.',
+          }) }],
+          isError: true,
+        };
+      }
       const result = await wsClient.call('ui.navigate', {
         url: args.url,
         tab: args.tab,
@@ -287,13 +308,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // 这是"多 agent / 无头式运行"的默认语义，见 shared/tab_route.cjs。
         const params = { url: args.url || null };
         if (args.show !== undefined) params.show = args.show === true;
+        // 原样转发，让服务端统一归一化/报错（invalid_profile / profile_limit
+        // 都要以 isError 回到 agent 手里，而不是变成协议错误）。
+        if (args.profile !== undefined && args.profile !== null) params.profile = args.profile;
         try {
           const result = await wsClient.call('ui.new_tab', params);
           return { content: [{ type: 'text', text: JSON.stringify(result) }] };
         } catch (e) {
           // group-full 这类执行期错误必须回到 agent 为止，以 isError 工具结果
           // 呈现（tool-result-form），而不是逃成 JSON-RPC protocol error。
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          //
+          // 错误码在 message 里，可操作的细节在 data 里（reason / profile / message）。
+          // 只回 message 的话，agent 看到 `Error: invalid_profile` 仍然不知道该改
+          // 名字、该删池还是该换 tab；把 data.message 一起带上它才能自己修好。
+          const d = (e && e.data) || {};
+          const reason = d.reason || (e && e.message) || 'error';
+          const msg = d.message && d.message !== reason ? reason + ' — ' + d.message : reason;
+          return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };
         }
       }
       if (op === 'close') {

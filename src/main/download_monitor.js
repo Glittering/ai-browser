@@ -52,15 +52,29 @@ export class DownloadMonitor {
     // 这次下载而开的"—— 那种 tab 永远等不到导航提交，会一直停在占位页上。
     this._onStart = opts.onStart || null;
     this._installed = false;
+    // 多身份池：一个池一个 session，will-download 要**每个 session 都装**。
+    // 只装 base 的后果是"profile 里的页点了导出，什么都没发生"。
+    this._sessions = new Set();
   }
 
-  install() {
-    if (this._installed || !this.session || typeof this.session.on !== 'function') return;
+  /** 装到指定 session（可多次调用；同一 session 去重）。 */
+  attach(session) {
+    const s = session || this.session;
+    if (!s || typeof s.on !== 'function') return false;
+    if (this._sessions.has(s)) return false;
+    this._sessions.add(s);
+    if (!this.session) this.session = s;
     this._installed = true;
     // ⚠️ 第三个参数才是发起下载的 webContents。漏掉它就没办法把下载归属到 tab，
     // 于是所有记录都落到 'unknown' 下，而按 tab 查询（ui.downloads 的默认行为）
     // 会返回空 —— 表现就是"下载明明发生了却查不到"。
-    this.session.on('will-download', (_event, item, webContents) => this._onWillDownload(item, webContents));
+    s.on('will-download', (_event, item, webContents) => this._onWillDownload(item, webContents));
+    return true;
+  }
+
+  /** 兼容旧调用：装到构造时给的那个 session。 */
+  install() {
+    return this.attach(this.session);
   }
 
   _onWillDownload(item, webContents) {

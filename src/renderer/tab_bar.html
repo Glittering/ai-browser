@@ -59,6 +59,15 @@
     -webkit-app-region: no-drag; flex: none;
   }
   #new-tab:hover { background: #2a2a2a; color: #fff; }
+  /* 「+无痕」：开一个独立的组 + 一份内存里的 cookie 罐（关掉即清空）。
+     放在 + 右边而不是藏进右键菜单里 —— 它是**开页**动作的变体，藏起来就没人发现。 */
+  #new-private {
+    width: 32px; height: 36px; display: flex; align-items: center;
+    justify-content: center; cursor: pointer; color: #6f6f78;
+    -webkit-app-region: no-drag; flex: none;
+  }
+  #new-private:hover { background: #2a2a2a; color: #cfcfd6; }
+  #new-private svg { width: 16px; height: 16px; display: block; }
   .tab-id { color: #555; font-size: 10px; margin-right: 4px; flex: none; }
 
   /* ---- agent 分组 ----
@@ -136,6 +145,14 @@
 <div id="tabs-row">
   <div id="tabs"></div>
   <div id="new-tab" title="新建标签页">+</div>
+  <!-- 无痕组：独立 cookie 罐，关掉就没了（不落磁盘、不写注册表） -->
+  <div id="new-private" title="新建无痕组：独立 cookie，与本窗口其他页互不相通，关闭即清空">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 13h18"/><path d="M5 13l1.6-4.6A2 2 0 0 1 8.5 7h7a2 2 0 0 1 1.9 1.4L19 13"/>
+      <circle cx="7" cy="16.5" r="2.5"/><circle cx="17" cy="16.5" r="2.5"/><path d="M9.5 16.5h5"/>
+    </svg>
+  </div>
 </div>
 
 <div id="toolbar">
@@ -166,6 +183,8 @@ const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs'), addrEl = $('addr'), statusEl = $('status');
 const backBtn = $('back'), fwdBtn = $('forward'), reloadBtn = $('reload'), stopBtn = $('stop');
 const dlBtn = $('dl'), receiptEl = $('receipt');
+const newPrivateEl = $('new-private');
+const newTabEl = $('new-tab');
 const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', file: '文件' };
 
 // ---- tab 条（原有逻辑，保持可用）----
@@ -269,6 +288,14 @@ function makePillEl(item) {
 async function renderTabs() {
   try {
     const tabs = await invoke('tab:list');
+    // 「+」的提示跟着当前页走：正看着无痕组里的页时，新页会继续落在这一组
+    // （浏览器惯例）。这是按下去**之前**就得说清楚的事，不能靠事后解释。
+    const actTab = tabs.find(function (t) { return t.active; });
+    const plusTitle = actTab && actTab.private
+      ? '在「' + (actTab.group_label || '无痕组') + '」里新建一页'
+      : '新建标签页';
+    if (newTabEl && newTabEl.title !== plusTitle) newTabEl.title = plusTitle;
+
     const view = TabBarLayout.build(tabs, layoutState);
     layoutState = view.state;
 
@@ -478,6 +505,21 @@ let activeTab = null;
 if (ipcRenderer) ipcRenderer.on('nav:state', (_e, s) => applyNavState(s));
 
 backBtn.addEventListener('click', () => send('nav:back'));
+newPrivateEl.addEventListener('click', () => send('tab:new', { private: true }));
+
+// 主进程的临时提示（例如"无痕组到上限了"）。3.5 秒后自动消失。
+// 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。
+let noticeTimer = null;
+if (ipcRenderer) {
+  ipcRenderer.on('tabbar:notice', (_e, text) => {
+    const t = String(text || '');
+    if (!t) return;
+    statusEl.textContent = t;
+    statusEl.className = '';
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { statusEl.textContent = ''; }, 3500);
+  });
+}
 fwdBtn.addEventListener('click', () => send('nav:forward'));
 reloadBtn.addEventListener('click', () => send('nav:reload'));
 stopBtn.addEventListener('click', () => send('nav:stop'));
