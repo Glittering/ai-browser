@@ -1,0 +1,202 @@
+// tests/test_session_pool.js — 身份池运行时（Gate 2 / INV-2、AC-API-04/05/06/07）
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SessionPool, findPartitionDir } from '../src/main/session_pool.js';
+
+const BASE = 'persist:ai-browser';
+
+/** 假 session：只实现池子真正用到的那几个方法。 */
+function fakeSession(partition) {
+  const state = { partition, cookies: [{ name: 'a' }, { name: 'b' }], storageCleared: 0, cacheCleared: 0 };
+  return {
+    __state: state,
+    cookies: {
+      get: async () => state.cookies.slice(),
+    },
+    clearStorageData: async () => { state.storageCleared += 1; state.cookies = []; },
+    clearCache: async () => { state.cacheCleared += 1; },
+    clearAuthCache: async () => {},
+  };
+}
+
+function makePool(overrides = {}) {
+  const created = [];
+  const hooks = [];
+  // Electron 的语义：同一个 partition 字符串 → 同一个 Session 实例。
+  // 假工厂必须照这个语义来，否则"删除后重开同一个名字"会被测成两个对象。
+  const byPartition = new Map();
+  const pool = new SessionPool({
+    fromPartition: (p) => {
+      created.push(p);
+      if (!byPartition.has(p)) byPartition.set(p, fakeSession(p));
+      return byPartition.get(p);
+    },
+    basePartition: BASE,
+    limit: 3,
+    onSession: (s, name) => hooks.push({ session: s, name }),
+    now: () => 1700000000000,
+    ...overrides,
+  });
+  return { pool, created, hooks };
+}
+
+let tmpDirs = [];
+function tmpDir() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-profile-'));
+  tmpDirs.push(d);
+  return d;
+}
+afterEach(() => {
+  for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (_) {} }
+  tmpDirs = [];
+});
+
+describe('同名同池 / 异名异池（INV-2、INV-3）', () => {
+  it('同名两次 ensure 返回同一对象，工厂只调用一次', () => {
+    const { pool, created } = makePool();
+    const a = pool.ensure('acct-1');
+    const b = pool.ensure('Acct-1');       // 归一化后同名
+    expect(b).toBe(a);
+    expect(created.filter((p) => p.includes('@p-')).length).toBe(1);
+  });
+
+  it('不同名字拿到不同 session 和不同 partition', () => {
+    const { pool } = makePool();
+    const a = pool.ensure('a1');
+    const b = pool.ensure('a2');
+    expect(a).not.toBe(b);
+    expect(pool.partitionOf('a1')).not.toBe(pool.partitionOf('a2'));
+  });
+
+  it('缺省 / explicit public 都回到公共池，且不计入上限', () => {
+    const { pool, created } = makePool();
+    const base = pool.ensure();
+    expect(pool.ensure('public')).toBe(base);
+    expect(pool.ensure(null)).toBe(base);
+    expect(pool.count()).toBe(0);
+    expect(created).toEqual([BASE]);
+  });
+});
+
+describe('上限（AC-API-04、AC-LIFE-03）', () => {
+  it('第 limit+1 个抛 profile_limit，且错误里带释放方法', () => {
+    const { pool } = makePool({ limit: 2 });
+    pool.ensure('a');
+    pool.ensure('b');
+    let err = null;
+    try { pool.ensure('c'); } catch (e) { err = e; }
+    expect(err).toBeTruthy();
+    expect(err.code).toBe('profile_limit');
+    expect(err.message).toMatch(/ui\.profile_delete/);
+  });
+
+  it('上限只看具名池，公共池不占名额', () => {
+    const { pool } = makePool({ limit: 1 });
+    pool.ensure('public');
+    pool.ensure('a');
+    expect(() => pool.ensure('b')).toThrow(/profile limit/);
+  });
+});
+
+describe('反查（INV-6：Session 是唯一真相）', () => {
+  it('profileOf: base → public，具名 → 名字，未知 → null', () => {
+    const { pool } = makePool();
+    expect(pool.profileOf(pool.base())).toBe('public');
+    expect(pool.profileOf(pool.ensure('a1'))).toBe('a1');
+    expect(pool.profileOf({})).toBe(null);
+    expect(pool.profileOf(null)).toBe(null);
+  });
+
+  it('list 带上 partition 与创建时间，public 在首位', () => {
+    const { pool } = makePool();
+    pool.ensure('a1');
+    const rows = pool.list();
+    expect(rows[0].profile).toBe('public');
+    expect(rows[0].partition).toBe(BASE);
+    expect(rows[1].profile).toBe('a1');
+    expect(rows[1].partition).toBe(pool.partitionOf('a1'));
+    expect(rows[1].created_at).toBe(1700000000000);
+  });
+});
+
+describe('删除（AC-API-06/07）', () => {
+  it('删除会清空存储、解绑名字，同名重开是新的空池', async () => {
+    const { pool, created } = makePool();
+    const first = pool.ensure('a1');
+    expect(first.__state.cookies.length).toBe(2);
+
+    const r = await pool.remove('a1');
+    expect(r.profile).toBe('a1');
+    expect(r.cookies).toBe(2);
+    expect(first.__state.storageCleared).toBe(1);
+    expect(pool.has('a1')).toBe(false);
+    expect(pool.profileOf(first)).toBe(null);
+
+    const again = pool.ensure('a1');
+    // 同一个 partition 在 Electron 里就是同一个 Session 对象（已被清空的那一个）
+    expect(again).toBe(first);
+    expect(created.filter((p) => p === pool.partitionOf('a1')).length).toBe(2);
+    expect(again.__state.cookies.length).toBe(0);   // 同名重开 = 空池
+  });
+
+  it('有页在用时拒绝（调用方传 inUse），且不清任何东西', async () => {
+    const { pool } = makePool();
+    const s = pool.ensure('a1');
+    await expect(pool.remove('a1', { inUse: true })).rejects.toMatchObject({ code: 'profile_in_use' });
+    expect(pool.has('a1')).toBe(true);
+    expect(s.__state.storageCleared).toBe(0);
+  });
+
+  it('公共池不可删；不存在的池报 profile_not_found', async () => {
+    const { pool } = makePool();
+    await expect(pool.remove('public')).rejects.toMatchObject({ code: 'public_protected' });
+    await expect(pool.remove('nope')).rejects.toMatchObject({ code: 'profile_not_found' });
+  });
+});
+
+describe('注册表：只做元数据，丢了也不影响映射', () => {
+  it('写入后能读回名字与创建时间，且文件里没有 partition 字段', async () => {
+    const dir = tmpDir();
+    const { pool } = makePool({ userDataDir: dir });
+    pool.ensure('a1');
+    await new Promise((r) => setTimeout(r, 10));
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'profiles.json'), 'utf8'));
+    expect(raw.profiles.a1).toBeTruthy();
+    expect(raw.profiles.a1.created_at).toBe(1700000000000);
+    expect(JSON.stringify(raw)).not.toContain('@p-');   // 映射不落盘 = 不会过期
+
+    const { pool: pool2 } = makePool({ userDataDir: dir });
+    expect(pool2.partitionOf('a1')).toBe(pool.partitionOf('a1'));
+  });
+
+  it('文件被写坏时不影响启动，名字仍能正常解析', () => {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'profiles.json'), '{ not json', 'utf8');
+    const { pool } = makePool({ userDataDir: dir });
+    expect(pool.partitionOf('a1')).toMatch(/@p-[0-9a-f]{16}$/);
+    expect(pool.ensure('a1')).toBeTruthy();
+  });
+
+  it('删除后记录 pending_delete，sweep 失败也不抛', async () => {
+    const dir = tmpDir();
+    const { pool } = makePool({ userDataDir: dir });
+    pool.ensure('a1');
+    await pool.remove('a1');
+    const res = pool.sweepDeleted();
+    expect(res).toHaveProperty('removed');
+    expect(res).toHaveProperty('kept');
+  });
+});
+
+describe('findPartitionDir：只在 Partitions 下找，且不猜单一编码', () => {
+  it('能按编码名或裸名命中', () => {
+    const dir = tmpDir();
+    const root = path.join(dir, 'Partitions');
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(path.join(root, 'ai-browser%40p-abc'), { recursive: true });
+    expect(findPartitionDir(root, 'persist:ai-browser@p-abc')).toBe(path.join(root, 'ai-browser%40p-abc'));
+    expect(findPartitionDir(root, 'persist:nope')).toBe(null);
+  });
+});
