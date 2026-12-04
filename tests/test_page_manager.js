@@ -1824,3 +1824,109 @@ describe('输入链路的两个真实站点闸门（2026-11-29）', () => {
     expect(src, '回执里要写明这次提交是不是靠 blur 触发的').toMatch(/committed_by_blur/);
   });
 });
+
+// ── 身份池接线（Gate 3 / INV-1、INV-6）──────────────────────────────────
+// 这一组只钉"池子怎么接进 PageManager"，不验真实 cookie 隔离（那要起 Electron，
+// 在 e2e 里做）。判据刻意选的是"可观察结果"：partition 字符串、list 的字段、
+// 每个 session 上到底装了几套钩子。
+describe('身份池接线', () => {
+  function fakeSession() {
+    const s = {
+      req: 0, chk: 0, wd: 0, before: 0, resp: 0, headers: 0,
+      cookies: { get: async () => [], set: async () => {}, flushStore: async () => {} },
+      setPermissionRequestHandler() { s.req += 1; },
+      setPermissionCheckHandler() { s.chk += 1; },
+      on(ev) { if (ev === 'will-download') s.wd += 1; },
+      webRequest: {
+        onHeadersReceived() { s.headers += 1; },
+        onResponseStarted() { s.resp += 1; },
+        onBeforeSendHeaders() { s.before += 1; },
+      },
+    };
+    return s;
+  }
+
+  it('PM-PROF-1: 没有池时，建页与解析都退回 config.viewPartition（INV-1）', () => {
+    const id = pm.newTab('https://example.com');
+    expect(pm.tabs.get(id).opts.webPreferences.partition).toBe(config.viewPartition);
+    expect(pm.resolvePartition('a1')).toBe(config.viewPartition);
+    expect(pm.resolvePartition(undefined)).toBe(config.viewPartition);
+    expect(pm.resolvePartition('public')).toBe(config.viewPartition);
+  });
+
+  it('PM-PROF-2: 有池时按名字取 partition，public/缺省仍走老路径', () => {
+    pm.setSessionPool({
+      partitionOf: (n) => 'persist:ai-browser@p-' + n,
+      profileOf: () => null,
+    });
+    expect(pm.resolvePartition('a1')).toBe('persist:ai-browser@p-a1');
+    expect(pm.resolvePartition('public')).toBe(config.viewPartition);
+    expect(pm.resolvePartition(undefined)).toBe(config.viewPartition);
+  });
+
+  it('PM-PROF-3: listTabs 从 session 反查身份，且公共页不带该字段', () => {
+    const named = fakeSession();
+    const base = fakeSession();
+    pm.setSessionPool({
+      partitionOf: () => 'persist:x',
+      profileOf: (s) => (s === named ? 'a1' : (s === base ? 'public' : null)),
+    });
+    const idA = pm.newTab('https://example.com/a');
+    const idB = pm.newTab('https://example.com/b');
+    Object.defineProperty(pm.tabs.get(idA).webContents, 'session', { value: named, configurable: true });
+    Object.defineProperty(pm.tabs.get(idB).webContents, 'session', { value: base, configurable: true });
+
+    const rows = pm.listTabs();
+    expect(rows.find((t) => t.id === idA).profile).toBe('a1');
+    expect(rows.find((t) => t.id === idB).profile).toBe(undefined);
+  });
+
+  it('PM-PROF-4: 每个 session 各装一套钩子，同一 session 重复调用不重装', () => {
+    const a = fakeSession();
+    const b = fakeSession();
+    pm.installSessionHooks(a);
+    pm.installSessionHooks(b);
+    pm.installSessionHooks(a);          // 幂等
+    expect([a.req, b.req]).toEqual([1, 1]);
+    expect([a.chk, b.chk]).toEqual([1, 1]);
+    expect([a.wd, b.wd]).toEqual([1, 1]);
+    expect([a.headers, b.headers]).toEqual([1, 1]);
+    expect(pm._session, '兼容：第一个仍是 this._session').toBe(a);
+  });
+
+  it('PM-PROF-5: client-hint 授权桶按 session 隔离（A 的授权不影响 B）', () => {
+    const a = fakeSession();
+    const b = fakeSession();
+    pm.installSessionHooks(a);
+    pm.installSessionHooks(b);
+    expect(pm._grantsBySession.get(a)).toBeTruthy();
+    expect(pm._grantsBySession.get(b)).toBeTruthy();
+    expect(pm._grantsBySession.get(a)).not.toBe(pm._grantsBySession.get(b));
+  });
+});
+
+describe('具名身份必须先 ensure', () => {
+  it('PM-PROF-6: 具名 → 调 ensure；公共/缺省 → 不调；失败时不建页', () => {
+    const ensured = [];
+    pm.setSessionPool({
+      ensure: (n) => { ensured.push(n); },
+      partitionOf: (n) => 'persist:x@' + n,
+      profileOf: () => null,
+    });
+    const id = pm.newTab('https://example.com', { profile: 'a1' });
+    expect(ensured).toEqual(['a1']);
+    expect(pm.tabs.get(id).opts.webPreferences.partition).toBe('persist:x@a1');
+
+    pm.newTab('https://example.com');
+    expect(ensured, '公共页不该创建池').toEqual(['a1']);
+
+    const before = pm.tabs.size;
+    pm.setSessionPool({
+      ensure: () => { const e = new Error('limit'); e.code = 'profile_limit'; throw e; },
+      partitionOf: () => 'persist:x',
+      profileOf: () => null,
+    });
+    expect(() => pm.newTab('https://example.com', { profile: 'a9' })).toThrow(/limit/);
+    expect(pm.tabs.size, '失败时不许留下半成品页').toBe(before);
+  });
+});

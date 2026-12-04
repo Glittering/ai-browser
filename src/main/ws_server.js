@@ -15,6 +15,7 @@ import { recordError, noteCall, recentErrors, flightBegin, flightEnd } from './e
 // 退让的约束见 shared/tab_route.cjs 顶部（多 agent 并用时"目标被别人改掉"）。
 import tabRoute from '../shared/tab_route.cjs';
 import tabGroup from '../shared/tab_group.cjs';
+import profileUtil from '../shared/profile.cjs';
 
 // Each startWSServer() owns a private WebSocketServer. Keeping it local (not a
 // module global) means multiple servers can coexist — required by tests that
@@ -56,13 +57,14 @@ const TABLESS_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.server_info', 'ui.errors',
   'ui.window', 'ui.window_bounds', 'ui.window_shown', 'ui.quit',
   'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug', 'ui.panel_debug',
+  'ui.profile_list', 'ui.profile_delete',
 ]);
 // 这些方法本来就在"管理标签页"，不能先替调用方开一个工作页再执行。
 const TAB_OWN_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.set_active_tab',
   'ui.server_info', 'ui.errors', 'ui.window', 'ui.window_bounds',
   'ui.window_shown', 'ui.quit', 'ui.subscribe', 'ui.unsubscribe', 'ui.hello',
-  'ui.groups_debug', 'ui.panel_debug',
+  'ui.groups_debug', 'ui.panel_debug', 'ui.profile_list', 'ui.profile_delete',
 ]);
 
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
@@ -162,6 +164,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     // 组的**身份**（agent 会话级：客户端名 + 工作目录）。进程换了但身份没换，
     // 就靠它把上一次的组（连同页）接回来。见 page_manager.ensureGroup。
     let groupScope = null;
+    // 这条连接的默认身份（来自 hello 的 profile，通常是 MCP 侧的 AI_BROWSER_PROFILE）。
+    // null = 没有默认，建页走公共池。注意它是**连接级默认**，不是"当前身份"：
+    // 单次调用仍可用 params.profile 显式指定，两者互不覆盖。
+    let connProfile = null;
     let isAgentConn = false;
     // 声明自己是 agent 的连接默认获得自动工作区；CLI 这类"人就坐在终端前"的
     // 入口显式关掉（auto_workspace:false），它想打当前页就是打当前页。
@@ -186,17 +192,39 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // 身份：进程死了它也还在（客户端名 + 工作目录的哈希，MCP 侧算好带过来）。
       // 没有它就是老行为 —— 一个 key 一组，不会串组。
       groupScope = String(params.scope || '').trim().slice(0, 80) || null;
+      // 连接级默认身份。归一化失败要**明确报错**（不能静默退回公共池：
+      // agent 会以为自己在 acct-1，实际用的是人的登录态）。
+      let prof = null;
+      if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
+        try { prof = profileUtil.normalizeName(params.profile); }
+        catch (e) { return { ok: false, error: 'invalid_profile', message: e.message }; }
+      }
+      if (connProfile === null) connProfile = prof;
+      else if (prof && prof !== connProfile) {
+        // 身份在连接内不可变：换账号 = 新连接（或新页显式指定）。
+        // 允许中途改会让"这个连接已经建过的页"和"接下来的页"落在两个池里。
+        return { ok: false, error: 'profile_locked', profile: connProfile };
+      }
       // capped：声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
       // CLI 显式发 capped:false —— 它所有命令共用一组（"Terminal"），
       // 要是也受 8 页上限，一个脚本批量开页就会被上限拦住。
+      let g = null;
       if (typeof pageManager.ensureGroup === 'function') {
-        pageManager.ensureGroup(groupKey, clientName, {
+        g = pageManager.ensureGroup(groupKey, clientName, {
           capped: params.capped !== false,
           sessionId,
           scope: groupScope,
+          profile: connProfile,
         });
       }
-      return { ok: true, agent: clientName || true, auto_workspace: autoWorkspace };
+      return {
+        ok: true,
+        agent: clientName || true,
+        auto_workspace: autoWorkspace,
+        // 组 id 必须回：以前只回 label，agent 想程序化地认自己的组只能靠猜。
+        ...(g ? { group_id: g.id, group: g.label } : {}),
+        ...(connProfile ? { profile: connProfile } : {}),
+      };
     };
 
     pageManager.registerClient(sessionId, ws);
@@ -318,8 +346,14 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           pageManager.sessionTabOf(sessionId) === null) {
         try {
           const g = typeof pageManager.ensureGroup === 'function'
-            ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
-          const wid = pageManager.newTab(null, { show: false, group: g ? g.id : undefined });
+            ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: connProfile }) : null;
+          // 第一页必须是连接默认身份 —— 否则 agent 的第一步用公共池（人的登录态），
+          // 第二步起才换成自己的账号，前后不一致且没有任何提示。
+          const wid = pageManager.newTab(null, {
+            show: false,
+            group: g ? g.id : undefined,
+            ...(connProfile ? { profile: connProfile } : {}),
+          });
           pageManager.bindSessionTab(sessionId, wid);
           tabId = wid;
           // 这条提示只出现一次（本连接第一次动手），所以可以写得具体些：
@@ -327,11 +361,19 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           workspaceNote = {
             tab: wid,
             group: g ? g.label : null,
+            group_id: g ? g.id : null,
+            profile: connProfile || 'public',
             created: true,
             hint: 'Your own blank tab. The user\'s visible page was left untouched and is NOT your target — navigate here. To just LOOK at the user\'s page: browse_tabs {op:"list"}, find the tab with group "human", pass its tab explicitly (reading does not take it over).',
           };
-        } catch (_) {
-          // 建不出来就退回原目标：不能因为"想隔离"反而把这次调用打死。
+        } catch (e) {
+          // 身份上限/非法名字必须当场说清楚：静默退回 public 会让 agent 以为
+          // 自己在 acct-N，实际用的是人的登录态 —— 比直接失败危险得多。
+          if (e && (e.code === 'profile_limit' || e.code === 'invalid_profile')) {
+            send({ jsonrpc: '2.0', id, error: { code: -32602, message: String(e.code), data: { reason: String(e.code), message: String(e.message || e) } } });
+            return;
+          }
+          // 其他原因建不出来就退回原目标：不能因为"想隔离"反而把这次调用打死。
         }
       }
       try {
@@ -466,6 +508,19 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             break;
           }
           case 'ui.navigate': {
+            // 导航不能换身份：webContents 的 session 在创建时就定了。以前多传的
+            // 参数会被丢掉、页面照常跳转 —— agent 以为自己在 acct-1，其实在公共池。
+            if (params.profile !== undefined && params.profile !== null) {
+              send({
+                jsonrpc: '2.0', id,
+                result: {
+                  ok: false,
+                  error: 'profile_not_supported',
+                  hint: 'profile is fixed at tab creation: use browse_tabs {op:"new", profile:"..."} and act on that tab.',
+                },
+              });
+              break;
+            }
             // navigate 现在返回 {ok, error?}：成功形状与旧的 {ok:true} 一致，
             // 失败时多一个原因。此前只有布尔，agent 拿到 ok:false 无从判断
             // 该重试还是换 URL；而"页面永不 did-finish-load"是会真实发生的。
@@ -603,7 +658,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
             const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope }) : null;
+              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: connProfile }) : null;
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
@@ -638,10 +693,52 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               });
               break;
             }
-            const newTabId = pageManager.newTab(params.url || null, { show, group: groupId });
+            // 身份：显式 params.profile > 连接默认 > public。
+            // 这里必须归一化并**明确报错**：非法名字静默退回 public 是最坏的失败形态。
+            let profileName = connProfile;
+            if (params.profile !== undefined && params.profile !== null && params.profile !== '') {
+              try { profileName = profileUtil.normalizeName(params.profile); }
+              catch (e) {
+                send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'invalid_profile', data: { reason: 'invalid_profile', message: String(e.message || e) } } });
+                break;
+              }
+            }
+            let newTabId;
+            try {
+              newTabId = pageManager.newTab(params.url || null, {
+                show,
+                group: groupId,
+                ...(profileName ? { profile: profileName } : {}),
+              });
+            } catch (e) {
+              // profile_limit / invalid_profile 等：回执里带 reason，agent 才能自己决定
+              // 是删一个池还是换名字，而不是把 "new tab failed" 当成页面问题重试。
+              send({
+                jsonrpc: '2.0', id,
+                error: {
+                  code: -32602,
+                  message: String((e && e.code) || 'new_tab_failed'),
+                  data: {
+                    reason: String((e && e.code) || 'new_tab_failed'),
+                    profile: profileName || 'public',
+                    message: String((e && e.message) || e),
+                  },
+                },
+              });
+              break;
+            }
             // 新标签页立刻成为**这个连接的**工作目标（不影响别的连接、也不影响人）。
             if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, newTabId);
-            send({ jsonrpc: '2.0', id, result: { tab: newTabId, shown: show, group: g ? g.label : null } });
+            send({
+              jsonrpc: '2.0', id,
+              result: {
+                tab: newTabId,
+                shown: show,
+                group: g ? g.label : null,
+                group_id: g ? g.id : null,
+                profile: profileName || 'public',
+              },
+            });
             break;
           }
           case 'ui.close_tab': {
@@ -757,6 +854,74 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           // 自报家门的"请求"写法（带 id）：报完立刻回执，调用方好确认身份已生效。
           case 'ui.hello': {
             send({ jsonrpc: '2.0', id, result: applyHello(params) });
+            break;
+          }
+          // === 身份池（只读/清理；不进 MCP 工具表，省 schema 预算）===
+          case 'ui.profile_list': {
+            const pool = pageManager._pool;
+            if (!pool) {
+              send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'profile pool not available' } });
+              break;
+            }
+            const tabs = pageManager.listTabs();
+            const rows = await Promise.all(pool.list().map(async (row) => {
+              let cookies = null;
+              try {
+                if (row.session && row.session.cookies && typeof row.session.cookies.get === 'function') {
+                  cookies = (await row.session.cookies.get({})).length;
+                }
+              } catch (_) { cookies = null; }
+              const count = row.profile === profileUtil.PUBLIC
+                ? tabs.filter((t) => !t.profile).length
+                : tabs.filter((t) => t.profile === row.profile).length;
+              return {
+                profile: row.profile,
+                partition: row.partition,
+                created_at: row.created_at,
+                tabs: count,
+                cookies,
+              };
+            }));
+            send({ jsonrpc: '2.0', id, result: { profiles: rows, limit: pool.limit() } });
+            break;
+          }
+          case 'ui.profile_delete': {
+            const pool = pageManager._pool;
+            if (!pool) {
+              send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'profile pool not available' } });
+              break;
+            }
+            let name;
+            try { name = profileUtil.normalizeName(params.profile); }
+            catch (e) {
+              send({ jsonrpc: '2.0', id, result: { ok: false, error: 'invalid_profile', message: String(e.message || e) } });
+              break;
+            }
+            // 有页就不删：关页可能是丢草稿/取消下载，必须由调用方决定关哪一页。
+            const used = pageManager.listTabs().filter(
+              (t) => (name === profileUtil.PUBLIC ? !t.profile : t.profile === name)
+            );
+            if (used.length) {
+              send({
+                jsonrpc: '2.0', id,
+                result: {
+                  ok: false,
+                  error: 'profile_in_use',
+                  profile: name,
+                  tabs: used.map((t) => ({ tab: t.id, url: t.url, title: t.title })),
+                },
+              });
+              break;
+            }
+            try {
+              const cleared = await pool.remove(name);
+              send({ jsonrpc: '2.0', id, result: { ok: true, profile: name, cleared } });
+            } catch (e) {
+              send({
+                jsonrpc: '2.0', id,
+                result: { ok: false, error: String((e && e.code) || 'profile_delete_failed'), message: String((e && e.message) || e) },
+              });
+            }
             break;
           }
           case 'ui.server_info': {

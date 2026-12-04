@@ -81,6 +81,7 @@ const NOT_PER_TAB = {
   _sessionTab: '键是 sessionId，由 unregisterClient 清（连接生命周期）',
   _groups: '键是 groupId，组空时由 _forgetTab 删；删 tab 不等于删组',
   _sessionGroup: '键是 sessionId，由 unregisterClient 销号时清（连接生命周期，不随 tab 关闭）',
+  _hookedSessions: '键是 Electron Session（身份池），由 installSessionHooks 去重；一个池关掉所有 tab 也仍然存在',
   _keyToGroup: '键是 agent 的 groupKey（进程级身份），值是 groupId；由 _pruneKeyMap 清掉指向已删组的条目，与单个 tab 无关',
   _groupIdent: '键是 scope（agent 身份）或 groupId，值是编号/颜色；专为"组被回收后再次出现"保留，按条数上限淘汰，绝不能随 tab 关闭清',
   _windowOpenTokens: '值是 {tabId}，closeTab 里手写遍历清（结构不是直接 tabId）',
