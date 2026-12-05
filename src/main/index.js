@@ -841,6 +841,9 @@ function createWindow() {
   const START_URL = process.env.AI_BROWSER_START_URL !== undefined
     ? (process.env.AI_BROWSER_START_URL || null)
     : 'https://www.baidu.com';
+  // 关掉最后一页时补出来的那一页开在哪（判据见 page_manager._ensureOneTab）。
+  // 与启动页同一个地址：人在"全关完了"的时候预期看到的是浏览器默认首页。
+  pageManager.homeUrl = START_URL;
   pageManager.startupTab = pageManager.newTab(START_URL);
 
   // 启动阶段崩溃排的队到这里兑现：窗口、标签栏、页面视图都已就绪，横幅才挂得上。

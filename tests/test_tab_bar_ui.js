@@ -243,14 +243,14 @@ describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
     expect(sent.filter((s) => s[0] === 'group:panel')).toEqual([]);
   });
 
-  it('TB-19d: pill 左侧的「×」点一下就发 group:close（整组关闭），不打开浮层', async () => {
+  it('TB-19d: pill 左侧的徽标点一下就发 group:close（整组关闭），不打开浮层', async () => {
     const { window, doc, sent } = h;
     await window.renderTabs();
     const box = doc.querySelector('.group-box[data-group="private:1"]');
-    const x = box.querySelector('.g-close');
+    const x = box.querySelector('.g-badge');
     expect(x, '每个组都要有整组关闭按钮').toBeTruthy();
-    // 圆点和 × 是同一个按钮的两种形态：平时是组色圆点，悬停时露出 ×
-    expect(x.querySelector('.g-dot')).toBeTruthy();
+    // 同一个元素的两面：平时是**页数**，悬停整组变成 ×（位置不变，不跳）
+    expect(x.querySelector('.g-num').textContent).toBe('2');
     expect(x.querySelector('.g-x').textContent).toBe('×');
 
     x.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
@@ -259,6 +259,37 @@ describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
     // 也不该把这页"激活"或关单页（那是两个不同的动作）
     expect(sent.filter((s) => s[0] === 'tab:close')).toEqual([]);
     expect(sent.filter((s) => s[0] === 'tab:activate')).toEqual([]);
+  });
+
+  it('TB-19e: 徽标把「页数」和「颜色」合成一个元素；无痕用空心环（没有归属色）', async () => {
+    const { window, doc } = h;
+    await window.renderTabs();
+    const priv = doc.querySelector('.group-box[data-group="private:1"]');
+    const agent = doc.querySelector('.group-box[data-group="agent:a"]');
+
+    // 页数进了圆圈：不再有独立挂在右边的数字（那正是"两个东西各说一半"的来源）
+    expect(priv.querySelectorAll('.g-num').length).toBe(1);
+    expect(priv.querySelectorAll('.g-count').length).toBe(0);
+    expect(priv.querySelector('.g-badge .g-num').textContent).toBe('2');
+
+    // 无痕 = 空心环；agent 组 = 实心组色（一眼看出"这是谁家的"）
+    expect(priv.querySelector('.g-badge').classList.contains('is-hollow')).toBe(true);
+    expect(priv.classList.contains('is-private')).toBe(true);
+    expect(agent.querySelector('.g-badge').classList.contains('is-hollow')).toBe(false);
+    expect(agent.querySelector('.g-badge .g-num').textContent).toBe('1');
+  });
+
+  it('TB-19f: agent 组满额时徽标变暖色（full 挂在徽标上，不是另挂一个数字）', async () => {
+    const { window, doc, state } = h;
+    // 把 agent 组撑到 8 页（limit 8）
+    for (let i = 10; i < 17; i += 1) {
+      state.tabs.push({ id: i, title: 'p' + i, url: 'https://example.com/' + i,
+        group: 'agent:a', group_label: 'Claude', group_color: '#7c6cf0', group_limit: 8 });
+    }
+    await window.renderTabs();
+    const badge = doc.querySelector('.group-box[data-group="agent:a"] .g-badge');
+    expect(badge.classList.contains('full')).toBe(true);
+    expect(badge.querySelector('.g-num').textContent).toBe('8');
   });
 
   it('TB-20: 当前页所在的组容器带 is-active，别的组不带（同一时刻只有一个是"当前"）', async () => {

@@ -2063,6 +2063,119 @@ describe('整组关闭（closeGroup）', () => {
   });
 });
 
+describe('整组关闭的落位（与关单页同一套判据）', () => {
+  const mkAgent = (sid) => pm.ensureGroup(sid, null, { capped: true }).id;
+
+  it('PM-CG-5 组在标签条中间 → 整组让位，回到它前面那一页', () => {
+    const gid = mkAgent('s-cg5');
+    const h1 = pm.newTab('https://h1.example/');
+    const p1 = pm.newTab('https://p1.example/', { show: false, group: gid });
+    pm.newTab('https://p2.example/', { show: false, group: gid });
+    pm.newTab('https://h2.example/');
+    pm.setActive(p1);
+
+    pm.closeGroup(gid);
+    expect(pm.activeTab, '组占了它第一页的位置 → 前一个是 h1').toBe(h1);
+  });
+
+  it('PM-CG-6 组在标签条最前面（没有前一个）→ 回到它后面那一页', () => {
+    const gid = mkAgent('s-cg6');
+    const p1 = pm.newTab('https://p1.example/', { group: gid });
+    const h = pm.newTab('https://h.example/');
+    pm.setActive(p1);
+
+    pm.closeGroup(gid);
+    expect(pm.activeTab).toBe(h);
+  });
+
+  it('PM-CG-7 人在看别的页时关掉一个后台组 → 视野不许被拽走', () => {
+    const gid = mkAgent('s-cg7');
+    const mine = pm.newTab('https://mine.example/');
+    pm.newTab('https://p1.example/', { show: false, group: gid });
+    pm.newTab('https://p2.example/', { show: false, group: gid });
+    pm.setActive(mine);
+
+    pm.closeGroup(gid);
+    expect(pm.activeTab, '关后台组不该改变我在看什么').toBe(mine);
+  });
+});
+
+// 2026-12-05：关掉一页之后该看哪一页（用户报「无论在哪关标签，激活的都变回最早的 [1]」）。
+// 旧实现是 `this.tabs.keys().next()` —— Map 的第一个 key。下面这些顺序钉住新判据：
+// 组内先看前一个、再看后一个；组空了才回到全局的前一个/后一个；一页不剩就补一页。
+describe('关掉一页之后看哪一页（落位）', () => {
+  const mkAgent = (sid) => pm.ensureGroup(sid, null, { capped: true }).id;
+
+  it('PM-CL-1 组内关中间那页 → 组内前一个（不是最早那一页）', () => {
+    const gid = mkAgent('s-cl1');
+    const h = pm.newTab('https://h.example/');
+    const p1 = pm.newTab('https://p1.example/', { show: false, group: gid });
+    const p2 = pm.newTab('https://p2.example/', { show: false, group: gid });
+    pm.newTab('https://p3.example/', { show: false, group: gid });
+    pm.setActive(p2);
+
+    pm.closeTab(p2);
+    expect(pm.activeTab, '组内前一个是 p1，不是最早的人页 h').toBe(p1);
+    expect(pm.tabs.has(h)).toBe(true);
+  });
+
+  it('PM-CL-2 组内第一页关掉 → 前边没了，看组内后一个', () => {
+    const gid = mkAgent('s-cl2');
+    const h = pm.newTab('https://h.example/');
+    const p1 = pm.newTab('https://p1.example/', { show: false, group: gid });
+    const p2 = pm.newTab('https://p2.example/', { show: false, group: gid });
+    pm.setActive(p1);
+    pm.closeTab(p1);
+    expect(pm.activeTab).toBe(p2);
+    expect(pm.tabs.has(h)).toBe(true);
+  });
+
+  it('PM-CL-3 组里只剩这一页 → 组没了，回到组前面那个人页', () => {
+    const gid = mkAgent('s-cl3');
+    const h1 = pm.newTab('https://h1.example/');
+    const p = pm.newTab('https://p.example/', { show: false, group: gid });
+    pm.newTab('https://h2.example/');
+    pm.setActive(p);
+
+    pm.closeTab(p);
+    expect(pm.activeTab, '组整块让位 → 它前面那一页').toBe(h1);
+    expect(pm._groups.has(gid), '组也该没了').toBe(false);
+  });
+
+  it('PM-CL-4 关的不是眼前那页 → 眼前一页不许动', () => {
+    const gid = mkAgent('s-cl4');
+    const keep = pm.newTab('https://keep.example/');
+    const p = pm.newTab('https://p.example/', { show: false, group: gid });
+    pm.setActive(keep);
+
+    pm.closeTab(p);
+    expect(pm.activeTab).toBe(keep);
+  });
+
+  it('PM-CL-5 关掉最后一页 → 自动补一页，不留空窗口', () => {
+    const only = pm.newTab('https://only.example/');
+    pm.closeTab(only);
+    expect(pm.tabs.size, '必须还有一页').toBe(1);
+    expect(pm.activeTab, '补出来的那页要在眼前').not.toBe(only);
+    expect(pm.tabs.has(pm.activeTab)).toBe(true);
+  });
+
+  it('PM-CL-6 补出来的那页开在 homeUrl（= 启动页，不是空白）', () => {
+    pm.homeUrl = 'https://home.example/';
+    const spy = vi.spyOn(pm, 'newTab');
+    const only = pm.newTab('https://only.example/');
+    pm.closeTab(only);
+    expect(spy).toHaveBeenCalledWith('https://home.example/');
+  });
+
+  it('PM-CL-7 退出流程里不许补页（close() 之后关页一律不动）', () => {
+    const only = pm.newTab('https://only.example/');
+    pm._closed = true;
+    pm.closeTab(only);
+    expect(pm.tabs.size).toBe(0);
+  });
+});
+
 // 2026-12-04：无痕组里开第二页（用户报「想在无痕组里操作，做不到」）。
 // 关键不是"能再开一页"，而是**必须是同一份身份** —— 换个池就等于换了个人。
 describe('同组开页（newTabInGroup）', () => {

@@ -106,36 +106,59 @@
 
   .group-pill {
     display: flex; align-items: center; gap: 6px; flex: none;
-    height: 36px; padding: 0 8px 0 10px; cursor: pointer;
+    height: 36px; padding: 0 8px 0 8px; cursor: pointer;
     background: transparent; max-width: 190px;
   }
   .group-pill:hover { background: rgba(255, 255, 255, 0.05); }
-  /* 组色小圆点 —— 但它是**按钮**：鼠标进到这一组上，圆点变成 ×，点一下整组关闭
-     （macOS 关窗口的直觉）。圆点只有 8px，直接当点击目标太小，所以外面套一个
-     16px 的命中区；平时看不见它，悬停才有底。 */
-  .g-close {
-    width: 16px; height: 16px; border-radius: 4px; flex: none;
+  /* 组首页数徽标 —— **一个圆形计数**（2026-12-05 第四版）。
+     它同时回答两个问题：「这一组有几页」「这是哪一组」（颜色）。
+     以前是"8px 的组色圆点 + 右边另一个数字"，两处信息各说一半：无痕组的灰点
+     既不是状态灯也不像按钮，用户原话是「灰色的圆点是什么意思，这个看不明白」。
+     现在数字进圆圈，圆点与数字合并成一个元素。
+     - 有归属（agent）的组：实心 + 组色 → 一眼看出是哪一家的。
+     - 无痕组：**空心环**（没有组色 = 没有归属）。实心灰会被读成"禁用状态"。
+     - 悬停整组：同一个 20px 位置换成 ×，点一下关掉整组（macOS 关窗口的直觉），
+       位置不变所以不会跳。
+  */
+  .g-badge {
+    width: 20px; height: 20px; flex: none; border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
-    cursor: pointer; -webkit-app-region: no-drag; transition: background 0.12s;
+    font-size: 10.5px; font-weight: 600; line-height: 1; color: #fff;
+    box-sizing: border-box; -webkit-app-region: no-drag; cursor: pointer;
+    background: color-mix(in srgb, var(--g, #8f8f96) 30%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--g, #8f8f96) 62%, transparent);
+    transition: background 0.12s, box-shadow 0.12s;
   }
-  .g-close .g-dot { width: 8px; height: 8px; border-radius: 50%; }
-  .g-close .g-x { display: none; font-size: 13px; line-height: 1; color: #e4e4ea; }
-  .group-box:hover .g-close { background: rgba(255, 255, 255, 0.14); }
-  .group-box:hover .g-close .g-dot { display: none; }
-  .group-box:hover .g-close .g-x { display: block; }
-  /* 真的指到 × 上才变红：整组关闭是不可撤销的，给一次确认感（不是弹窗） */
-  .g-close:hover { background: #d9534f; }
-  .g-close:hover .g-x { color: #fff; }
+  .g-badge.is-hollow {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.30);
+    color: #dcdce4;
+  }
+  .group-box.is-active .g-badge.is-hollow {
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.48); color: #fff;
+  }
+  .g-badge.full {
+    background: #3a2f1e; box-shadow: inset 0 0 0 1px #e0a05c; color: #f0b46a;
+  }
+  .g-badge .g-x { display: none; font-size: 13px; line-height: 1; color: #e4e4ea; }
+  /* 悬停整组：数字淡出、× 淡入（同一个位置，不跳）。 */
+  .group-box:hover .g-badge {
+    background: rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+  }
+  .group-box:hover .g-badge .g-num { display: none; }
+  .group-box:hover .g-badge .g-x { display: block; }
+  /* 真的指到 × 上才变红：整组关闭是不可撤销的，给一次确认感（不是弹窗）。 */
+  .group-box .g-badge:hover {
+    background: #d9534f; box-shadow: inset 0 0 0 1px #d9534f;
+  }
+  .group-box .g-badge:hover .g-x { color: #fff; }
   .g-label {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-size: 11px; color: #b8b8c0; max-width: 110px;
   }
   .group-box.open .g-label { color: #e2e2e8; }
-  /* 页数不再是个胶囊按钮，就是一个数字 —— 胶囊会让整块看起来像"一组按钮" */
-  .g-count { font-size: 10px; color: #8f8f98; flex: none; }
-  .g-count.full { color: #e0a05c; }
   .group-box.is-active .g-label { color: #fff; font-weight: 600; }
-  .group-box.is-active .g-count { color: #fff; font-weight: 600; }
   /* pill 上直接开一页（= 组名 · 页数 · ＋）。以前只能先悬停/点开浮层再按
      底部的「＋新建一页」—— 两步，而且浮层会盖住刚开的那页。 */
   .g-add {
@@ -328,23 +351,30 @@ function makeTabEl(tab, groupColor) {
   return el;
 }
 
-/** 一个折叠组：组色圆点 + 名字 + 页数 + 「＋」（满额时数字变暖色，提示该关了）。
+/** 一个折叠组：页数徽标 + 名字 + 「＋」（满额时徽标变暖色，提示该关了）。
  *
  *  它只是组这块区域里的**标签**；"这个组"整体是外面那层 `.group-box`（见 makeGroupBoxEl）。
+ *  徽标是 pill 里唯一"两用"的元素：平时显示页数，悬停整组变成关闭按钮。
  */
 function makePillEl(item) {
   const el = document.createElement('div');
   el.className = 'group-pill';
   el.dataset.group = item.id;   // 存**组 id**：颜色表与展开状态都以 id 为键
   el.title = '标签组：' + item.label + (item.active ? '（当前）' : '') +
+    '\n左边的数字是这一组有几页（悬停它变成 ×，点一下关闭整组）' +
     '\n悬停列出这一组的页面 · 点击看缩略图（' +
     item.count + '/' + (item.limit || '∞') + '）' +
     '\n右侧的「＋」在这一组里新建一页';
-  const color = item.color || colorFor(item.id);
-  el.innerHTML = '<span class="g-close" role="button" title="关闭这一组（连同组里 ' + item.count + ' 页）">' +
-      '<i class="g-dot" style="background:' + color + '"></i><span class="g-x">×</span></span>' +
+  // 页数徽标：数字 + 颜色一起说明"这一组有几页 / 是哪一组"。
+  // 无痕组是空心环（没有归属色），agent 组是实心组色。
+  // 悬停整组时它变成 ×（同一个 20px 位置），点一下关掉整组。
+  const cls = 'g-badge' +
+    (item.private ? ' is-hollow' : '') +
+    (item.limit && item.count >= item.limit ? ' full' : '');
+  el.innerHTML = '<span class="' + cls + '" role="button" title="' +
+      escapeHtml(item.label) + ' · ' + item.count + ' 页（点一下关闭整组）">' +
+      '<span class="g-num">' + item.count + '</span><span class="g-x">×</span></span>' +
     '<span class="g-label">' + escapeHtml(item.label) + '</span>' +
-    '<span class="g-count' + (item.limit && item.count >= item.limit ? ' full' : '') + '">' + item.count + '</span>' +
     // 「＋」是 pill 里唯一的**动作**，其余是"看"（悬停/点击开浮层）。点它不展开浮层。
     '<span class="g-add" role="button" title="在「' + escapeHtml(item.label) + '」里新建一页">＋</span>';
   return el;
@@ -358,7 +388,8 @@ function makePillEl(item) {
  */
 function makeGroupBoxEl(item) {
   const box = document.createElement('div');
-  box.className = 'group-box' + (item.open ? ' open' : '') + (item.active ? ' is-active' : '');
+  box.className = 'group-box' + (item.open ? ' open' : '') + (item.active ? ' is-active' : '') +
+    (item.private ? ' is-private' : '');
   box.dataset.group = item.id;
   box.style.setProperty('--g', item.color || colorFor(item.id));
   box.appendChild(makePillEl(item));
@@ -461,7 +492,7 @@ function pillLeft(el) {
 tabsEl.addEventListener('click', function (e) {
   // pill 里的两个**动作**优先于"看"：左侧的 ×（关整组）与右侧的 ＋（组内开页）。
   // 不先拦下来，点它们会先命中下面的 pill 分支去开浮层，两个动作叠在一起。
-  const closeBtn = e.target.closest ? e.target.closest('.g-close') : null;
+  const closeBtn = e.target.closest ? e.target.closest('.g-badge') : null;
   if (closeBtn) {
     const pillOfClose = closeBtn.closest ? closeBtn.closest('.group-pill') : null;
     const cgid = pillOfClose && pillOfClose.dataset.group;
@@ -512,7 +543,7 @@ tabsEl.addEventListener('click', function (e) {
 
 tabsEl.addEventListener('mouseover', function (e) {
   // 手是冲着 pill 上的「＋」/「×」去的：别顺手把浮层弹出来盖住标签条。
-  if (e.target.closest && (e.target.closest('.g-add') || e.target.closest('.g-close'))) { cancelHover(); return; }
+  if (e.target.closest && (e.target.closest('.g-add') || e.target.closest('.g-badge'))) { cancelHover(); return; }
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
   if (!pill) return;
   const g = pill.dataset.group;

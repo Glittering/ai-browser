@@ -106,6 +106,9 @@
         count: list.length,
         limit: head.group_limit || null,
         color: head.group_color || null,
+        // 无痕组没有归属色（它不是某个 agent 的屋子），渲染层据此画空心徽标。
+        // 判据来自 listTabs 的 `private: true`；agent 组带 group_kind: 'agent'。
+        private: head.private === true,
         open: s.open === g,
         mode: s.open === g ? s.mode : 'list',
         // 这一组里正有被看的页。**必须画得很明显**（2026-12-05 用户报的误操作）：

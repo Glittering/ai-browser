@@ -67,6 +67,7 @@ import { MediaInline } from './media_inline.js';
 // 切到人眼前"的策略。见 shared/tab_route.cjs 顶部（多 agent 并用的三条事故）。
 import tabRoute, { shouldShowChildTab } from '../shared/tab_route.cjs';
 import tabGroup from '../shared/tab_group.cjs';
+import tabActivation from '../shared/tab_activation.cjs';
 import placeholder from '../shared/placeholder.cjs';
 import { probeCapabilities } from './capability_probe.js';
 import { buildAppModelSource, summarize as summarizeAppModel } from './app_model_source.js';
@@ -263,6 +264,15 @@ class PageManager {
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
+    // 人点「+」/关掉最后一页时补出来的那一页开在哪（index.js 注入 START_URL）。
+    // 为什么放在这里而不是把 START_URL 传进 closeTab：closeTab 会被 agent、
+    // 淘汰、窗口收尾很多条路调用，只有"补一页"这一个动作需要它。
+    this.homeUrl = null;
+    // 整组关闭时的批处理标记（>0 表示正在批量关页）：逐页落位没有意义，
+    // 由 closeGroup 在关完之后统一落位。
+    this._batchClosing = 0;
+    // 退出流程（close()）之后不许再补页 —— 那会在拆窗口的过程中开一个新 WebContents。
+    this._closed = false;
     // 启动时那一个标签页。它存在的唯一用途是判断"人眼前这一页是不是还没人动过"：
     // 是的话，agent 开的第一个标签页可以直接顶上去（否则用户会盯着百度首页，
     // 以为 agent 什么都没干）。见 shared/tab_route.cjs 的 shouldShowNewTab。
@@ -6247,14 +6257,43 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   /**
+   * 一页都不剩时补一页。
+   *
+   * 为什么必须有：窗口的 contentView 里一页都没有时，macOS 上是个空白窗口，
+   * Windows 上甚至会出现一个关不掉的白框。浏览器在这种情况下都会开一页
+   * （Chrome 开新标签页），而不是留一个空壳。
+   *
+   * 只在**真的没有页**时动手；`_closed` 之后一律不开（退出流程里拆窗口，
+   * 这中间开一个 WebContents 会把收尾卡住）。
+   *
+   * @returns {number|null} 新页的 id
+   */
+  _ensureOneTab() {
+    if (this.tabs.size > 0) return null;
+    if (this._closed) return null;
+    try {
+      return this.newTab(this.homeUrl === undefined ? null : this.homeUrl);
+    } catch (e) {
+      // 补页失败不该让"关页"这个动作失败 —— 人已经关掉了，回执照常。
+      console.error('[page_manager] ensure one tab failed:', (e && e.message) || e);
+      return null;
+    }
+  }
+
+  /**
    * 关掉**一整组**（人点组 pill 左侧那个 ×）。
    *
-   * 为什么不让调用方循环 `closeTab`：`this.tabs` 是 Map，边遍历边删会跳过元素
-   * （删掉 cur 之后 next 变成新的 cur），一组 8 页只会关掉一半。所以先收集 id
-   * 再逐个关。
+   * 两件事必须一起做对：
    *
-   * 逐页 closeTab 已经负责了该有的收尾：组空了 `_forgetTab` 会删组、无痕组还会
-   * 把那份内存 session 还给池。这里不重复实现，只保证"整组一起关"是**一个动作**。
+   * 1. **不能边遍历边删**：`this.tabs` 是 Map，删掉 cur 之后 next 变成新的 cur，
+   *    一组 8 页只会关掉一半（人以为关完了，其实还剩几页）。所以先收集 id。
+   * 2. **落位要按"整组让位"算，不是按最后一页算**：这一组在标签条上占的位置是
+   *    它**第一页**的位置；关完之后应该回到那个位置之前最近的一页，没有就看它
+   *    之后最近的一页（用户 2026-12-05 口述的规则）。如果让每一页各自找"下一眼"，
+   *    最后一页的落点会跟组的位置无关，看起来像随机跳。
+   *
+   * 中途关页时**不逐页落位**（`_batchClosing`）：那些页马上也要关，挂上视图再摘掉
+   * 纯浪费，画面还会闪。关完一次性 `setActive`。
    *
    * @returns {{ closed: number, tabs: number[] }}
    */
@@ -6262,15 +6301,44 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const gid = String(groupId || '');
     // human 不是"组"，它没有东家可关（标签栏也不会给它画 pill）。
     if (!gid || gid === tabGroup.HUMAN_GROUP) return { closed: 0, tabs: [] };
-    const ids = [];
-    for (const id of this.tabs.keys()) {
-      if (this.groupOfTab(id) === gid) ids.push(id);
-    }
+    const order = [...this.tabs.keys()];
+    const ids = order.filter((id) => this.groupOfTab(id) === gid);
+    if (!ids.length) return { closed: 0, tabs: [] };
+    // 整组关掉之后还剩谁：用**组的第一页**当锚点（组在标签条上的位置）。
+    const remaining = order.filter((id) => ids.indexOf(id) < 0);
+    // 只有"眼前这一页正在被关"才需要换视野。人在看别的页、顺手中掉一个后台组时，
+    // 把视野拽走是最烦人的那种"帮我做决定"。
+    const activeWasInGroup = this.activeTab !== null && this.groupOfTab(this.activeTab) === gid;
+    const pick = tabActivation.nextActiveAfterClose({
+      order,
+      closing: ids[0],
+      groupOf: (id) => this.groupOfTab(id),
+      remaining,
+      humanGroup: tabGroup.HUMAN_GROUP,
+    });
+
+    this._batchClosing = (this._batchClosing || 0) + 1;
     let closed = 0;
-    for (const id of ids) {
-      try {
-        if (this.closeTab(id)) closed += 1;
-      } catch (_) { /* 单页关失败不该让整组停在这里 */ }
+    try {
+      for (const id of ids) {
+        try {
+          if (this.closeTab(id)) closed += 1;
+        } catch (_) { /* 单页关失败不该让整组停在这里 */ }
+      }
+    } finally {
+      this._batchClosing = Math.max(0, this._batchClosing - 1);
+    }
+
+    if (activeWasInGroup) {
+      const target = pick ? pick.tab : null;
+      if (target !== null && this.tabs.has(target)) this.setActive(target);
+      else this._ensureOneTab();
+    } else if (this.activeTab === null) {
+      // 批处理里把 activeTab 置空了（理论上只会在"关的就是眼前那页"时发生）：
+      // 兜底落位，别留一个 activeTab=null 的窗口。
+      const target = pick ? pick.tab : null;
+      if (target !== null && this.tabs.has(target)) this.setActive(target);
+      else this._ensureOneTab();
     }
     return { closed, tabs: ids };
   }
@@ -6278,6 +6346,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   closeTab(tabId) {
     const view = this._getView(tabId);
     if (!view) return false;
+    // 关之前的标签条顺序。关完之后这个 key 就没了，而"落位"完全取决于它在
+    // 关之前的位置 —— 所以必须在这里（删除之前）取好。
+    const orderBeforeClose = [...this.tabs.keys()];
+    // 归属也要在删除**之前**记下来：下面 _cleanupTabResources 会把 `_tabGroup`
+    // 里这个 key 清掉，之后再问 groupOfTab(tabId) 只会拿到 'human' —— 那会把
+    // "组内关页"误判成"人的页关页"，落位直接跑偏（这里踩过一次）。
+    const groupBeforeClose = this.groupOfTab(tabId);
     // 黑匣子：摘视图 + 销毁 webContents 是另一处"主进程动原生对象"的地方。
     const flight = flightBegin('native:closeTab', { tab: tabId });
     try {
@@ -6303,14 +6378,28 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     this._cleanupTabResources(tabId);
 
     if (this.activeTab === tabId || this.activeTab === null) {
-      // switch to first remaining tab — must re-attach the view
-      const first = this.tabs.keys().next();
-      this.activeTab = first.done ? null : first.value;
+      // 关掉之后落在哪一页：判据在 shared/tab_activation.cjs（有单测）。
+      // 以前这里是 `this.tabs.keys().next()` —— Map 的第一个 key，也就是**最早那一页**，
+      // 于是不管关哪一页都跳回 [1]（2026-12-05 用户报的）。现在按"组内前一个 →
+      // 组内后一个 → 全局前一个 → 全局后一个"的顺序挑。
+      const pick = this._batchClosing > 0
+        // 整组在关：逐页落位没有意义（那些页马上也没了），由 closeGroup 统一落位。
+        ? null
+        : tabActivation.nextActiveAfterClose({
+            order: orderBeforeClose,
+            closing: tabId,
+            // 被关的那页归属已经查不到了（见上），用删前记下的值补上。
+            groupOf: (id) => (id === tabId ? groupBeforeClose : this.groupOfTab(id)),
+            remaining: [...this.tabs.keys()],
+            humanGroup: tabGroup.HUMAN_GROUP,
+          });
+      const next = pick ? pick.tab : null;
+      this.activeTab = next;
       // 上面是直接改 activeTab（没走 setActive），monitor 不会自己知道；
       // 不同步的话它会一直拿已关闭的 tab 当"活跃 tab"，淘汰顺序就反了。
       this.networkMonitor.setActiveTab(this.activeTab);
-      if (!first.done) {
-        const nextView = this._getView(this.activeTab);
+      if (next !== null) {
+        const nextView = this._getView(next);
         // 走 _attachView 而不是裸 contentView.addChildView：窗口正在销毁时后者会抛，
         // 而这一抛会把后面的重排、_syncMute 全跳过 —— 结果 activeTab 已经换了，
         // 视图和声音却还停在刚关掉的那一页上。
@@ -6318,6 +6407,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         this._layoutView(nextView);
         // Force repaint
         nextView.webContents.setBackgroundThrottling(false);
+      } else if (this._batchClosing === 0) {
+        // 一页都不剩了：别留一个空窗口（Windows 上那会是个关不掉的白框）。
+        this._ensureOneTab();
       }
     }
     // 关掉的如果是"人眼前那一页"，activeTab 已经换人，声音的归属要跟着重算。
@@ -7686,6 +7778,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   close() {
+    // 先置位：下面逐个 close webContents 的过程中如果有人 closeTab，
+    // 不许再补新页（那会在拆窗口中间建 WebContents）。
+    this._closed = true;
     // Detach every shared per-tab CDP debugger once, then drop all state.
     for (const entry of this._cdpTabs.values()) {
       try { entry.wc.debugger.detach(); } catch(e) {}
