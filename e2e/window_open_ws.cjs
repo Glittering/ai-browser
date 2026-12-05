@@ -5,17 +5,18 @@
 // 这类老站的惯用法是
 //     var w = window.open("", "_blank");
 //     w.location = res.url;
-// 历史上这条链路靠"在页面里替换 window.open"（垫片）撑着，那套已整体删除：
-// 现在由 Electron 的 allow + did-create-window 接管 —— 内核亲自建 browsing
-// context（window.open 给页面真实 WindowProxy），我们把它的视图收编成一页。
-// 不再有第二份 window.open 实现，所以断言从"垫片在不在"改成"window.open 是不是
-// 原生的"，真正的判据是 L1/L2 能不能真的跳到目标页。
+// 历史上这条链路换过三种实现（页面里替换 window.open 的垫片、独立窗口、造壳
+// 窗口冒充）。现在的契约是**Electron 原生那一条**：
+//     handler 返回 allow → 内核建 guest → createWindow(options) 把
+//     options.webContents 原样交回去 → 我们给它套一个 WebContentsView = 一页标签。
+// 不再有第二份 window.open 实现、不造窗口、不扫描新建的 webContents。
 //
-// 这个套件守两条不变量：
+// 这个套件守三条不变量：
 //
-//   1. 任意一层 window.open("") 打开的页面，都必须能再走同一条路。
-//   2. 站点在第三参数里请求的尺寸必须变成视图的几何（没请求的照旧整号）——
-//      这条是 2026-11-02 加的：特性串以前被丢掉，登录浮层长成整号标签页。
+//   1. 任意一层 window.open 打开的页面，都必须成为**我们的标签页**（不是窗口），
+//      而且 agent 读得了树、点得动、拍得到帧（= preload 真跟到了这一页）。
+//   2. 两个弹窗并发时各归各的，目标地址不许串台。
+//   3. 站点在第三参数里请求的尺寸必须变成视图的几何（没请求的照旧整号）。
 //
 // 递归一层就够暴露结构性问题 —— 如果垫片只装在 agent 新建的 tab 上，
 // 第二层必然红。几何同理：只测"缩小的那个"，缩错方向的修法也能绿，所以
@@ -276,11 +277,11 @@ async function main() {
 
   // 第一层：window.open("") + location
   //
-  // 现在这一页以**独立窗口**呈现（Electron 里唯一能正常渲染的形态：两条"变成
-  // 我们的标签页"的路都实测不成立，见 page_manager 的 handler 注释）。窗口不在
-  // RPC 视野里，所以判据落回**页面自己写下的那行诊断**：window.open 有没有拿到
-  // 对象。拿到 null 就是原始 bug 的样子（站点下一行赋值直接抛 TypeError）。
-  console.log('\n[L1] window.open("") 打开第一层');
+  // 契约是**我们的标签页**（Chrome/Firefox/Edge 的语义，也是用户明确要求的）：
+  //   页面拿到真 WindowProxy → 目标页真的渲染 → 它出现在 list_tabs 里
+  //   → agent 能读树、能点、能取帧 → 从它身上再开一层还是标签页。
+  // 最后两条是这条链路的真正难点：preload 有没有跟到这一页（读树/点击全依赖它）。
+  console.log('\n[L1] window.open("") 打开的必须是标签页，而且 agent 用得了');
   {
     const src = unwrap(await b.call('ui.new_tab', { url: `${HOST}/a.html` })).tab;
     await sleep(3000);
@@ -291,44 +292,99 @@ async function main() {
     const diag = unwrap(await b.call('ui.evaluate', { tab: src, js: 'String(window.__diag || "(onclick 没跑)")' }));
     const text = String(diag && diag.value);
     console.log('  页面 diag: ' + text);
-    check('L1 ★ window.open("") 返回了真窗口（不是 null）', /got:true/.test(text), text);
+    check('L1 ★ window.open("") 返回了真 WindowProxy（不是 null）', /got:true/.test(text), text);
     check('L1 赋 location 没有抛异常', !/THROW:/.test(text), text);
-    // 拿到窗口只是必要条件。用户看到的 bug 是"窗口开着、永远空白"，所以再要一条
-    // 目标页真的载入并执行了的证据（子页自报，见 LAYER 的 script）。
-    // 自报的是**子页自己的标题** —— a.html（第一层）点开后落的是 /l1.html（第二层）。
-    const arrived = await waitArrived(b, src, 'ARRIVED:第二层');
-    check('L1 ★ 目标页真的渲染了（子页自报到达，不是空白窗口）', arrived, arrived || '子页没回话');
+
+    // ★ 关键判据：它是**一页**，不是第二个窗口
+    const child = await waitNewTab(b, before);
+    check('L1 ★ 它在标签列表里（不是独立窗口）', !!child, child ? ('tab ' + child.id) : '标签列表里没有新页');
+
+    if (child) {
+      const url = await waitUrl(b, child.id, /l1\.html/);
+      check('L1 ★ 那一页载入的是目标地址', /l1\.html/.test(String(url)), String(url));
+
+      // 出生到接管之间有没有断档：这一页刚出现就必须能读树。
+      // 读不到树 = preload 没跟过来（在 about:blank 阶段挂载过就会这样，永久失效）。
+      let tree = null;
+      try { tree = unwrap(await b.call('ui.get_tree', { tab: child.id, subset: 'interactive' })); } catch (_) { tree = null; }
+      const treeOk = !!(tree && tree.tree);
+      check('L1 ★ 刚出现就能读树（preload 跟到了这一页）', treeOk, treeOk ? 'ok' : 'no tree');
+
+      // 能在这一页上真点一次，并且再开一层 —— 递归说明接管不是"一次性的假象"
+      const before2 = (await listTabs(b)).map((t) => t.id);
+      const act2 = treeOk ? await clickGo(b, child.id) : { success: false, error: 'no-tree' };
+      check('L1 ★ 能在这一页上真实点击', act2 && act2.success !== false, JSON.stringify(act2));
+      const grand = treeOk ? await waitNewTab(b, before2) : null;
+      check('L1 ★ 从这一页再开一层仍然是标签页', !!grand, grand ? ('tab ' + grand.id) : '没有新页');
+
+      // 有自己的帧（挂进窗口、有合成表面）
+      let paint = null;
+      try { paint = unwrap(await b.call('ui.paint_check', { tab: child.id, heal: false })); } catch (_) { paint = null; }
+      const hasFrame = !!(paint && paint.blank === false);
+      check('L1 ★ 这一页有自己的帧（不是白背板）', hasFrame, JSON.stringify(paint || {}).slice(0, 140));
+
+      for (const t of [grand, child]) if (t) await b.call('ui.close_tab', { tab: t.id });
+    }
     await b.call('ui.close_tab', { tab: src });
   }
 
-  // 普通弹窗（带真实 url 的 window.open）：页面同样要拿到窗口
+  // 带真实 url 的 window.open：同样是标签页（不能只在 "" 这条路上成立）
   console.log('\n[PX] 带真实 url 的普通弹窗');
   {
     const src = unwrap(await b.call('ui.new_tab', { url: `${HOST}/popup.html` })).tab;
     await sleep(3000);
-    await b.call('ui.evaluate', {
-      tab: src,
-      js: "window.__pdiag='x'; (function(){var o=window.open;window.open=function(){var w=o.apply(this,arguments);window.__pdiag='got:'+(!!w);return w;};})()",
-    });
+    const before = (await listTabs(b)).map((t) => t.id);
     const tree = unwrap(await b.call('ui.get_tree', { tab: src, subset: 'interactive' }));
     const id = findClickable(tree && tree.tree, '打开真实弹窗');
     if (id) await b.call('ui.act', { tab: src, action: 'click', target: id });
     else check('PX 树里找到「打开真实弹窗」', false, 'no clickable node');
-    await sleep(1200);
-    const d = unwrap(await b.call('ui.evaluate', { tab: src, js: 'String(window.__pdiag || "")' }));
-    check('PX window.open(url) 也拿到了真窗口', /got:true/.test(String(d && d.value)), String(d && d.value));
+
+    const child = await waitNewTab(b, before);
+    check('PX ★ window.open(url) 也是一页标签', !!child, child ? ('tab ' + child.id) : '标签列表里没有新页');
+    if (child) {
+      const url = await waitUrl(b, child.id, /l2\.html/);
+      check('PX 那一页载入的是目标地址', /l2\.html/.test(String(url)), String(url));
+      let t2 = null;
+      try { t2 = unwrap(await b.call('ui.get_tree', { tab: child.id, subset: 'interactive' })); } catch (_) { t2 = null; }
+      check('PX 它能被 agent 读树', !!(t2 && t2.tree), t2 ? 'ok' : 'no tree');
+      await b.call('ui.close_tab', { tab: child.id });
+    }
     await b.call('ui.close_tab', { tab: src });
+  }
+
+  // 并发：两个来源页同时各开一个弹窗，不许互相错配（不能靠"扫一遍新建的
+  // webContents 再按顺序认领"—— 那正是上一版的做法，顺序一变就配错）。
+  console.log('\n[CC] 两个弹窗并发，各归各的');
+  {
+    const s1 = unwrap(await b.call('ui.new_tab', { url: `${HOST}/a.html` })).tab;
+    const s2 = unwrap(await b.call('ui.new_tab', { url: `${HOST}/popup.html` })).tab;
+    await sleep(2500);
+    const before = (await listTabs(b)).map((t) => t.id);
+    const t1 = unwrap(await b.call('ui.get_tree', { tab: s1, subset: 'interactive' }));
+    const id1 = findClickable(t1 && t1.tree, '进入学习');
+    const t2 = unwrap(await b.call('ui.get_tree', { tab: s2, subset: 'interactive' }));
+    const id2 = findClickable(t2 && t2.tree, '打开真实弹窗');
+    if (id1) await b.call('ui.act', { tab: s1, action: 'click', target: id1 });
+    if (id2) await b.call('ui.act', { tab: s2, action: 'click', target: id2 });
+    await sleep(2500);
+    const fresh = (await listTabs(b)).filter((t) => before.indexOf(t.id) < 0);
+    check('CC 两次打开各成一页（共 2 页）', fresh.length === 2, '实际 ' + fresh.length + ' 页：' + fresh.map((t) => t.url).join(' , '));
+    const urls = fresh.map((t) => String(t.url || ''));
+    check('CC 目标地址互不串台', urls.some((u) => /l1\.html/.test(u)) && urls.some((u) => /l2\.html/.test(u)), urls.join(' , '));
+    for (const t of fresh) await b.call('ui.close_tab', { tab: t.id });
+    await b.call('ui.close_tab', { tab: s1 });
+    await b.call('ui.close_tab', { tab: s2 });
   }
 
   // 同一手势连开两次 —— 用户报的"点一下开两个一样的页面"。
   //
-  // 不依赖"打开次数"这种观察（弹窗是独立窗口，RPC 视野里没有它们），而是问页面
-  // 自己：内核把它拦下来时，第二次 window.open 返回 null。这个返回值就是
-  // transient activation 被消费掉的对外表现，页面拿得到、我们也断言得到。
+  // 判据两层：页面自己看得到"第二次返回 null"（transient activation 被消费掉的
+  // 对外表现），而我们这边**只许多出一页**（可见结果）。
   console.log('\n[DUP] 同一手势里第二次打开必须被丢掉');
   {
     const src = unwrap(await b.call('ui.new_tab', { url: `${HOST}/twice.html` })).tab;
     await sleep(2000);
+    const before = (await listTabs(b)).map((t) => t.id);
     const act = await clickGo(b, src, '连开两次');
     check('DUP 点击成功返回', act && act.success !== false, JSON.stringify(act));
     const d = unwrap(await b.call('ui.evaluate', { tab: src, js: 'String(window.__diag || "")' }));
@@ -336,6 +392,10 @@ async function main() {
     console.log('  页面 diag: ' + text);
     check('DUP ★ 第一次拿到窗口', /a:true/.test(text), text);
     check('DUP ★ 第二次被丢掉（返回 null，= 没有用户手势了）', /b:false/.test(text), text);
+    await sleep(1500);
+    const fresh = (await listTabs(b)).filter((t) => before.indexOf(t.id) < 0);
+    check('DUP ★ 整次点击只多出一页', fresh.length === 1, '新增 ' + fresh.length + ' 页');
+    for (const t of fresh) await b.call('ui.close_tab', { tab: t.id });
     await b.call('ui.close_tab', { tab: src });
   }
 

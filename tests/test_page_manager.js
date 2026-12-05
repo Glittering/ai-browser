@@ -105,6 +105,8 @@ vi.mock('electron', async () => {
     send(channel, payload) { this.sent.push([channel, payload]); }
     isDestroyed() { return this.destroyed; }
     getURL() { return this.url; }
+    // navDone 分支读它：这一页此刻还在不在加载（决定 nav state 是 loading 还是 ready）。
+    isLoading() { return this.loading === true; }
     getTitle() { return this.title || ''; }
     getUserAgent() { return this.userAgent; }
     setUserAgent(ua) { this.userAgent = ua; }
@@ -590,24 +592,113 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(pm._expectedBounds(null)).toEqual(FULL);   // null = "可用区"本身，不是某个 tab
   });
 
-  it('PM-33 setWindowOpenHandler：交给内核建窗口（它自己也能渲染），三个前提缺一不可', () => {
+  it('PM-33 setWindowOpenHandler：allow + createWindow 原样交回内核建的那一页', () => {
     const opener = pm.newTab('https://a.example/');
     const wc = pm.tabs.get(opener).webContents;
     const handler = wc.windowOpenHandler;
     expect(typeof handler, 'newTab 没装 setWindowOpenHandler').toBe('function');
+    const base = pm.listTabs().length;
 
     const r = handler({ url: 'https://a.example/login', features: 'width=420,height=520,left=120,top=80' });
-    expect(r.action, 'allow：让内核亲自建 browsing context，window.open 才返回真窗口').toBe('allow');
+    expect(r.action, 'allow：让内核亲自建 browsing context，window.open 才拿到真 WindowProxy').toBe('allow');
     expect(r.outlivesOpener, 'opener 关掉，它开出来的页还在').toBe(true);
-    expect(r.overrideBrowserWindowOptions.show, '先不显示，等 did-create-window 摆好再 showInactive').toBe(false);
+    expect(r.overrideBrowserWindowOptions.show, '兜底：万一仍建窗口也不许它自己冒出来').toBe(false);
     expect(r.overrideBrowserWindowOptions.webPreferences.sandbox,
-      'sandbox 必须与 opener 一致，否则子窗口进独立进程、window.open 返回 null').toBe(false);
+      'sandbox 必须与 opener 一致，否则子页进独立进程、window.open 返回 null').toBe(false);
     expect(r.overrideBrowserWindowOptions.webPreferences.preload,
-      '没有 preload 就没有我们的桥：这一页能看，但 agent 读不了树').toBeTruthy();
+      'preload 写在 options 上就会落到 guest；少了它 agent 读不了这一页的树').toBeTruthy();
+    expect(typeof r.createWindow, '★ 必须给 createWindow：这是"不建窗口"的唯一开关').toBe('function');
 
-    // 不再自建一页 —— 这一页由内核的窗口承载。两条"变成我们的标签页"的路都实测
-    // 不成立（createWindow 的 webContents 不被 WindowProxy 认；收养被拒 + 挪 View 是白屏）。
-    expect(pm.listTabs().length, '不许自己再建一页').toBe(1);
+    // ★ 唯一不变量：交回去的必须是内核那一页本身。换个对象，内核就抛
+    //   "Invalid webContents. Created window should be connected to webContents
+    //    passed with options object."（实测），页还停在 about:blank。
+    const guest = new (wc.constructor)();
+    expect(r.createWindow({ webContents: guest }),
+      '★ createWindow 必须原样返回 options.webContents').toBe(guest);
+    expect(pm.listTabs().length, 'about:blank 阶段不许建页（会永久丢 preload）').toBe(base);
+  });
+
+  it('PM-33b 那一页真有了文档才收成标签页（首个非 blank 导航提交时）', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    const base = pm.listTabs().length;
+    const guest = new (wc.constructor)();
+    guest.url = 'about:blank';
+    wc.windowOpenHandler({ url: 'https://login.example/x', features: '' }).createWindow({ webContents: guest });
+
+    // 初始空文档的"导航"不算文档
+    guest.emit('did-navigate', {}, 'about:blank');
+    expect(pm.listTabs().length, 'about:blank 不算"有文档了"').toBe(base);
+
+    // 目标文档提交 —— 这时候才收
+    guest.url = 'https://login.example/x';
+    guest.emit('did-navigate', {}, 'https://login.example/x');
+    const tabs = pm.listTabs();
+    expect(tabs.length, '提交后必须成一页').toBe(base + 1);
+    const fresh = tabs[tabs.length - 1];
+    const view = pm.tabs.get(fresh.id);
+    expect(view.webContents, '★ 收编的是内核建的那个 webContents（不是新建一个）').toBe(guest);
+    expect(view.bounds, '挂进窗口才有合成表面').toBeTruthy();
+    expect(fresh.group, '归属跟打开它的那一页走').toBe(pm.groupOfTab(opener));
+    const opened = pm._openedTabs.get(opener);
+    expect(opened && opened.id, '要记 _openedTabs，点一下的回执才报得出这一页').toBe(fresh.id);
+  });
+
+  it('PM-33c 导航失败了也要成一页（否则用户看不到错误页，只看到"点了没反应"）', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    const base = pm.listTabs().length;
+    const guest = new (wc.constructor)();
+    wc.windowOpenHandler({ url: 'https://down.example/', features: '' }).createWindow({ webContents: guest });
+    guest.emit('did-fail-load', {}, -105, 'NAME_NOT_RESOLVED', 'https://down.example/', true);
+    expect(pm.listTabs().length, '失败也是一次"有目标了"').toBe(base + 1);
+  });
+
+  it('PM-33d 一直停在 about:blank 的弹窗不建页（也不泄漏一个看不见的页面）', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    const base = pm.listTabs().length;
+    const guest = new (wc.constructor)();
+    wc.windowOpenHandler({ url: '', features: '' }).createWindow({ webContents: guest });
+    // 只发 about:blank 的导航、以及空文档载入完成
+    guest.emit('did-navigate', {}, 'about:blank');
+    guest.emit('did-finish-load');
+    expect(pm.listTabs().length, '没有文档就没有页').toBe(base);
+
+    // 站点稍后赋值 location → 那一刻才出现，而且只出现一页
+    guest.url = 'https://later.example/';
+    guest.emit('did-navigate', {}, 'https://later.example/');
+    expect(pm.listTabs().length).toBe(base + 1);
+    guest.emit('did-navigate', {}, 'https://later.example/next');
+    expect(pm.listTabs().length, '同一个 guest 只收一次').toBe(base + 1);
+  });
+
+  it('PM-33e 已经死掉的 guest 不建页，并留下一条可查的账', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    const base = pm.listTabs().length;
+    const guest = new (wc.constructor)();
+    guest.destroyed = true;
+    wc.windowOpenHandler({ url: 'https://x.example/', features: '' }).createWindow({ webContents: guest });
+    expect(pm.listTabs().length, '死页不许再登记').toBe(base);
+    expect(recentErrors(20, 'popup_guest_dead').items.length, '不能静默').toBeGreaterThan(0);
+  });
+
+  it('PM-34 派生页先声明"已有文档"：状态照真实情况定，不再 loadURL 猜一次', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    const guest = new (wc.constructor)();
+    guest.url = 'https://login.example/z';
+    guest.loading = true;
+    wc.windowOpenHandler({ url: 'https://login.example/z', features: '' }).createWindow({ webContents: guest });
+    guest.emit('did-navigate', {}, 'https://login.example/z');
+    const tabs = pm.listTabs();
+    const fresh = tabs[tabs.length - 1];
+    expect(guest.lastLoadOptions, '不许再 loadURL（那就是导航两遍）').toBeUndefined();
+    expect(pm._tabNavState.get(fresh.id), '还在加载就报 loading').toBe('loading');
+    guest.loading = false;
+    guest.emit('did-finish-load');
+    expect(pm._tabNavState.get(fresh.id), '自己收尾后变 ready').toBe('ready');
   });
 
   it('PM-34b 一次鼠标手势只消费一次打开：<a target=_blank> + window.open 只放行一条', () => {
@@ -638,30 +729,6 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(handler({ url, features: '' }).action, 'mouseUp 不属于新手势').toBe('deny');
 
     expect(pm.listTabs().length, 'handler 不再自己建页').toBe(base);
-  });
-
-  it('PM-33c 弹窗不许抢视野：主窗口不在屏幕上时，did-create-window 不显示子窗口', () => {
-    const opener = pm.newTab('https://a.example/');
-    const wc = pm.tabs.get(opener).webContents;
-    // 假子窗口：只记"有没有被叫去显示"，并保持 webContents 可用。
-    const makeChild = () => {
-      const c = { shown: 0, focused: 0 };
-      c.showInactive = () => { c.shown += 1; };
-      c.show = () => { c.shown += 1; c.focused += 1; };
-      c.hide = () => { c.hidden = true; };
-      return c;
-    };
-    const shown = makeChild();
-    wc.emit('did-create-window', shown, { url: 'https://a.example/x' });
-    expect(shown.shown, '窗口在屏幕上（默认可见）：照浏览器惯例显示，但不抢焦点').toBe(1);
-    expect(shown.focused, '必须用 showInactive —— agent 弹登录框不能把人正在用的窗口顶下去').toBe(0);
-
-    // 主窗口不可见（后台模式 / 有人把它藏了）：弹窗留在后台，人的桌面上不许凭空多窗口。
-    pm.window.isVisible = () => false;
-    const hiddenChild = makeChild();
-    wc.emit('did-create-window', hiddenChild, { url: 'https://a.example/y' });
-    expect(hiddenChild.shown, '主窗口不在屏幕上时，弹窗也不许冒出来').toBe(0);
-    delete pm.window.isVisible;
   });
 
   it('PM-35 listTabs 把浮层的矩形报出去（agent 按整屏点这一页会打空）', () => {

@@ -2550,6 +2550,102 @@ class PageManager {
   }
 
   /**
+   * window.open 那一页，什么时候才收成我们的一页。
+   *
+   * 判据只有一个：**它自己有了第一份真实文档**。不是定时器、不是"扫一遍新建的
+   * webContents 再按顺序认领" —— guest 是 createWindow 直接交到手上的，一次打开
+   * 对应一个对象，并发也不会错配。
+   *
+   * 为什么非要等文档（实测，Electron 45.5.0）：在 about:blank 阶段把它挂进窗口，
+   * preload 会**永久**失效（之后导航多少次都补不回来），表现就是 agent 读不了这
+   * 一页的树；而老站点那句 `w = window.open(''); w.location = url` 恰恰是在空文档
+   * 阶段赋值的 —— 一挂就废。反过来，等首个真实导航提交（did-navigate）再挂，
+   * preload 保留、截图正常。
+   *
+   * 失败的导航也要收：那种情况下内核会走我们的错误页，不收就没有"页"可看。
+   * 一直停在 about:blank 的（站点开了空窗、却从不导航）不建标签页 —— 没有文档
+   * 就没有页，这是最诚实的表述，也避免了"挂上去换来一个永久没有桥的页面"。
+   */
+  _adoptPopupWhenDocumented(intent) {
+    const guest = intent && intent.guest;
+    if (!guest || guest.isDestroyed()) {
+      recordError('popup_guest_dead', {
+        url: String((intent && intent.plannedUrl) || '').slice(0, 200),
+        how: 'createWindow',
+      });
+      return;
+    }
+    let done = false;
+    const onNav = (_e, navUrl) => {
+      const u = String(navUrl || '');
+      if (!u || u === 'about:blank') return;   // 初始空文档：还不算"页"
+      finish('commit');
+    };
+    const onFail = () => finish('fail');
+    const onGone = () => { if (!done) { done = true; cleanup(); } };
+    const cleanup = () => {
+      try { guest.removeListener('did-navigate', onNav); } catch (_) { /* 已销毁 */ }
+      try { guest.removeListener('did-fail-load', onFail); } catch (_) { /* 已销毁 */ }
+      try { guest.removeListener('destroyed', onGone); } catch (_) { /* 已销毁 */ }
+    };
+    const finish = (why) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      this._adoptPopupTab(intent, why);
+    };
+    guest.on('did-navigate', onNav);
+    guest.on('did-fail-load', onFail);
+    guest.on('destroyed', onGone);
+    // window.open(url) 走得快时，回调这一刻可能已经提交了 —— 那就立刻收。
+    const now = String(guest.getURL() || '');
+    if (now && now !== 'about:blank') finish('already');
+  }
+
+  /** 把那个已经有文档的 guest 收成一页标签（唯一入口）。 */
+  _adoptPopupTab(intent, why) {
+    const guest = intent && intent.guest;
+    if (!guest || guest.isDestroyed()) return;
+    const url = String(guest.getURL() || intent.plannedUrl || '');
+    let view = null;
+    try {
+      view = createView({ webContents: guest });
+    } catch (e) {
+      // 收不成一页（后台窗口正在销毁等）：关掉那个孤儿，别留一个看不见的页面。
+      recordError('popup_adopt_failed', {
+        url: url.slice(0, 200), why, error: String((e && e.message) || e),
+      });
+      try { guest.close(); } catch (_) { /* 已销毁 */ }
+      return;
+    }
+    const openerVisible = intent.openerTabId === this.activeTab;
+    let tabId = null;
+    try {
+      tabId = this.newTab(url, {
+        view,
+        // 导航已经由内核发起并提交：不许再 loadURL（那就是导航两遍）。
+        externalNav: true,
+        // 这一页已经有文档了，状态照它此刻的真实情况定，不再等一次可能已经过去的
+        // did-finish-load。
+        navDone: true,
+        // 派生页跟打开它的那一页走：可见页里弹出来的照浏览器惯例弹到人眼前，
+        // 后台页里弹出来的留在后台（agent 流程里登录/预览弹窗极多）。
+        show: shouldShowChildTab({ openerIsVisible: openerVisible }),
+        group: intent.group,
+        ...(intent.popupRect ? { popupRect: intent.popupRect } : {}),
+      });
+    } catch (e) {
+      recordError('popup_tab_failed', {
+        url: url.slice(0, 200), why, error: String((e && e.message) || e),
+      });
+      try { guest.close(); } catch (_) { /* 已销毁 */ }
+      return;
+    }
+    // 让 executeAction 的回执能报出"点这个开了那一页"（auto-follow 的判据）。
+    this._openedTabs.set(intent.openerTabId, { id: tabId, at: Date.now(), url });
+  }
+
+  /**
    * 窗口此刻在不在屏幕上：可见、且没最小化。
    *
    * 三值 —— `null` 是"问不到"（没有窗口对象、或 isVisible 调用抛错）。取档位的
@@ -5269,57 +5365,73 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         try { popupRect = popupGeometry.popupRect(features, self._expectedBounds(null)); }
         catch (_) { /* 内容区拿不到（窗口正在销毁）就按整号标签页处理 */ }
       }
-      // ✅ 这里不 deny —— deny 会让 window.open() 返回 null，站点拿到的不是窗口而是
-      // 空值。老写法 `var w = window.open(""); w.location = url` 下一行就抛
-      // TypeError，用户看到的就是"点了去学习/去考试，开出一个永远空白的页面"
-      // （2026-12-06 继续教育站实测）。
+      // 交给内核自己建这一页，然后用**它建的那一页**承载。这是 Electron 的
+      // window-open 契约，也是"一个真正的页面对象"这条不变量：
       //
-      // 两个条件缺一不可，任何一个漏了 window.open 都会返回 null：
+      //   handler 返回 allow
+      //     → 内核创建 guest（browsing context / WindowProxy / opener 关系都在它身上）
+      //     → 内核回调 createWindow(options)，`options.webContents` **就是那个 guest**
+      //     → 我们原样返回同一个对象（identity 一致），内核就不为它建窗口
+      //     → 我们给这个 guest 套一层 WebContentsView 挂进自己的窗口 = 一页标签
       //
-      // 1) `action: 'allow'` —— 让内核**亲自**建这个 browsing context。
-      //    我们试过两条"把它变成我们的标签页"的路，都不成立，记在这里免得再走：
-      //      · createWindow 交一个自建的 WebContentsView：WindowProxy 不认它，
-      //        页面赋值 location 后永远停在 about:blank（renderer 还卡死）。
-      //      · did-create-window 里收养 / 把壳窗口的 View 挪进主窗口：Electron
-      //        明确拒绝（"options.webContents is already attached to a window"），
-      //        而挪 View 只挪了个空壳 —— DOM/标题/CDP 截图都正常，窗口里是白的。
-      //    所以这一页以**独立窗口**呈现，这正是 window.open 的原生语义。
-      // 2) `sandbox: false` —— 子窗口默认 sandbox:true，与我们的沙箱设置不同时
-      //    Electron 会把它放进独立进程、与 opener **没有 opener 关系**。官方文档
-      //    window-open 一节原文："In that case the child is created in a process of
-      //    its own with no opener relationship: window.open() returns null in the
-      //    opener."
+      // 三条**实测**出来的硬约束（Electron 45.5.0，见 tests / 提交说明）：
+      //
+      // 1) 必须返回 `options.webContents` 本身。返回自己 new 的视图会抛
+      //    "Invalid webContents. Created window should be connected to webContents
+      //    passed with options object." —— 旧方案（造壳窗口冒充）的红条就是它。
+      //    注意 `webContents` 并不在 `BrowserWindowConstructorOptions` 类型里，
+      //    它是运行时属性（实测 keys: webContents, show, width, height, webPreferences）。
+      //
+      // 2) 必须等这个 guest **自己的第一份真实文档提交之后**才能挂进窗口。在
+      //    about:blank 阶段挂载会让 preload 永久失效（之后导航多少次都补不回来），
+      //    表现就是 agent 读不了这一页的树。而老站点那句
+      //    `w = window.open(''); w.location = url` 恰恰是在空文档阶段赋值的。
+      //
+      // 3) 给了 createWindow 之后 `did-create-window` 不再触发（文档明说），
+      //    所以"别抢视野"那段连同窗口一起没有了 —— 这一页压根不是窗口。
       return {
         action: 'allow',
-        // 独立窗口不随 opener 关闭：浏览器里 opener 关掉，它开出来的窗口还在。
+        // opener 关掉后这一页还在（浏览器语义）。
         outlivesOpener: true,
         overrideBrowserWindowOptions: {
-          // 先不显示：等 did-create-window 按站点请求的尺寸摆好再 showInactive，
-          // 否则会先在屏幕中间闪一个默认大小。
+          // 兜底：万一内核仍要建窗口，也不许它自己冒出来。
           show: false,
           webPreferences: {
+            // sandbox 必须与 opener 一致：不一致时子页进独立进程、与 opener 没有
+            // opener 关系，`window.open()` 直接返回 null（Electron 文档 window-open 节）。
             sandbox: false,
+            // preload 写在这里就会落到 guest 上（实测 marker=yes）。
             preload: self._preloadPath,
             contextIsolation: true,
             nodeIntegration: false,
           },
         },
+        createWindow: (options) => {
+          const guest = options && options.webContents;
+          if (!guest) {
+            // 时序变了（内核不再交出那一页）。如实记账，并保底交一个视图 ——
+            // 宁可走一次内核报错，也不能悄悄吞掉这次打开。
+            recordError('popup_no_guest_web_contents', { url: String(urlToOpen || '').slice(0, 200) });
+            return createView({
+              webPreferences: {
+                sandbox: false,
+                preload: self._preloadPath,
+                contextIsolation: true,
+                nodeIntegration: false,
+                session: view.webContents.session,
+              },
+            }).webContents;
+          }
+          self._adoptPopupWhenDocumented({
+            openerTabId: tabId,
+            guest,
+            plannedUrl: urlToOpen,
+            group: parentGroup,
+            popupRect,
+          });
+          return guest;
+        },
       };
-    });
-
-    view.webContents.on('did-create-window', (child) => {
-      // 这一页由内核自己建窗口承载 —— 这是唯一能正常渲染的形态（两条"变成标签页"
-      // 的路都不成立，见 handler 上方的注释）。位置/尺寸由内核按 features 摆好，
-      // 这里只做一件必须做的事：**不抢焦点、也不抢视野**。
-      //
-      // 判据复用 `_windowOnScreen()`（"窗口在不在屏幕上"的唯一实现），而不是本地
-      // 再写一句 isVisible：主窗口不可见（AI_BROWSER_START_HIDDEN / 最小化 / 人把
-      // 它藏起来）时，弹窗也不许冒到屏幕上 —— 否则 agent 在后台页里弹登录框，
-      // 人的桌面上就会凭空多出一个窗口。窗口留在后台照常加载，与"派生标签页跟
-      // 可见性走"是同一条规矩。
-      const onScreen = self._windowOnScreen();
-      if (onScreen === false) return;
-      try { child.showInactive(); } catch (_) { try { child.show(); } catch (_) { /* 已销毁 */ } }
     });
 
     // 可见与否由调用方决定，但**所有**标签页都挂进窗口、用 z 序决定谁在上面。
@@ -5396,7 +5508,21 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         wc0.loadURL(targetUrl).catch(() => {});
       };
 
-      if (opts.externalNav) {
+      if (opts.externalNav && opts.navDone) {
+        // 这一页的文档**已经提交**（window.open 那条路：内核把页建好、导航已经发生）。
+        // 状态照它此刻的真实情况定：还在加载就等它自己收尾，已经完事就是 ready。
+        // 不 loadURL（导航两遍），也不挂一次"可能已经过去"的 did-finish-load 去猜。
+        if (wc0.isLoading()) {
+          this._tabNavState.set(tabId, 'loading');
+          const settleDone = () => {
+            if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
+          };
+          wc0.once('did-finish-load', settleDone);
+          wc0.once('did-fail-load', settleDone);
+        } else {
+          this._tabNavState.set(tabId, 'ready');
+        }
+      } else if (opts.externalNav) {
         // 这一页的导航**由内核发起**（createWindow 返回的 webContents 就是它）。
         // Electron 会把目标地址 load 进去；我们再发一次 loadURL 就是导航两遍。
         // 所以这里只把状态机摆好，出口和 navigate() 对称。
