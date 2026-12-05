@@ -12,37 +12,24 @@
 // 老标签栏（或脚本）send('tab:new') 时 opts 是 undefined，真值判断会把它当
 // "要无痕"或者"要普通"，两种都可能。严格等于 true，缺省与异常值一律按普通开页。
 //
-// 2026-12-04 追加（用户报"无痕组里开不了第二页"）：标签栏的「+」现在会**跟着
-// 当前页走** —— 当人正看着一个**无痕组**里的页时，新页落在同一个组、同一份身份里。
-// 这是浏览器惯例（无痕窗口的 + 开的就是无痕页），也是人不用学就能猜到的行为。
-// 只对无痕组生效：agent 的组不跟（人的页跑进 agent 的组会打乱它的页数与清理），
-// 人的普通页也不跟（那就是公共池，行为与以前完全一致）。
-
-/**
- * 当前页所在的、**可以继承**的组：只有无痕组。
- *
- * 为什么不用 `groupOfTab` 的 id 前缀自己判：组的 kind 是主进程里的既成事实
- * （`groupMeta(id).kind`），在这里再解一次 id 等于造第二个真相源 —— 以后无痕组
- * 换一种 id 就静默失效了。
- */
-function inheritableGroup(d) {
-  let gid = null;
-  try { gid = typeof d.activeGroup === 'function' ? d.activeGroup() : null; } catch (_) { gid = null; }
-  if (!gid) return null;
-  try {
-    const meta = typeof d.pageManager.groupMeta === 'function' ? d.pageManager.groupMeta(gid) : null;
-    return meta && meta.kind === 'private' ? gid : null;
-  } catch (_) {
-    return null;
-  }
-}
+// ── 2026-12-05：撤销 v2.9.1 的「+」跟着当前页走 ─────────────────────────────
+// 用户原话：「现在如果选中了一个组，点 + 会在组里添加。但是选中哪个组这个事情，
+// 显示的不明显。比如当前我选中的无痕 1，但是标签栏看到的是百度。这样会很容易
+// 误操作。」要求：右上角的「+」只加普通网页。
+//
+// 不是"行为倒退"，是那个跟随判据本身站不住：标签栏上露出的是**组里那一页的
+// 标题**（百度），组只由 pill 上一个小圆点表示 —— 人眼里的"当前"和 activeGroup
+// 里的"当前"是两回事。让「+」按一个看不见的状态决定落点，等于把误操作写进按钮。
+// 现在往组里加页只剩两个**在组上**的入口，不会认错：
+//   - pill 上的「＋」（标签栏，`gp:new-tab`）
+//   - 浮层底部的「＋ 新建一页」（`gp:new-tab`）
+// 两者都走 `handleTabNew(..., { group })`，即显式 group 那一条路。
 
 /**
  * @param {object} deps
  * @param {{ newTab: Function, newPrivateTab: Function, newTabInGroup?: Function, groupMeta?: Function }} deps.pageManager
  * @param {(text: string) => void} [deps.notify]  失败时给人看的提示（状态栏）
  * @param {string} [deps.startUrl]                新页打开的地址
- * @param {() => (string|null)} [deps.activeGroup] 当前页所在的组（用于"跟着当前页走"）
  * @returns {{ ok: boolean, private?: boolean, group?: string, tab?: number, error?: string }}
  */
 export function handleTabNew(deps, opts) {
@@ -50,25 +37,26 @@ export function handleTabNew(deps, opts) {
   const pm = d.pageManager;
   if (!pm) return { ok: false, error: 'no_page_manager' };
   const isPrivate = !!(opts && opts.private === true);
-  // 显式点名要进哪一组（浮层上的「+」走这条）。空串/非字符串一律当"没点名"。
+  // 显式点名要进哪一组（pill 上的「＋」、浮层上的「＋」走这条）。
+  // 空串/非字符串一律当"没点名"——**不**去猜"大概是想进当前组"。
   const explicit = opts && typeof opts.group === 'string' && opts.group ? opts.group : null;
   try {
     if (isPrivate) {
       pm.newPrivateTab(d.startUrl);
       return { ok: true, private: true };
     }
-    const target = explicit || inheritableGroup(d);
-    if (target) {
-      // 没有这条能力时**不能**退回普通开页：那等于"人以为还在无痕组里，
-      // 其实新页进了公共池、用的是别人的登录态"。宁可报错。
+    if (explicit) {
+      // 没有这条能力时**不能**退回普通开页：那等于"人以为还在这一组里，
+      // 其实新页进了公共池、用的是别的登录态"。宁可报错。
       if (typeof pm.newTabInGroup !== 'function') {
         const e = new Error('this build cannot open a tab in an existing group');
         e.code = 'group_not_supported';
         throw e;
       }
-      const tab = pm.newTabInGroup(target, d.startUrl);
-      return { ok: true, group: target, tab };
+      const tab = pm.newTabInGroup(explicit, d.startUrl);
+      return { ok: true, group: explicit, tab };
     }
+    // 标签栏的「+」：永远是普通页（公共池），不管当前看的是哪一组。
     pm.newTab(d.startUrl);
     return { ok: true };
   } catch (e) {

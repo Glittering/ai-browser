@@ -62,9 +62,15 @@ describe('tab:new 的判据', () => {
   });
 });
 
-// 2026-12-04：无痕组里开不出第二页（用户报的）。两条路都钉住 ——
-//   浮层上的「+」显式点名组；标签栏的「+」跟着当前页走（只认无痕组）。
-// 判据的关键是"**不**跟着走"的那两种情况：agent 组与人的普通页。
+// 2026-12-05：用户明确要求「+」只加普通网页 —— 撤销 v2.9.1 的"跟着当前页走"。
+// 理由（原话）：「现在如果选中了一个组，点 + 会在组里添加。但是选中哪个组这个事情，
+// 显示的不明显。比如当前我选中的无痕 1，但是标签栏看到的是百度。这样会很容易误操作。」
+//
+// 所以这里钉的是两件事：
+//   1. 显式 group（pill 上的「＋」、浮层底部的「＋」）→ 进那一组；
+//   2. 没有显式 group → **永远**普通页，哪怕当前看的就是无痕组里的页。
+//      后者必须连 activeGroup 都不去读 —— 只要判据里还留着"当前组"这条路，
+//      以后就会有人再把它接回来。
 describe('tab:new 进已有组（TN-6..）', () => {
   function makePmWithGroups() {
     const calls = [];
@@ -95,39 +101,40 @@ describe('tab:new 进已有组（TN-6..）', () => {
     expect(notes.length).toBe(1);
   });
 
-  it('TN-8 当前页在无痕组 → 「+」跟着进同一组（浏览器惯例）', () => {
+  it('TN-8 标签栏「+」只开普通页：当前页在无痕组里也不跟（用户 2026-12-05 要求）', () => {
     const pm = makePmWithGroups();
+    // 就算调用方好心把"当前组"传进来，也不许它影响落点。
+    let asked = 0;
     const r = handleTabNew({
       pageManager: pm,
       startUrl: 'about:blank',
-      activeGroup: () => 'private:1',
+      activeGroup: () => { asked += 1; return 'private:1'; },
     });
-    expect(r).toEqual({ ok: true, group: 'private:1', tab: 9 });
-    expect(pm.calls[0].kind).toBe('inGroup');
-  });
-
-  it('TN-9 当前页在 agent 组 / 人的页 → 不跟（人的页跑进 agent 组会打乱它的页数与清理）', () => {
-    for (const gid of ['agent:7', null]) {
-      const pm = makePmWithGroups();
-      const r = handleTabNew({ pageManager: pm, activeGroup: () => gid });
-      expect(r, String(gid)).toEqual({ ok: true });
-      expect(pm.calls, String(gid)).toEqual([{ kind: 'plain', url: undefined }]);
-    }
-  });
-
-  it('TN-10 activeGroup 自己抛错也不许把开页带崩（按普通开页处理）', () => {
-    const pm = makePmWithGroups();
-    const r = handleTabNew({ pageManager: pm, activeGroup: () => { throw new Error('boom'); } });
     expect(r).toEqual({ ok: true });
-    expect(pm.calls[0].kind).toBe('plain');
+    expect(pm.calls).toEqual([{ kind: 'plain', url: 'about:blank' }]);
+    expect(asked).toBe(0);
   });
 
-  it('TN-11 group 传空串/非字符串 = 没点名（不能因此报错，也不能乱进组）', () => {
+  it('TN-9 当前页在 agent 组里同样不跟（人的页跑进 agent 组会打乱它的页数与清理）', () => {
+    const pm = makePmWithGroups();
+    const r = handleTabNew({ pageManager: pm, activeGroup: () => 'agent:7' });
+    expect(r).toEqual({ ok: true });
+    expect(pm.calls).toEqual([{ kind: 'plain', url: undefined }]);
+  });
+
+  it('TN-10 group 传空串/非字符串 = 没点名（不能因此报错，也不能乱进组）', () => {
     for (const v of ['', 0, null, undefined, {}, []]) {
       const pm = makePmWithGroups();
       const r = handleTabNew({ pageManager: pm }, { group: v });
       expect(r, JSON.stringify(v)).toEqual({ ok: true });
       expect(pm.calls[0].kind, JSON.stringify(v)).toBe('plain');
     }
+  });
+
+  it('TN-11 group 与 private 同时给：private 优先（「+无痕」不该被 group 抢走）', () => {
+    const pm = makePmWithGroups();
+    const r = handleTabNew({ pageManager: pm }, { private: true, group: 'private:1' });
+    expect(r).toEqual({ ok: true, private: true });
+    expect(pm.calls[0].kind).toBe('private');
   });
 });
