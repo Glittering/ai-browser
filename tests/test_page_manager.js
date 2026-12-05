@@ -749,6 +749,107 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
 });
 
 // ---------------------------------------------------------------------------
+// OOPIF 点击必须进入 Chromium 的真实输入管线
+// ---------------------------------------------------------------------------
+describe('跨进程 iframe 的可信点击', () => {
+  it('PM-OOPIF-1 父 iframe 优先按 frame name 精确匹配，而不是拿 name 当 URL 前缀', async () => {
+    const tid = pm.newTab('https://outer.example/');
+    const parent = {
+      executeJavaScript: vi.fn(async (expression) => {
+        expect(expression).toContain('f.name===frameName');
+        expect(expression).toContain('"frame_content"');
+        expect(expression).toContain('"https://child.example/current/path"');
+        return { x: 240, y: 80, scaleX: 1, scaleY: 1, score: 2 };
+      }),
+    };
+    const frame = {
+      name: 'frame_content',
+      url: 'https://child.example/current/path',
+      parent,
+      executeJavaScript: vi.fn(async () => ({
+        name: 'frame_content',
+        url: 'https://child.example/current/path',
+      })),
+    };
+
+    await expect(pm._hostIframe(frame)).resolves.toMatchObject({
+      x: 240, y: 80, scaleX: 1, scaleY: 1,
+    });
+    expect(parent.executeJavaScript).toHaveBeenCalledTimes(1);
+  });
+
+  it('PM-OOPIF-1b 嵌套 OOPIF 坐标逐层换算到主 frame', async () => {
+    const tid = pm.newTab('https://outer.example/');
+    const view = pm.tabs.get(tid);
+    const root = {};
+    view.webContents.mainFrame = root;
+    const middle = { parent: root };
+    const child = { parent: middle };
+    pm._hostIframe = vi.fn(async (frame) => frame === child
+      ? { x: 10, y: 20, scaleX: 2, scaleY: 1 }
+      : { x: 100, y: 50, scaleX: 1.5, scaleY: 2 });
+
+    await expect(pm._framePointToRoot(view, child, { x: 5, y: 10 }))
+      .resolves.toEqual({ x: 130, y: 110 });
+    expect(pm._hostIframe).toHaveBeenNthCalledWith(1, child);
+    expect(pm._hostIframe).toHaveBeenNthCalledWith(2, middle);
+  });
+
+  it('PM-OOPIF-2 跨源 frame 点击派发到宿主视图的 CDP 坐标输入，并保留 frame 比例', async () => {
+    const tid = pm.newTab('https://outer.example/');
+    const view = pm.tabs.get(tid);
+    const sent = [];
+    view.webContents.debugger.sendCommand = vi.fn(async (method, params) => {
+      sent.push({ method, params });
+      return {};
+    });
+    const frame = {
+      executeJavaScript: vi.fn(async (expression) => {
+        if (expression.includes('getBoundingClientRect')) return { x: 30, y: 40 };
+        if (expression.includes('elementFromPoint')) return true;
+        return null;
+      }),
+    };
+    pm._owningFrameFor = vi.fn(async () => frame);
+    pm._framePointToRoot = vi.fn(async () => ({ x: 160, y: 110 }));
+    pm._focusWindow = vi.fn();
+
+    await expect(pm._cdpPointerTarget(view, 'click', 'axf-1-13', tid)).resolves.toBe('cdp-click');
+    expect(sent.map((x) => x.method)).toEqual([
+      'Input.dispatchMouseEvent',
+      'Input.dispatchMouseEvent',
+      'Input.dispatchMouseEvent',
+    ]);
+    expect(sent.map((x) => x.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    for (const event of sent) {
+      expect(event.params.x).toBe(160); // 100 + 30 * 2
+      expect(event.params.y).toBe(110); // 50 + 40 * 1.5
+    }
+    expect(pm._framePointToRoot).toHaveBeenCalledWith(view, frame, { x: 30, y: 40 });
+  });
+
+  it('PM-OOPIF-3 真实输入链路不可用时拒绝点击，不回退到合成 el.click()', async () => {
+    const tid = pm.newTab('https://outer.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.debugger.sendCommand = vi.fn(async () => ({}));
+    const frame = { executeJavaScript: vi.fn(async () => true) };
+    pm._ensureAxHandles = vi.fn(async () => {});
+    pm._cdpPointerTarget = vi.fn(async () => null);
+    pm._owningFrameFor = vi.fn(async () => frame);
+    pm._executeViaPreload = vi.fn(async () => ({ success: true }));
+    pm._actInOwningFrame = vi.fn(async () => ({ success: true, clicked_via: 'frame-native' }));
+
+    const result = await pm._executeActionInner('click', 'axf-1-13', {}, tid);
+    expect(result).toMatchObject({ success: false, clicked_via: 'none' });
+    expect(result.error).toMatch(/Trusted click unavailable/);
+    expect(pm._executeViaPreload).not.toHaveBeenCalled();
+    expect(pm._actInOwningFrame).not.toHaveBeenCalled();
+    expect(frame.executeJavaScript).not.toHaveBeenCalled();
+    expect(view.webContents.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 声音只跟人眼前那一页（2026-11-03 对照 Chromium 吸收的第 1 项）
 //
 // 所有标签页挂在同一个窗口上，可见性靠 z 序，**音频没有 z 序**：agent 在后台开的

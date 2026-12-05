@@ -3400,6 +3400,16 @@ class PageManager {
       // 未给 url 才退回元素指针点击（原路径，不回归）。
       if (params.url && action === 'click') {
         try {
+          // URL 定位的旧实现也在页面上下文里直接调用 best.click()，对 OOPIF
+          // 同样没有用户激活。拒绝这条不可信捷径，要求调用方使用树里的真实链接 ref。
+          const owning = await this._owningFrameFor(view, target, tid);
+          if (owning) {
+            return {
+              success: false,
+              error: 'URL-based synthetic click is unavailable inside a subframe; use the link target ref',
+              opened_tab: null,
+            };
+          }
           await this._ensureAxHandles(view, tid);
           const res = await this._resolveClickByUrl(view, target, params.url, tid);
           if (!res || !res.success) return { ...(res || {}), success: false, opened_tab: null };
@@ -3417,7 +3427,21 @@ class PageManager {
           const opened = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
           return { success: true, clicked_via: via, target, opened_tab: opened };
         }
-      } catch (e) { /* fall through to preload */ }
+      } catch (e) { /* below decides whether a safe fallback exists */ }
+      // 子 frame 里的点击不能回退到 preload / frame.executeJavaScript 的 el.click()：
+      // 它们都是非可信合成事件，没有用户激活。若真实输入链路不可用，明确失败；
+      // 否则就是今天这个 bug：回执 success=true，站点的 window.open 却被拦。
+      if (action === 'click') {
+        let owning = null;
+        try { owning = await this._owningFrameFor(view, target, tid); } catch (_) {}
+        if (owning) {
+          return {
+            success: false,
+            error: 'Trusted click unavailable for this subframe; no synthetic click was sent',
+            clicked_via: 'none',
+          };
+        }
+      }
     } else if (action === 'type' || action === 'setContent' || action === 'clear') {
       try {
         await this._ensureAxHandles(view, tid);
@@ -3524,36 +3548,29 @@ class PageManager {
     return preloadRes;
   }
 
-  // === 帧内原生动作（跨进程子帧里那些"preload 够不到"的动作）===
-  // 只处理少数几个有明确原生等价物的动作，并且**只在顶层报 target miss 后**
-  // 调用。返回 null 表示"不是我该管的"，让原错误照常上报。
+  // === 帧内焦点操作（跨进程子帧里那些"preload 够不到"的动作）===
+  // 只处理 focus；click 必须经过真实鼠标输入，绝不在页面脚本里模拟。
   // 为什么不在这里补 type/paste/upload：它们各自有 OOPIF 分支（受信输入、
   // 合成 ClipboardEvent、DOM.setFileInputFiles），抢过来只会绕开那些更可靠的实现。
   async _actInOwningFrame(view, action, target, tabId) {
-    if (action !== 'focus' && action !== 'click') return null;
+    // focus 是状态操作，不依赖用户激活；click 绝不能走这里，因为 frame 内
+    // el.click() 产生的是合成事件，window.open 等浏览器能力不会因此获准。
+    if (action !== 'focus') return null;
     let frame = null;
     try { frame = await this._owningFrameFor(view, target, tabId); } catch (_) { frame = null; }
     if (!frame) return null;
     const js = `(function(){
       var el=${findRefExpr(JSON.stringify(String(target)))};
       if(!el) return {__miss:true};
-      if(${JSON.stringify(action)}==='focus'){
-        try{ el.scrollIntoView({block:'nearest',behavior:'instant'}); }catch(e){}
-        try{ el.focus(); }catch(e){}
-        return {success:true, focused: document.activeElement===el};
-      }
-      try{ el.scrollIntoView({block:'center',behavior:'instant'}); }catch(e){}
-      try{ el.click(); }catch(e){ return {success:false, error:String(e&&e.message||e).slice(0,200)}; }
-      return {success:true};
+      try{ el.scrollIntoView({block:'nearest',behavior:'instant'}); }catch(e){}
+      try{ el.focus(); }catch(e){}
+      return {success:true, focused: document.activeElement===el};
     })()`;
     try {
       const r = await frame.executeJavaScript(js);
       if (!r || r.__miss) return null;
       if (r.success === false) return { success: false, error: r.error || 'frame action failed', method: 'frame-js' };
-      const out = { success: true, target, method: 'frame-js' };
-      if (action === 'click') out.clicked_via = 'frame-native';
-      else out.focused = r.focused !== false;
-      return out;
+      return { success: true, target, method: 'frame-js', focused: r.focused !== false };
     } catch (e) {
       return null;
     }
@@ -3714,10 +3731,9 @@ class PageManager {
     }
   }
 
-  // #2: 按目标 URL 定位并点击链接 —— 通用替代"猜卡片里的 <a>"。顶层在
-  // Runtime.evaluate 里找 a[href] 精确匹配 url（或 host/path 子串），命中即
-  // scrollIntoView+focus+click（link 原生 click 可靠）；OOPIF(target 为 axf-…)
-  // 在所属帧内用同一逻辑。无 url 传参/找不到返回 clean error。
+  // #2: 按目标 URL 定位并点击顶层文档里的链接 —— 通用替代"猜卡片里的 <a>"。
+  // 命中后在页面上下文执行；跨源 frame 的 URL 点击入口在 executeAction 处拒绝，
+  // 因为它必须经过真实指针输入，不能退化为合成 click。
   async _resolveClickByUrl(view, target, url, tabId) {
     if (!view || !url) return { success: false, error: 'no url provided' };
     const owning = await this._owningFrameFor(view, target, tabId);
@@ -3948,37 +3964,74 @@ class PageManager {
     return null;
   }
 
-  // OOPIF coordinate translation: sub-frame getBoundingClientRect is relative to
-  // the iframe's own layout viewport; add the hosting <iframe> element's top-left
-  // (top document) to get browser-viewport coordinates for Input.dispatchMouseEvent.
-  // 找到承载某个子帧的 <iframe> 元素，顺便判断它是否**同源**（同源通常意味着进程内，
-  // 坐标 + CDP 真实鼠标事件可用；跨进程 OOPIF 则只能用帧内原生 .click()）。
-  async _hostIframe(view, frame, tabId) {
+  // OOPIF 坐标换算：子帧 getBoundingClientRect 是本帧 CSS 像素；
+  // 沿 WebFrameMain.parent 链逐层加上 owner iframe 的位置并应用 CSS scale，
+  // 最终得到主 frame 视口坐标，供宿主 WebContents 的 CDP Input 使用。
+  async _hostIframe(frame) {
     try {
-      const path = await frame.executeJavaScript('(location.pathname||"")');
-      const info = await this.evaluate(
-        `(function(path){
-           var best=null;
-           Array.prototype.forEach.call(document.querySelectorAll('iframe'),function(f){
+      // 在 WebFrameMain.parent 所属文档中找承载 frame 的 iframe。
+      // 不要回到顶层 document：嵌套 OOPIF 的 owner 位于直接父帧，而且跨源
+      // iframe 元素本身仍可由它的父文档读取（同源策略只限制子文档内容）。
+      const parent = frame && frame.parent;
+      if (!parent) return null;
+      const child = await frame.executeJavaScript(
+        '({ name: String(window.name||""), url: String(location.href||"") })'
+      );
+      const frameName = String((frame && frame.name) || (child && child.name) || '');
+      const frameUrl = String((child && child.url) || (frame && frame.url) || '');
+      return await parent.executeJavaScript(
+        `(function(frameName,frameUrl){
+           var frames=Array.prototype.slice.call(document.querySelectorAll('iframe'));
+           var best=null,bestScore=-1;
+           frames.forEach(function(f){
              var r=f.getBoundingClientRect();
              if(r.width<4||r.height<4)return;
-             var s=f.src||'';
-             var match = (f.name&&f.name.length) ? (path.indexOf((f.name||''))===0) : (s.indexOf(path)>=0);
-             if(!match) return;
-             var sameOrigin=false;
-             try { sameOrigin = !!(f.contentDocument && f.contentDocument.body); } catch(e) { sameOrigin=false; }
-             best={x:Math.round(r.left),y:Math.round(r.top),sameOrigin:sameOrigin};
+             var score=0;
+             if(frameName && f.name===frameName) score=2;
+             if(frameUrl && f.src){
+               try {
+                 var a=new URL(f.src,document.baseURI), b=new URL(frameUrl);
+                 if(a.origin===b.origin && a.pathname===b.pathname) score=Math.max(score,1);
+               } catch(e) {}
+             }
+             if(score<=bestScore || score===0)return;
+             var sx=r.width/Math.max(1,f.offsetWidth||r.width);
+             var sy=r.height/Math.max(1,f.offsetHeight||r.height);
+             best={
+               x:r.left+(f.clientLeft||0)*sx,
+               y:r.top+(f.clientTop||0)*sy,
+               scaleX:sx,
+               scaleY:sy,
+               score:score
+             };
+             bestScore=score;
            });
            return best;
-         })(${JSON.stringify(path)})`,
-        tabId);
-      return info;
+         })(${JSON.stringify(frameName)},${JSON.stringify(frameUrl)})`
+      );
     } catch (e) { return null; }
   }
 
-  async _frameOffset(view, frame, tabId) {
-    const info = await this._hostIframe(view, frame, tabId);
-    return info ? { x: info.x, y: info.y } : null;
+  // 将子帧内的 CSS 像素坐标逐层换算到主 frame 视口。
+  // 只要中间任一 owner 无法唯一定位，就停止点击；绝不猜一个顶层坐标。
+  async _framePointToRoot(view, frame, point) {
+    const root = view && view.webContents && view.webContents.mainFrame;
+    if (!root || !frame || !point) return null;
+    let current = frame;
+    let x = Number(point.x);
+    let y = Number(point.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const visited = new Set();
+    while (current && current !== root && visited.size < 32 && !visited.has(current)) {
+      visited.add(current);
+      const host = await this._hostIframe(current);
+      if (!host) return null;
+      x = host.x + x * (host.scaleX || 1);
+      y = host.y + y * (host.scaleY || 1);
+      current = current.parent;
+    }
+    if (current !== root) return null;
+    return { x: Math.round(x), y: Math.round(y) };
   }
 
   // 受信鼠标事件：先把元素滚入视口（屏外元素直接 dispatchMouseEvent 时坐标落在
@@ -3989,33 +4042,15 @@ class PageManager {
     if (!this._canCdp(view)) return null;
     const owning = await this._owningFrameFor(view, aiId, tabId);
     const inFrame = !!owning;
-    // 帧内 click 的两种走法，必须分开：
-    //   · **同源（进程内）子帧** → 走下面的坐标 + CDP 真实鼠标事件。
-    //     实测 ComfyUI 工具栏的 Zoom In 只监听 mousedown/pointerdown，帧内原生
-    //     el.click() 完全不生效（而 Fit View 只监听 click，el.click() 才生效）——
-    //     合成事件覆盖不了全部按钮，真实鼠标事件才能。
-    //   · **跨进程 OOPIF** → 沿用帧内原生 .click()：CDP 坐标对跨进程子帧的命中/路由
-    //     不稳（实测报告成功却未触发），原生 .click() 贴合编辑器 React click 语义。
+    // 所有 frame 点击统一走 Chromium 的真实输入管线。DOM .click() 是合成事件，
+    // 不会产生 transient user activation；依赖 window.open 的课程/支付/登录流程
+    // 因此会"API 返回成功，页面却毫无反应"。OOPIF 也必须先定位父 iframe，
+    // 把子帧局部坐标换成顶层视口坐标，再从宿主 WebContents 派发真实鼠标事件。
     if (inFrame && action === 'click') {
-      try {
-    // 抢焦点会打断人正在做的事（agent 干活时人几乎不能用电脑）。
-    // 策略见 _focusWindow：默认只保证窗口可见，不把它拽到最前、不抢焦点。
-    this._focusWindow(view);
-      } catch (e) {}
-      let host = null;
-      try { host = await this._hostIframe(view, owning, tabId); } catch (e) { host = null; }
-      if (host && host.sameOrigin) {
-        // 落到这里，走与 hover 相同的坐标路径（真实 mousemove/press/release）
-      } else {
-        try {
-          const ok = await owning.executeJavaScript(
-            `(function(){var el=${findRefExpr(JSON.stringify(aiId))};if(!el)return false;` +
-            `el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});` +
-            `el.focus();el.click();return true;})()`);
-          return ok ? 'oopif-click' : null;
-        } catch (e) { return null; }
-      }
+      try { this._focusWindow(view); } catch (e) {}
     }
+    // 不允许退化成 frame.executeJavaScript('el.click()')：那会重新丢失用户激活，
+    // 并把一次未执行的动作谎报成成功。坐标在定位完元素后沿 parent 链逐层换算。
     // 定位 → 滚入视口居中 → 返回滚动后的中心点（frame 内局部坐标）。
     const center = inFrame
       ? await owning.executeJavaScript(
@@ -4029,11 +4064,10 @@ class PageManager {
           tabId);
     if (!center) return null;
     // frame 局部 → 顶层视口坐标
-    let vp = center;
-    if (inFrame) {
-      const off = await this._frameOffset(view, owning, tabId);
-      if (off) vp = { x: center.x + Math.round(off.x), y: center.y + Math.round(off.y) };
-    }
+    const vp = inFrame
+      ? await this._framePointToRoot(view, owning, center)
+      : center;
+    if (!vp) return null;
     try {
     // 抢焦点会打断人正在做的事（agent 干活时人几乎不能用电脑）。
     // 策略见 _focusWindow：默认只保证窗口可见，不把它拽到最前、不抢焦点。
