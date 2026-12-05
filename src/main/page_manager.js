@@ -3972,6 +3972,17 @@ class PageManager {
   // OOPIF 坐标换算：子帧 getBoundingClientRect 是本帧 CSS 像素；
   // 沿 WebFrameMain.parent 链逐层加上 owner iframe 的位置并应用 CSS scale，
   // 最终得到主 frame 视口坐标，供宿主 WebContents 的 CDP Input 使用。
+  //
+  // 定位 owner `<iframe>` 的**第一判据是身份，不是 URL**：`parent.frames` 里
+  // 这一帧的序号，对应父文档 `window.frames[序号]` 那个 WindowProxy；和
+  // `iframe.contentWindow` 做恒等比较（跨源也允许，同源策略只限制属性读取）。
+  // 实测（2026-12-06）两种"按 URL 猜必然猜错"的常见形态：
+  //   · srcdoc：iframe 元素的 `src` 是**空串**，没有 URL 可匹配；
+  //   · src=/redir.html 但文档实际落在 /inner.html（302 或 SPA replace）：
+  //     属性 URL 与真实 URL 必然不一致。
+  // 这两种情况下旧逻辑找不到 owner，只能拒绝点击（能力回退）。身份匹配没有
+  // 歧义，也顺带解决"同一个 src 的多个 iframe 谁是谁"。
+  // name / URL 只作兜底：万一 window.frames 的序号与 WebFrameMain 的顺序不一致。
   async _hostIframe(frame) {
     try {
       // 在 WebFrameMain.parent 所属文档中找承载 frame 的 iframe。
@@ -3984,20 +3995,37 @@ class PageManager {
       );
       const frameName = String((frame && frame.name) || (child && child.name) || '');
       const frameUrl = String((child && child.url) || (frame && frame.url) || '');
+      // 这一帧在父文档里的子帧序号（身份判据的入参）。
+      let childIndex = -1;
+      try {
+        const siblings = (parent && Array.isArray(parent.frames)) ? parent.frames : [];
+        for (let i = 0; i < siblings.length; i += 1) {
+          if (siblings[i] === frame) { childIndex = i; break; }
+        }
+      } catch (_) { childIndex = -1; }
       return await parent.executeJavaScript(
-        `(function(frameName,frameUrl){
+        `(function(frameName,frameUrl,childIndex){
            var frames=Array.prototype.slice.call(document.querySelectorAll('iframe'));
+           var identity=null;
+           if(childIndex>=0){
+             try { identity=(window.frames&&window.frames[childIndex])||null; } catch(e) { identity=null; }
+           }
            var best=null,bestScore=-1;
            frames.forEach(function(f){
              var r=f.getBoundingClientRect();
              if(r.width<4||r.height<4)return;
              var score=0;
-             if(frameName && f.name===frameName) score=2;
-             if(frameUrl && f.src){
-               try {
-                 var a=new URL(f.src,document.baseURI), b=new URL(frameUrl);
-                 if(a.origin===b.origin && a.pathname===b.pathname) score=Math.max(score,1);
-               } catch(e) {}
+             if(identity){
+               try { if(f.contentWindow===identity) score=3; } catch(e) {}
+             }
+             if(score<3){
+               if(frameName && f.name===frameName) score=Math.max(score,2);
+               if(frameUrl && f.src){
+                 try {
+                   var a=new URL(f.src,document.baseURI), b=new URL(frameUrl);
+                   if(a.origin===b.origin && a.pathname===b.pathname) score=Math.max(score,1);
+                 } catch(e) {}
+               }
              }
              if(score<=bestScore || score===0)return;
              var sx=r.width/Math.max(1,f.offsetWidth||r.width);
@@ -4012,7 +4040,7 @@ class PageManager {
              bestScore=score;
            });
            return best;
-         })(${JSON.stringify(frameName)},${JSON.stringify(frameUrl)})`
+         })(${JSON.stringify(frameName)},${JSON.stringify(frameUrl)},${childIndex})`
       );
     } catch (e) { return null; }
   }

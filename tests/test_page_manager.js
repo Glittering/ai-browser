@@ -825,6 +825,30 @@ describe('跨进程 iframe 的可信点击', () => {
     expect(pm._hostIframe).toHaveBeenNthCalledWith(2, middle);
   });
 
+  it('PM-OOPIF-1c owner 按 window.frames 身份匹配：srcdoc / 重定向 / 同 src 多 iframe 都没有歧义', async () => {
+    // srcdoc 的 iframe 元素 src 是空串、文档 URL 还是 about:srcdoc —— 按 URL 猜
+    // 必然找不到 owner（实测 2026-12-06：点击直接判 "Trusted click unavailable"）。
+    // 身份判据：父文档 window.frames[这一帧在 parent.frames 里的序号] 就是它。
+    const parent = {
+      frames: [{}, {}],
+      executeJavaScript: vi.fn(async (expression) => {
+        expect(expression).toContain('f.contentWindow===identity');
+        expect(expression.endsWith(',1)'), '这一帧在父文档里的序号要传进页面上下文').toBe(true);
+        return { x: 5, y: 6, scaleX: 1, scaleY: 1, score: 3 };
+      }),
+    };
+    const frame = {
+      name: '',
+      url: 'about:srcdoc',
+      parent,
+      executeJavaScript: vi.fn(async () => ({ name: '', url: 'about:srcdoc' })),
+    };
+    parent.frames[1] = frame;
+
+    await expect(pm._hostIframe(frame)).resolves.toMatchObject({ x: 5, y: 6, score: 3 });
+    expect(parent.executeJavaScript).toHaveBeenCalledTimes(1);
+  });
+
   it('PM-OOPIF-2 跨源 frame 点击派发到宿主视图的 CDP 坐标输入，并保留 frame 比例', async () => {
     const tid = pm.newTab('https://outer.example/');
     const view = pm.tabs.get(tid);
