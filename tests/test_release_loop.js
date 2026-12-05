@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+const server = JSON.parse(readFileSync(path.join(root, 'server.json'), 'utf8'));
 const releaseScript = readFileSync(path.join(root, 'scripts', 'release.cjs'), 'utf8');
 
 // 为什么这些断言存在（2026-10-24 / 10-25 连续踩坑）：
@@ -18,6 +19,26 @@ const releaseScript = readFileSync(path.join(root, 'scripts', 'release.cjs'), 'u
 //
 // 这三条的共同点：删掉其中任何一步，测试和 CI 都不会变红。所以这里把"发版闭环
 // 必须包含哪些环节"钉成断言 —— 有人为了省事把某一步删掉时，先红一次。
+
+describe('release metadata stays aligned across registries', () => {
+  it('npm and MCP Registry use the same current product description', () => {
+    expect(pkg.description).toBe(
+      'Persistent, visible browser for local AI agents. Semantic-first MCP control, with human sign-in and verification in the same session.',
+    );
+    expect(server.description).toBe(pkg.description);
+    expect(pkg.keywords).toContain('web-automation');
+    expect(pkg.keywords).not.toContain('web-scraping');
+  });
+
+  it('normal release publishes npm before MCP Registry and waits for npm indexing', () => {
+    const npmStep = releaseScript.indexOf("step('发布到 npm')");
+    const mcpStep = releaseScript.indexOf("step('发布到 MCP registry')");
+    expect(npmStep).toBeGreaterThanOrEqual(0);
+    expect(mcpStep).toBeGreaterThan(npmStep);
+    expect(releaseScript).toContain('waitForNpmVersion(PKG_NAME, to)');
+    expect(releaseScript).toContain("['publish']");
+  });
+});
 
 describe('release loop is complete (每个渠道都必须被脚本覆盖)', () => {
   it('package.json 暴露了发版闭环需要的全部脚本', () => {
