@@ -98,12 +98,12 @@ Two things to know before you download it:
 - **It is not notarized.** macOS Gatekeeper will refuse to open it on the first try. Right-click
   the app → **Open**, confirm once, and it runs normally afterwards. (A paid Apple Developer
   account is what removes this step; until then, this is the honest cost.)
-- **Only macOS `arm64` and Windows `x64` are built.** Linux has no package yet — see
-  [Compatibility](#compatibility).
+- **The v2.9.4 downloadable desktop package is macOS `arm64` only.** Windows `x64` has a build/test path but no installer attached to this release; Linux has no package yet — see [Compatibility](#compatibility).
 
 ### Option A2 — Windows x64
 
 The project has a Windows x64 build and test path, but the **v2.9.4 GitHub Release currently does not include a `Setup.exe` asset**. For this release, use the npm launcher in Option B below. Check the actual assets on the [Releases page](https://github.com/Glittering/ai-browser/releases) before expecting a double-click installer.
+
 ### Option B — npx (the agent channel)
 
 The package is published as [`@glittering0717/ai-browser`](https://www.npmjs.com/package/@glittering0717/ai-browser);
