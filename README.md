@@ -1,42 +1,55 @@
 <h1 align="center">AI Browser</h1>
 
 <p align="center">
-  <b>中文读者请看这里：<a href="README-CN.md">README-CN.md（3 分钟速读 + 中文安装指引）</a></b>
+  <b>A persistent, visible browser for local AI agents.</b><br>
+  Your agent works in a real desktop browser and reads pages as structured semantic data.
+  When a site needs QR login, 2FA, or another human step, you can use the same window —
+  then the agent continues in the same browser session.
 </p>
 
 <p align="center">
-  <b>A real browser whose only operator is your agent.</b><br>
-  It reads pages as a semantic tree instead of screenshots, acts through trusted browser input —
-  and because it is a normal, visible Electron window, a human can reach for the mouse at any time.
+  <a href="README-CN.md">中文快速开始</a> ·
+  <a href="https://github.com/Glittering/ai-browser/releases">Download</a> ·
+  <a href="https://www.npmjs.com/package/@glittering0717/ai-browser">npm package</a>
 </p>
 
 <p align="center">
   <img alt="CI" src="https://github.com/Glittering/ai-browser/actions/workflows/ci.yml/badge.svg">
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
-  <img alt="Electron" src="https://img.shields.io/badge/built%20with-Electron%2033-9cf">
-  <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%E2%80%A2%20Linux-blueviolet">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1324%20unit%20%2B%20831%20e2e-2ea043">
-  <img alt="MCP" src="https://img.shields.io/badge/spec-MCP%20(stdio)-f5b23b">
+  <img alt="Electron 45" src="https://img.shields.io/badge/Electron-45-9cf">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-blueviolet">
+  <img alt="Interface" src="https://img.shields.io/badge/interface-MCP%20%2B%20WebSocket-f5b23b">
 </p>
 
+**Why it exists**
+
+- **Persistent sessions:** keep browser cookies and site state between agent tasks and app restarts.
+- **Human access in the same window:** handle interactive sign-in, QR codes, and verification yourself; the agent can continue with that session.
+- **Semantic-first control:** agents read page structure and act on identified elements. Screenshots are available as a diagnostic fallback, not the routine read path.
+- **Local interfaces:** use the MCP server or the local WebSocket JSON-RPC API.
+
+**Good fit:** local agents working with authenticated dashboards, admin panels, office portals, and other real websites where a persistent desktop session matters.
+
+**Not a replacement for:** deterministic Playwright tests, headless CI browsers, large-scale scraping, or CAPTCHA bypass. AI Browser is a local agent browser runtime; it complements rather than replaces those tools.
+
 <p align="center">
-  <em>A noisy real-world feed (300+ accessibility nodes) becomes a typed structure — then one <code>ui.act</code> switches the feed and the tree changes with it. Every call is a raw JSON-RPC message over one WebSocket: no SDK, no coordinates.</em><br>
-  <a href="docs/marketing/demo.gif"><img src="docs/marketing/demo.gif" alt="AI Browser demo: navigate a crowded feed page, get the whole page as one semantic tree, extract typed items, and act on an element id — all over raw WebSocket JSON-RPC" width="860"></a><br>
+  <em>A real page with 300+ accessibility nodes becomes a typed structure; the agent reads it and acts on an element ID.</em><br>
+  <a href="docs/marketing/demo.gif"><img src="docs/marketing/demo.gif" alt="AI Browser semantic tree demo: read a complex page as structured data and interact with an element ID" width="860"></a><br>
   Reproduce: <code>npm start</code> then <code>node examples/feed-tree.mjs</code>
 </p>
 
 <p align="center">
-  <em>Human + agent, same browser, same socket. The agent drives, then simply stops and watches; a person clicks an article in the real window, the agent notices the new tab on its next read, and continues on the page the human chose. No lock, no hand-off API.</em><br>
-  <a href="docs/marketing/demo2.gif"><img src="docs/marketing/demo2.gif" alt="Human takeover demo: the agent lists a feed and pauses; a human clicks an article in the real browser window; the agent detects the new tab and resumes scrolling on the chosen page" width="860"></a><br>
-  Try it yourself: <code>npm start</code> then <code>node examples/human-takeover.mjs</code> — click anything when it says <em>YOUR TURN</em>.
+  <em>Human and agent use the same visible browser. The agent pauses; a person opens an article; the agent sees the resulting tab on its next read and continues.</em><br>
+  <a href="docs/marketing/demo2.gif"><img src="docs/marketing/demo2.gif" alt="Human and agent use the same visible browser session" width="860"></a><br>
+  Reproduce: <code>npm start</code> then <code>node examples/human-takeover.mjs</code>
 </p>
 
 **What it is.** An Electron app that exposes its tabs over two equivalent interfaces — an MCP server
 (18 `browse_*` tools) and a raw WebSocket JSON-RPC API (`ws://localhost:9223`, methods `ui.*`). Your
 agent navigates, reads a structured semantic tree (`role` / `label` / `value` / `states` / `actions`),
-and clicks or types by `data-ai-id`. **Reading never goes through a screenshot and there is no OCR** —
-that's the point of the tree. `browse_screenshot` exists, but as a *diagnostic* for the cases the tree
-can't see (overlays, canvas, mis-rendered layout), not as the read path.
+and clicks or types by `data-ai-id`. Routine page reading uses the semantic tree rather than a screenshot/OCR loop.
+`browse_screenshot` remains available as a *diagnostic fallback* for cases where visual output is relevant
+(for example, overlays, canvas rendering, or a disagreement between page state and what the window shows).
 
 **What it is not.** It is not headless. The window really opens, really renders, and stays interactive —
 see [Letting a human step in](#letting-a-human-step-in). Nor does it "co-drive" with you: the hand-off
@@ -68,47 +81,23 @@ is a conversation between the agent and the user, not a browser API.
 > The classic symptom: a field appears to change, but saving posts the OLD value. See
 > [Connect your agent](#connect-your-agent) for the config and the 30-second check.
 
-**Install the prebuilt package unless you have a reason not to.** Option A is one file you
-double-click: no Node.js, no dependency tree, no build step. Source install (Option C) pulls a
-~276 MB `node_modules` plus a ~100 MB Electron engine download on top — only use it when no
-package fits your platform, the package misbehaves, or you specifically need to run from source.
+**Use a prebuilt installer when the current release provides one for your OS and CPU architecture.**
+It avoids a local dependency tree and build step. Release assets can vary; if no matching installer
+is available, use the npm launcher (Option B). Source install (Option C) is intended for contributors
+or users who need to run from or modify the repository.
 
-### Option A — macOS install package (recommended)
+### Option A — Prebuilt desktop installer
 
-Grab `AI-Browser-<version>-arm64.dmg` from
-[GitHub Releases](https://github.com/Glittering/ai-browser/releases) (~110 MB to download,
-~245 MB on disk — most of it is the bundled Chromium engine, which *is* the product). Open the
-dmg, drag **AI Browser** to `/Applications`, launch it. Done.
+When a prebuilt desktop installer is available for your OS and CPU architecture, download
+the matching asset from [GitHub Releases](https://github.com/Glittering/ai-browser/releases)
+and follow the installation instructions attached to that release.
 
-Two things to know before you download it:
+**Release assets vary by platform and by release.** Check the actual assets and release notes
+before downloading; do not assume a fixed filename, package size, or that every platform has
+an installer. macOS may show a Gatekeeper warning when a build is not signed or notarized;
+the corresponding release notes should describe the signing status.
 
-- **It is not notarized.** macOS Gatekeeper will refuse to open it on the first try. Right-click
-  the app → **Open**, confirm once, and it runs normally afterwards. (A paid Apple Developer
-  account is what removes this step; until then, this is the honest cost.)
-- **Only macOS `arm64` and Windows `x64` are built.** Linux has no package yet — see
-  [Compatibility](#compatibility).
-
-### Option A2 — Windows installer
-
-Grab `AI-Browser-<version>-win32-x64-Setup.exe` from the same Releases page (~79 MB). Run it and
-click through: it installs **per user** to `%LOCALAPPDATA%\Programs\AI Browser` (no admin prompt,
-no UAC), creates the **Start Menu** entry and a **Desktop** shortcut by itself, and offers to launch
-the browser when it finishes. Uninstall is a normal entry in **Settings → Apps**; it removes the
-program and both shortcuts but leaves `~/.ai-browser` alone, so your profiles and logins survive a
-reinstall.
-
-Two things to know:
-
-- **It is not code-signed.** SmartScreen may show "Windows protected your PC" → **More info** →
-  **Run anyway**. (A code-signing certificate is what removes this step.)
-- The installer is a plain NSIS wizard, so you can pick the install location; the default is the
-  per-user path above.
-
-Agents still connect through the MCP server (Option B below), and the two channels cooperate:
-when the packaged app is already running, the MCP server finds it on port 9223 and **reuses it
-instead of spawning a second copy of Electron** — one browser, one login session, whichever way
-you start it. So "package for the engine + `npx` for the MCP bridge" is the normal agent setup
-too.
+If no matching installer is available, use the npm launcher below.
 
 ### Option B — npx (the agent channel)
 
@@ -1287,7 +1276,7 @@ the single source for `evaluate` limits, enforced identically on both transports
 |---|---|
 | Agents | Any MCP stdio client; alternatively raw WS from any language |
 | Node | ≥ 18 |
-| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** — all three run. macOS and Windows ship packaged installers; Linux installs from npm (no package yet). The e2e suite is developed on macOS and Linux, and the Windows build has been through a real install/uninstall cycle plus the same e2e suite on Windows 10 x64. CI runs unit tests on macOS only, so a given release is not automatically re-checked on Windows — report what breaks and it gets a real-machine repro. |
+| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** have supported run paths. Prebuilt installers are published when available; check the [Releases page](https://github.com/Glittering/ai-browser/releases) for the assets provided for each release. If no matching installer is available, use the npm launcher. Windows has a real-machine install/uninstall and e2e test path; CI runs unit tests on macOS only, so Windows is not automatically re-checked for every release. |
 | Page frameworks | React / Vue / Angular / vanilla DOM — element locating is DOM-based, not framework-based |
 | Editors | Rich editors driven through trusted input rather than per-framework code paths |
 | Page types | Static and SPA; dynamic updates observable via the tree, `dom_change` / `state_changed` events |
@@ -1307,7 +1296,7 @@ What we try to hold the line on:
 
 - **Keep the core generic.** Site-specific knowledge belongs outside `src/main` and `src/preload`.
 - **IPC stays request-id matched**, and CDP sessions stay reference-counted — tabs leak otherwise.
-- **No screenshots.** If a change needs pixels to work, the design question is upstream of it.
+- **Semantic-first observation.** Routine reading uses the semantic tree. A diagnostic screenshot remains available when the visual result itself matters or the tree and the visible page disagree.
 - **`evaluate` stays guarded** (length cap, no Node identifiers), on both transports at once.
 - **Agent instructions change when behaviour changes.** The MCP tool list, `ws_server.js` methods,
   and `examples/AGENT_INSTRUCTIONS.md` must agree; a doc that drifts from `mcp_tools.js` is a bug.

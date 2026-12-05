@@ -1,20 +1,25 @@
-# AI Browser 中文入口
+# AI Browser
 
-> 这是给中文读者的 3 分钟速读版。完整版在 [README.md](README.md)。
+> **一个常驻登录、对人可见、由本地 AI Agent 驱动的桌面浏览器。**
 
-## 一句话
+AI Browser 让 Agent 操作真实网站，而不是只在无头环境里跑脚本。Agent 通过结构化语义树理解页面、通过浏览器输入执行操作；遇到二维码登录、2FA 或需要人工确认的步骤，你可以直接使用同一个浏览器窗口，完成后 Agent 继续使用同一份会话。
 
-一个**正常可见、常驻登录**的 Electron 浏览器，但驾驶员是 AI Agent。
+## 它解决什么问题
 
-Agent 拿到的不是截图，而是**语义树**（每个元素的角色、标签、值、状态、可执行动作，外加一个稳定 ID）；点击输入走 CDP 受信事件，和你亲手敲键盘是一个级别；遇到扫码、滑块、支付，你随时把鼠标抢回来——不用设计任何交接接口。
+- **登录态持续存在**：浏览器 Profile 和网站会话可以跨任务保留，不必每次从零登录。
+- **人和 Agent 使用同一个窗口**：登录、扫码和人工验证由你完成，不需要把浏览器状态迁移到另一个环境。
+- **语义优先，而不是截图优先**：常规页面读取使用角色、标签、值、状态和可执行动作构成的语义树；截图工具保留给视觉诊断场景。
+- **本地接口**：通过 MCP 接入 Claude Code、Cursor、Codex、Trae 等客户端，也可以直接使用本地 WebSocket JSON-RPC 接口。
 
-## 30 秒装好
+**适合**：需要 Agent 操作已登录后台、管理系统、学校/办公门户或其它真实网站的本地开发者。
 
-> **⚠️ 装了 App / 装了技能都不算完：每一个要驱动浏览器的 agent，都必须在它自己的配置里注册
-> MCP server，然后新开一个会话。** 没注册的话，agent 的工具列表里根本没有 `browse_*`，
-> 它要么说"没这个工具"，要么退回用自带的电脑操作工具去点屏幕——那条路走的是系统辅助功能，
-> 不经过页面的 JS 事件，典型症状就是**界面上看着改了，保存出去的还是旧值**。
-> `browse_fill` 就是为堵这个坑做的，但前提是 agent 真能看见它。下面有配置方法和 30 秒验证法。
+**不适合**：无头 CI 自动化、大规模爬取、验证码破解，或取代确定性 Playwright 测试。AI Browser 是面向本地 Agent 的浏览器运行环境，不是通用测试框架。
+
+## 30 秒接入 MCP
+
+> 下载桌面 App 或安装 Skill，并不会自动把 MCP 工具注册到每个 Agent。必须把下面的 server 配置加入目标客户端，并开启一个新会话；新会话中应能看到 `browse_navigate`、`browse_get_tree`、`browse_act` 等工具。
+
+先将 MCP server 配置加入你的客户端：
 
 ```bash
 npx -y @glittering0717/ai-browser mcp
@@ -60,9 +65,9 @@ npx -y @glittering0717/ai-browser mcp
 
 国内网络下载 Electron 慢的话，加镜像：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。
 
-macOS 用户也可以直接用打包好的 `.dmg`（Release 里），不用装 Node.js——但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。
+如果 [Releases](https://github.com/Glittering/ai-browser/releases) 提供适合你设备架构的 macOS `.dmg`，可以直接下载安装，不必单独安装 Node.js；但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。不同版本提供的安装包可能不同，请以对应 Release 的实际附件为准。
 
-Windows 用户直接下 Release 里的 `AI-Browser-<版本>-win32-x64-Setup.exe`（约 79 MB）：双击装完就有开始菜单和桌面快捷方式，装到 `%LOCALAPPDATA%\Programs\AI Browser`，不需要管理员权限；卸载在「设置 → 应用」里，只删程序，不碰 `~/.ai-browser`（登录态和配置留着）。包没有代码签名，SmartScreen 会拦一次：**更多信息 → 仍要运行**。
+Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附带 Windows 安装包，可下载对应的 x64 安装程序；若没有提供安装包，则使用下面的 npm 启动方式。具体以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准。
 
 ## 5 分钟跑第一个任务
 
@@ -287,7 +292,7 @@ agent 的任务一点不受影响。
 
 ## 诚实边界（请先看这里）
 
-- **macOS / Windows / Linux 都能跑，入口不同**：macOS 用 arm64 的 dmg；Windows 用 x64 的 `Setup.exe`（装/卸载和 e2e 套件都在 Win10 上验过，不是"应该能跑"）；Linux 没有安装包，走 `npx`。CI 只在 macOS 跑单测，所以新版本不会每版都在 Windows 上复测——真出问题提 Issue，我按真机复现
+- **平台与安装包状态**：macOS arm64、Windows x64 和 Linux 均有运行路径。预编译安装包会按平台和发布情况提供，请以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准；没有对应安装包时使用 npm 启动方式。Windows 有真机安装/卸载和 e2e 测试路径，但 CI 目前只在 macOS 执行单测，因此 Windows 不会随每个版本自动复测。
 - 首次启动要准备 ~110MB Electron 引擎
 - WebSocket 控制端口只绑 `127.0.0.1`，**且没有鉴权**——不要转发这个端口，不要在不可信网络里暴露
 - canvas 捕获默认关闭（见上）
