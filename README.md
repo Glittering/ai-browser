@@ -81,28 +81,23 @@ is a conversation between the agent and the user, not a browser API.
 > The classic symptom: a field appears to change, but saving posts the OLD value. See
 > [Connect your agent](#connect-your-agent) for the config and the 30-second check.
 
-**Install the prebuilt package unless you have a reason not to.** Option A is one file you
-double-click: no Node.js, no dependency tree, no build step. Source install (Option C) pulls a
-~276 MB `node_modules` plus a ~100 MB Electron engine download on top — only use it when no
-package fits your platform, the package misbehaves, or you specifically need to run from source.
+**Use a prebuilt installer when the current release provides one for your OS and CPU architecture.**
+It avoids a local dependency tree and build step. Release assets can vary; if no matching installer
+is available, use the npm launcher (Option B). Source install (Option C) is intended for contributors
+or users who need to run from or modify the repository.
 
-### Option A — macOS install package (recommended)
+### Option A — Prebuilt desktop installer
 
-Grab `AI-Browser-<version>-arm64.dmg` from
-[GitHub Releases](https://github.com/Glittering/ai-browser/releases) (~140 MB to download,
-~245 MB on disk — most of it is the bundled Chromium engine, which *is* the product). Open the
-dmg, drag **AI Browser** to `/Applications`, launch it. Done.
+When a prebuilt desktop installer is available for your OS and CPU architecture, download
+the matching asset from [GitHub Releases](https://github.com/Glittering/ai-browser/releases)
+and follow the installation instructions attached to that release.
 
-Two things to know before you download it:
+**Release assets vary by platform and by release.** Check the actual assets and release notes
+before downloading; do not assume a fixed filename, package size, or that every platform has
+an installer. macOS may show a Gatekeeper warning when a build is not signed or notarized;
+the corresponding release notes should describe the signing status.
 
-- **It is not notarized.** macOS Gatekeeper will refuse to open it on the first try. Right-click
-  the app → **Open**, confirm once, and it runs normally afterwards. (A paid Apple Developer
-  account is what removes this step; until then, this is the honest cost.)
-- **The v2.9.4 downloadable desktop package is macOS `arm64` only.** Windows `x64` has a build/test path but no installer attached to this release; Linux has no package yet — see [Compatibility](#compatibility).
-
-### Option A2 — Windows x64
-
-The project has a Windows x64 build and test path, but the **v2.9.4 GitHub Release currently does not include a `Setup.exe` asset**. For this release, use the npm launcher in Option B below. Check the actual assets on the [Releases page](https://github.com/Glittering/ai-browser/releases) before expecting a double-click installer.
+If no matching installer is available, use the npm launcher below.
 
 ### Option B — npx (the agent channel)
 
@@ -1281,7 +1276,7 @@ the single source for `evaluate` limits, enforced identically on both transports
 |---|---|
 | Agents | Any MCP stdio client; alternatively raw WS from any language |
 | Node | ≥ 18 |
-| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** have supported run paths. The v2.9.4 GitHub Release currently attaches a macOS arm64 DMG; it does **not** attach a Windows `Setup.exe`. Use the npm launcher for Windows x64 and Linux. The Windows build has historical real-machine install/uninstall and e2e coverage on Windows 10 x64, but CI runs unit tests on macOS only, so each release is not automatically re-checked on Windows. |
+| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** have supported run paths. Prebuilt installers are published when available; check the [Releases page](https://github.com/Glittering/ai-browser/releases) for the assets provided for each release. If no matching installer is available, use the npm launcher. Windows has a real-machine install/uninstall and e2e test path; CI runs unit tests on macOS only, so Windows is not automatically re-checked for every release. |
 | Page frameworks | React / Vue / Angular / vanilla DOM — element locating is DOM-based, not framework-based |
 | Editors | Rich editors driven through trusted input rather than per-framework code paths |
 | Page types | Static and SPA; dynamic updates observable via the tree, `dom_change` / `state_changed` events |
