@@ -66,8 +66,9 @@ curl -s "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Glitter
 - `mcp-publisher` npm 上有个同名无关包（描述是俄语的"通用 MCP"），**不要装**；官方只有 GitHub Releases 二进制。
 - 若 token 过期/失效：重新跑第 3 步即可（`gh auth status` 先确认 gh 登录态）。
 
-## 未做：CI 自动化（后续可选）
+## 当前自动化边界
 
-`mcp-publisher login github-oidc` 支持 GitHub Actions OIDC，可在 tag 推送时自动同步 registry
-（workflow 需 `id-token: write` 权限）。当前仓库只有 ci.yml，未配置——本次手动同步即可，
-若以后发版频繁再补 `.github/workflows/publish.yml`。
+- 本地完整发版脚本 `scripts/release.cjs` 已串联 npm 与 MCP Registry 发布；这是当前正常发版入口。
+- GitHub Actions 目前只有 CI 测试工作流，没有 tag 触发的自动发布工作流。不要把“本地 release 脚本自动串联”误认为“只要 push 就会自动发布”。
+- `mcp-publisher` 必须已安装在 `release.cjs` 能找到的位置，且 GitHub 登录凭证有效；否则脚本会将 `mcp registry` 标为未完成并以非零状态退出，不能当作完整发版成功。
+- 若未来希望“只推 tag 就发布”，可以另行设计 GitHub Actions OIDC 工作流；这与当前本地发版脚本是两种不同机制。
