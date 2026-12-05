@@ -1,7 +1,7 @@
 {
   "name": "@glittering0717/ai-browser",
   "version": "2.9.4",
-  "description": "AI-native browser — renders pixels for humans, structured semantic-tree API for agents. No screenshots, no OCR, no coordinate guessing.",
+  "description": "Persistent, visible desktop browser for AI agents: semantic page reading, MCP control, and human login in the same session.",
   "main": "src/main/index.js",
   "bin": {
     "ai-browser": "bin/ai-browser.cjs"
