@@ -89,7 +89,7 @@ package fits your platform, the package misbehaves, or you specifically need to 
 ### Option A — macOS install package (recommended)
 
 Grab `AI-Browser-<version>-arm64.dmg` from
-[GitHub Releases](https://github.com/Glittering/ai-browser/releases) (~110 MB to download,
+[GitHub Releases](https://github.com/Glittering/ai-browser/releases) (~140 MB to download,
 ~245 MB on disk — most of it is the bundled Chromium engine, which *is* the product). Open the
 dmg, drag **AI Browser** to `/Applications`, launch it. Done.
 
