@@ -94,7 +94,9 @@ describe('GP 几何：贴在哪、多大、被窗口边缘挡住时怎么夹', (
   it('GP-14 高度把 <body> 的 2px 边框算进去（否则每档削掉最后一行一条）', () => {
     const oneRow = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
     expect(oneRow.scrolls).toBe(false);
-    expect(oneRow.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + (GP.GRID_THUMB_H + GP.GRID_TITLE_H));
+    // 缩略图高度不再是个常量：由**实际列宽**按比例推（见 GP-16/17）
+    expect(oneRow.thumb_h).toBe(Math.round(oneRow.col_w * (GP.THUMB_AR_H / GP.THUMB_AR_W)));
+    expect(oneRow.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + (oneRow.thumb_h + GP.GRID_TITLE_H));
     // 列表同理：n 行 = 2px 边框 + 标题 + 上下内边距 + n 行
     const list = GP.panelSize({ mode: 'list', count: 3, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
     expect(list.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + 3 * GP.LIST_ROW_H);
@@ -104,11 +106,58 @@ describe('GP 几何：贴在哪、多大、被窗口边缘挡住时怎么夹', (
     const maxH = 684;
     const s = GP.panelSize({ mode: 'grid', count: 11, anchorLeft: 0, windowWidth: 1200, windowHeight: maxH + GP.TOP + GP.EDGE });
     expect(s.scrolls).toBe(true);
-    const pitch = GP.GRID_THUMB_H + GP.GRID_TITLE_H + GP.GAP;
+    const pitch = s.thumb_h + GP.GRID_TITLE_H + GP.GAP;
     const bodyArea = s.height - GP.BODY_BORDER - GP.HEADER_H;
     const rows = (bodyArea - GP.PAD * 2 + GP.GAP) / pitch;
     expect(Number.isInteger(rows), '必须是整数行，不能留半行').toBe(true);
     expect(rows).toBeGreaterThanOrEqual(1);
+  });
+
+  it('GP-16 缩略图高度由列宽推：面板被夹窄 → 格子等比缩小，而不是压扁', () => {
+    const wide = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
+    // 窗口 200：放不下一列目标宽 → 面板被夹到 184，列宽 166（= 184 − 2px 边框 − 16 内边距）
+    const narrow = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 200, windowHeight: 2000 });
+    const ratio = GP.THUMB_AR_H / GP.THUMB_AR_W;
+    for (const s of [wide, narrow]) {
+      expect(s.thumb_h).toBe(Math.round(s.col_w * ratio));
+      // 比例必须贴着 16:10：差 1px 是取整，差多了就是"竖长条"
+      expect(Math.abs(s.thumb_h / s.col_w - ratio)).toBeLessThan(0.01);
+    }
+    // 面板夹窄时格子确实更窄，高度跟着缩（而不是原来的 132 硬撑着）
+    expect(narrow.col_w).toBeLessThan(wide.col_w);
+    expect(narrow.thumb_h).toBeLessThan(wide.thumb_h);
+    // 列宽 + 边框 + 左右内边距 + 滚动条槽 = 面板宽度（一列时没有列间距）
+    expect(narrow.col_w + GP.PAD * 2 + GP.BODY_BORDER + GP.SCROLLBAR_W).toBe(narrow.width);
+  });
+
+  it('GP-17 列宽的来源是**最终宽度**：夹窄后不再按目标 230 算', () => {
+    // windowWidth 300 → 可用 284；一列目标 246 放得下 → 宽度 246（不是硬夹到 284）
+    const s = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 300, windowHeight: 2000 });
+    expect(s.width).toBe(GP.PAD * 2 + GP.GRID_COL_W);
+    expect(s.col_w).toBe(s.width - GP.BODY_BORDER - GP.PAD * 2 - GP.SCROLLBAR_W);
+    // 窗口再窄到 200：宽度被夹到 184，列宽跟着变成 166，比例不变
+    const tiny = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 200, windowHeight: 2000 });
+    expect(tiny.width).toBe(200 - GP.EDGE * 2);
+    expect(tiny.col_w).toBe(tiny.width - GP.BODY_BORDER - GP.PAD * 2 - GP.SCROLLBAR_W);
+    expect(Math.abs(tiny.thumb_h / tiny.col_w - GP.THUMB_AR_H / GP.THUMB_AR_W)).toBeLessThan(0.01);
+  });
+
+  it('GP-18b 滚动条槽固定预留：滚与不滚，列宽必须一样', () => {
+    const tall = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
+    const many = GP.panelSize({ mode: 'grid', count: 40, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
+    expect(tall.scrolls, '2 页不该滚').toBe(false);
+    expect(many.scrolls, '40 页该滚').toBe(true);
+    expect(many.col_w, '滚动条不能把列宽挤窄 —— 那会让整块格子抖一下').toBe(tall.col_w);
+  });
+
+  it('GP-18 渲染层不写死格子尺寸：高度走 aspect-ratio，列数走 --cols', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'group_panel.html'), 'utf8');
+    // 这一条钉的是"别再有人把 132px 抄回来"：两侧只共享 shared 里的比例常量
+    expect(html).toContain('aspect-ratio: var(--tw-ar');
+    expect(html).toContain('repeat(var(--cols');
+    expect(html, '缩略图高度不许再写死像素').not.toMatch(/\.thumb\s*\{[^}]*height:\s*1[0-9][0-9]px/);
   });
 });
 

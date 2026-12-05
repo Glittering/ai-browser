@@ -38,7 +38,13 @@
   }
   #hint { font-size: 10px; color: #6f6f76; flex: none; }
 
-  #body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 8px; }
+  /* `scrollbar-gutter: stable`：滚动条那块宽度**始终预留**。不这样做的话，
+     内容刚好不滚动时列宽会宽 6px、一滚动又窄回去 —— 装配好的格子会整体抖一下，
+     而且主进程那边也没法算出唯一正确的列宽（它跟"要不要滚"互为因果）。 */
+  #body {
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+    padding: 8px; scrollbar-gutter: stable;
+  }
   #body::-webkit-scrollbar { width: 6px; }
   #body::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
   #body::-webkit-scrollbar-thumb:hover { background: #4d4d4d; }
@@ -74,11 +80,20 @@
   .cell.new:hover .thumb { border-color: #5580ad; color: #9cc2e8; }
   .cell.new .cap { color: #7f94aa; }
 
-  /* ---- 缩略图宫格 ---- */
-  #grid { display: grid; gap: 8px; }
-  .cell { cursor: pointer; }
+  /* ---- 缩略图宫格 ----
+     排版全部相对化：列数走 `--cols`（主进程按窗口宽度算好），缩略图高度走
+     `aspect-ratio: --tw-ar`（由**列宽**决定，列宽又由面板宽度决定）。
+     以前这里是 `height: 132px`：面板一旦被窗口夹窄，列宽变小而高度不变，
+     图就被压成竖长条、只看得见中间一条 —— 那正是"缩略图乱"的一种。
+     像素只留给间距（gap）与标题行高这类**文字度量**，不参与内容缩放。 */
+  #grid {
+    display: grid; gap: 8px;
+    grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
+  }
+  .cell { cursor: pointer; min-width: 0; }
   .thumb {
-    width: 100%; height: 132px; border-radius: 5px; overflow: hidden;
+    width: 100%; height: auto; aspect-ratio: var(--tw-ar, 16 / 10);
+    border-radius: 5px; overflow: hidden;
     background: #17171a; border: 1px solid #34343a; position: relative;
   }
   .cell:hover .thumb { border-color: #4a4a52; }
@@ -167,7 +182,10 @@ window.__render = function (p) {
   if (p.mode === 'grid') {
     const grid = document.createElement('div');
     grid.id = 'grid';
-    grid.style.gridTemplateColumns = 'repeat(' + (p.cols || 2) + ', 1fr)';
+    // 列数与比例都来自主进程（= shared/group_panel.cjs 那一份常量），
+    // 渲染层不写死任何格子尺寸。
+    grid.style.setProperty('--cols', String(p.cols || 2));
+    if (p.thumb_ar) grid.style.setProperty('--tw-ar', p.thumb_ar);
     for (const it of items) {
       const cell = document.createElement('div');
       cell.className = 'cell' + (it.active ? ' active' : '');

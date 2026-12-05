@@ -251,7 +251,11 @@ describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
     expect(x, '每个组都要有整组关闭按钮').toBeTruthy();
     // 同一个元素的两面：平时是**页数**，悬停整组变成 ×（位置不变，不跳）
     expect(x.querySelector('.g-num').textContent).toBe('2');
-    expect(x.querySelector('.g-x').textContent).toBe('×');
+    // × 是 SVG 画的（字符 × 在圆里偏下，用户指出过）：断言两条交叉线而不是字形
+    const xsvg = x.querySelector('.g-x svg');
+    expect(xsvg, '× 必须由 SVG 两条线组成，不靠字体基线').toBeTruthy();
+    expect(xsvg.querySelectorAll('path').length).toBe(1);
+    expect(xsvg.querySelector('path').getAttribute('d')).toContain('M2.6 2.6');
 
     x.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     expect(sent).toContainEqual(['group:close', 'private:1']);

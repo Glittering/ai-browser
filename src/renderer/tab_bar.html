@@ -140,14 +140,19 @@
   .g-badge.full {
     background: #3a2f1e; box-shadow: inset 0 0 0 1px #e0a05c; color: #f0b46a;
   }
-  .g-badge .g-x { display: none; font-size: 13px; line-height: 1; color: #e4e4ea; }
+  /* × 用两条 SVG 线画，不用字符：字符 ×（&times;）的基线让它落在圆里**偏下**
+     （2026-12-05 用户指出"不太够居中、有点靠下"），而 SVG 的 (5,5) 就是几何
+     中心 —— 换字体、换字号、换 DPR 都不会跑。 */
+  .g-badge .g-x { display: none; width: 9px; height: 9px; color: #e4e4ea; }
+  .g-badge .g-x svg { display: block; width: 100%; height: 100%; }
+  .g-badge .g-x path { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
   /* 悬停整组：数字淡出、× 淡入（同一个位置，不跳）。 */
   .group-box:hover .g-badge {
     background: rgba(255, 255, 255, 0.14);
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
   }
   .group-box:hover .g-badge .g-num { display: none; }
-  .group-box:hover .g-badge .g-x { display: block; }
+  .group-box:hover .g-badge .g-x { display: flex; align-items: center; justify-content: center; }
   /* 真的指到 × 上才变红：整组关闭是不可撤销的，给一次确认感（不是弹窗）。 */
   .group-box .g-badge:hover {
     background: #d9534f; box-shadow: inset 0 0 0 1px #d9534f;
@@ -373,7 +378,9 @@ function makePillEl(item) {
     (item.limit && item.count >= item.limit ? ' full' : '');
   el.innerHTML = '<span class="' + cls + '" role="button" title="' +
       escapeHtml(item.label) + ' · ' + item.count + ' 页（点一下关闭整组）">' +
-      '<span class="g-num">' + item.count + '</span><span class="g-x">×</span></span>' +
+      '<span class="g-num">' + item.count + '</span>' +
+      '<span class="g-x" aria-hidden="true"><svg viewBox="0 0 10 10">' +
+        '<path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg></span></span>' +
     '<span class="g-label">' + escapeHtml(item.label) + '</span>' +
     // 「＋」是 pill 里唯一的**动作**，其余是"看"（悬停/点击开浮层）。点它不展开浮层。
     '<span class="g-add" role="button" title="在「' + escapeHtml(item.label) + '」里新建一页">＋</span>';

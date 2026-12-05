@@ -50,6 +50,14 @@ export function createGroupPanel(deps) {
   // 最近一次算出来的列数。payload 里的 cols **必须**用它：窄窗口会退回一列，
   // 写死 GRID_COLS 的话渲染层仍按两列摆，格子被压扁（2026-12-05 修）。
   let lastCols = groupPanel.GRID_COLS;
+  // 这一版**实际**用的格子尺寸与比例。渲染层照它画（`--tw-ar`），自检拿它跟
+  // 真实渲染出来的几何对比 —— 两端一旦分叉就会以 `geom-mismatch` 报出来，
+  // 而不是等用户说"缩略图乱了"。
+  let lastGeom = {
+    col_w: groupPanel.GRID_COL_W,
+    thumb_h: Math.round(groupPanel.GRID_COL_W * (groupPanel.THUMB_AR_H / groupPanel.THUMB_AR_W)),
+    thumb_ar: groupPanel.THUMB_AR_W + ' / ' + groupPanel.THUMB_AR_H,
+  };
   // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
   // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
   const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null, reuses: 0 };
@@ -138,6 +146,8 @@ export function createGroupPanel(deps) {
     return {
       mode,
       cols: mode === 'grid' ? lastCols : 1,
+      // 比例交给渲染层写进 aspect-ratio（唯一来源在 shared/group_panel.cjs）。
+      thumb_ar: lastGeom.thumb_ar,
       group,
       can_add: canAddIn(group),
       // 放不下时给一句提示：不然人看到"只有 8 格"会以为另外几页丢了。
@@ -229,6 +239,24 @@ export function createGroupPanel(deps) {
     if (win) { try { raise(win, view); } catch { /* 已销毁 */ } }
   }
 
+  /**
+   * 按 size 摆面板，并记下这一版真实用的列数/格子尺寸。
+   *
+   * @returns {boolean} 列数或列宽变了 —— 变了就**必须重推 payload**：窗口一被
+   *   拖窄，主进程已按一列摆好，渲染层却还按两列排版，格子就被压扁（那正是
+   *   "缩略图乱"的一种）。以前这条路径（结构签名没变、只重摆）不推 payload，
+   *   于是只有关掉重开面板才能恢复。
+   */
+  function applySize(size) {
+    const colsBefore = lastCols;
+    const colWBefore = lastGeom.col_w;
+    place(size);
+    lastScrolls = size.scrolls === true;
+    lastCols = size.cols || groupPanel.GRID_COLS;
+    lastGeom = { col_w: size.col_w, thumb_h: size.thumb_h, thumb_ar: size.thumb_ar };
+    return lastCols !== colsBefore || lastGeom.col_w !== colWBefore;
+  }
+
   /** 打开（或按 resolveAction 的结论收起/忽略）。返回最终是否可见。 */
   function show(req) {
     const r = req || {};
@@ -262,9 +290,7 @@ export function createGroupPanel(deps) {
       windowWidth: bounds.width,
       windowHeight: bounds.height,
     });
-    place(size);
-    lastScrolls = size.scrolls === true;
-    lastCols = size.cols || groupPanel.GRID_COLS;
+    applySize(size);
     setShown(true);
     visible = true;
     cancelHide();
@@ -328,9 +354,7 @@ export function createGroupPanel(deps) {
         windowWidth: bounds.width,
         windowHeight: bounds.height,
       });
-      place(size);
-      lastScrolls = size.scrolls === true;
-      lastCols = size.cols || groupPanel.GRID_COLS;
+      applySize(size);
       push(items);
       const key = mode + '|' + items.map((i) => i.id).join(',');
       if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
@@ -343,7 +367,8 @@ export function createGroupPanel(deps) {
         windowWidth: bounds.width,
         windowHeight: bounds.height,
       });
-      place(size);
+      // 结构没变、只是重摆：列数/列宽变了要补推一次（否则渲染层还按旧列数排）。
+      if (applySize(size) && mode === 'grid') push(items);
     }
   }
 
@@ -397,6 +422,11 @@ export function createGroupPanel(deps) {
         outOfView: cells.filter(c=>c.bottom > br.height+1).length,
         cellW: cells.length ? Math.round(cells[0].w) : 0,
         cellH: cells.length ? Math.round(cells[0].h) : 0,
+        // 缩略图框本身的宽高：这一块的**比例**必须等于 payload 里的 thumb_ar，
+        // 宽必须等于主进程算出来的列宽 —— 两者分叉就是"格子被压扁/裁掉"。
+        thumbW: (function(){var t=document.querySelector('.cell .thumb');return t?Math.round(t.getBoundingClientRect().width):0;})(),
+        thumbH: (function(){var t=document.querySelector('.cell .thumb');return t?Math.round(t.getBoundingClientRect().height):0;})(),
+        twAr: grid ? getComputedStyle(grid).getPropertyValue('--tw-ar').trim() : '',
       };
     })()`;
     const dom = await inspect(js);
@@ -409,6 +439,14 @@ export function createGroupPanel(deps) {
     if (d.halfRow > 0) problems.push('half-row-clipped');
     if (lastScrolls !== true && d.outOfView > 0) problems.push('overflow-without-scroll');
     if (mode === 'grid' && d.cellW > 0 && d.cellW < 180) problems.push('cells-too-narrow');
+    // 主进程按常量算、渲染层按 CSS 排：两者必须落在同一组数上。差 2px 是取整/边框
+    // 的正常余量，再多就是"哪一端用了旧常量"。
+    if (mode === 'grid' && d.thumbW > 0) {
+      if (Math.abs(d.thumbW - lastGeom.col_w) > 2) problems.push('geom-mismatch');
+      const want = groupPanel.THUMB_AR_H / groupPanel.THUMB_AR_W;
+      const got = d.thumbH / d.thumbW;
+      if (Math.abs(got - want) > 0.03) problems.push('thumb-ratio-off');
+    }
     if (mode === 'grid' && thumbStats.requested > 0 && d.imgs + 0 < d.cells - (canAddIn(group) ? 1 : 0) - thumbStats.failed) {
       problems.push('thumbs-missing');
     }
@@ -418,6 +456,8 @@ export function createGroupPanel(deps) {
       electron: process.versions && process.versions.electron,
       bounds, mode, group, group_label: null,
       dom: d,
+      // 主进程这一版**以为**的几何：跟 dom 里量到的一比就能看出谁在用过时值。
+      expect: { cols: lastCols, col_w: lastGeom.col_w, thumb_h: lastGeom.thumb_h, thumb_ar: lastGeom.thumb_ar, scrolls: lastScrolls },
       thumbs: { ...thumbStats },
       problems,
     };

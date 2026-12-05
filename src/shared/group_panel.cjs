@@ -29,10 +29,23 @@ const PAD = 8;             // 面板内边距
 const LIST_ROW_H = 30;     // 竖列表每行高度
 const LIST_W = 320;
 const GRID_COLS = 2;
-const GRID_COL_W = 230;    // 宫格单列宽度（CSS 像素）
-const GRID_THUMB_H = 132;  // 缩略图高度（16:9.2，贴近常见网页视口比）
+// 列宽只是**目标值**（用来定面板宽度）。真正排版时列宽由面板实际宽度摊出来，
+// 缩略图高度再由列宽按比例推 —— 见底下 THUMB_AR_*。
+const GRID_COL_W = 230;
 const GRID_TITLE_H = 20;   // 缩略图下方的标题行
 const GAP = 8;
+// 缩略图宽高比（贴近常见网页视口）。**高度不写死像素**：以前是常量 132，
+// 面板一旦被窗口夹窄，列宽变小而高度不变 → 图被压成竖长条、只看得见中间一条。
+// 现在两端的比例来自这一处：主进程用它算面板高度，渲染层用 payload 里的
+// `thumb_ar` 写进 `aspect-ratio`，谁也抄不到第二份数值。
+const THUMB_AR_W = 16;
+const THUMB_AR_H = 10;
+// 竖向滚动条占掉的宽度。渲染层用 `::-webkit-scrollbar { width: 6px }` 明确指定，
+// 所以它在所有平台都是 6（不随系统滚动条设置变）。**必须固定预留**：不预留的话
+// 列宽就变成"滚不滚动时不一样"，而滚不滚动又取决于内容高度 —— 一个跟自己的
+// 结果互为原因的循环（2026-12-05 实测：算 229、画出来 226，差的正是这 6px）。
+// 配合渲染层的 `scrollbar-gutter: stable`，这块空间始终存在，不再来回跳。
+const SCROLLBAR_W = 6;
 
 // 缩略图按 2 倍像素抓（Retina 上 230 CSS px 的格子需要 460 设备像素才不糊）。
 const THUMB_CAPTURE_W = 460;
@@ -86,20 +99,33 @@ function panelSize(opts) {
   const anchorLeft = Number(o.anchorLeft) || 0;
 
   const usableW = Math.max(160, windowWidth - EDGE * 2);
-  // 先按两列算；窗口放不下两列就退回**一列**。
-  // 不退回的话，宽度被夹到 <484 时列宽被压扁，而格子高度还是 132 ——
-  // 缩略图变成竖长条、只能看到中间一条（"缩略图乱了"最像的一种）。
-  // 判据只看窗口宽度，不看 DPI：CSS 像素 = DIP，两端一致。
+  // 面板宽度：先按目标列宽算；窗口放不下就**减列**（两列 → 一列），再把宽度
+  // 夹进可用区。不夹的话右边缘会顶出窗外，Chromium 会替我们把视图裁掉 ——
+  // 那时渲染层仍然按"整块宽度"排版，裁掉的正是右边那半列（看起来像少了内容）。
   let cols = mode === 'grid' ? GRID_COLS : 1;
   let width = mode === 'grid'
     ? PAD * 2 + GRID_COL_W * cols + GAP * (cols - 1)
     : LIST_W;
-  if (mode === 'grid' && width > usableW) {
-    cols = 1;
-    width = PAD * 2 + GRID_COL_W;
+  if (mode === 'grid') {
+    while (cols > 1 && width > usableW) {
+      cols -= 1;
+      width = PAD * 2 + GRID_COL_W * cols + GAP * (cols - 1);
+    }
   }
+  width = Math.min(width, usableW);
 
-  const pitch = GRID_THUMB_H + GRID_TITLE_H + GAP;
+  // 列宽与缩略图高度都从**最终宽度**推出来（百分比思路的等价写法）：
+  //   可用内宽 = 面板宽 − 1px 边框 ×2 − 左右内边距
+  //   列宽     = (可用内宽 − 列间距) / 列数
+  //   缩略图高 = 列宽 × 高/宽比
+  // 这样面板被夹窄时格子等比缩小，永远不会被压扁成竖条。
+  const innerW = Math.max(80, width - BODY_BORDER - PAD * 2 - SCROLLBAR_W);
+  const colW = mode === 'grid'
+    ? Math.floor((innerW - GAP * (cols - 1)) / cols)
+    : LIST_W;
+  const thumbH = Math.max(40, Math.round(colW * (THUMB_AR_H / THUMB_AR_W)));
+  const pitch = thumbH + GRID_TITLE_H + GAP;
+
   let contentH;
   if (mode === 'grid') {
     const rows = Math.max(1, Math.ceil(count / cols));
@@ -128,9 +154,13 @@ function panelSize(opts) {
   return {
     x,
     y: TOP,
-    width: Math.min(width, Math.max(160, windowWidth - EDGE * 2)),
+    width,
     height,
     cols,
+    // 这一版实际会用的格子尺寸与比例（渲染层/自检都读这里，不再各写一份）。
+    col_w: colW,
+    thumb_h: thumbH,
+    thumb_ar: THUMB_AR_W + ' / ' + THUMB_AR_H,
     mode,
     scrolls,
   };
@@ -174,9 +204,11 @@ module.exports = {
   LIST_W,
   GRID_COLS,
   GRID_COL_W,
-  GRID_THUMB_H,
   GRID_TITLE_H,
   GAP,
+  THUMB_AR_W,
+  THUMB_AR_H,
+  SCROLLBAR_W,
   THUMB_CAPTURE_W,
   itemsForGroup,
   groupMeta,
