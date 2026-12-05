@@ -5220,7 +5220,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // session：钩子没装（下载/权限静默失效）、profileOf 反查不到（继承断链）、
     // 也不计入上限。ensure 是唯一入口。
     let partition = config.viewPartition;
-    if (opts.profile && opts.profile !== profileUtil.PUBLIC) {
+    if (!opts.view && opts.profile && opts.profile !== profileUtil.PUBLIC) {
       if (!this._pool) {
         // 没有池子就**不能**悄悄落到公共池：调用方点名了身份，静默给一份别人的
         // 登录态是最坏的失败形态。这里只会在单测/非 Electron 环境发生。
@@ -5229,7 +5229,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       this._pool.ensure(opts.profile);   // 可能抛 profile_limit / invalid_profile / profile_busy
       partition = this._pool.partitionOf(opts.profile);
     }
-    const view = createView({
+    // 视图可以由外面建好传进来（见 setWindowOpenHandler 的 createWindow）：
+    // 内核要求"新窗口"的 webContents 由我们承载，这样页面拿到的才是真实
+    // WindowProxy，而它落的仍然是我们的一页 —— 不产生第二个窗口。
+    const view = opts.view || createView({
       webPreferences: {
         preload: this._preloadPath,
         contextIsolation: true,
@@ -5370,8 +5373,6 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         if (gesture.used === gesture.epoch) return { action: 'deny' };
         gesture.used = gesture.epoch;
       }
-      // 身份从 opener 自己的 session 反查（同上：能推导就不要传参）。
-      const openerProfile = self.profileOfSession(view.webContents.session) || undefined;
       // 派生标签页跟**打开它的那一个**走：可见页里弹出来的照旧弹到人眼前
       // （浏览器惯例），后台页里弹出来的留在后台 —— agent 流程里登录/预览/
       // 下载这类弹窗极多，每弹一个就抢一次视野等于人没法用电脑。
@@ -5399,16 +5400,120 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         try { popupRect = popupGeometry.popupRect(features, self._expectedBounds(null)); }
         catch (_) { /* 内容区拿不到（窗口正在销毁）就按整号标签页处理 */ }
       }
-      const childId = self.newTab(urlToOpen, {
-        show: shouldShowChildTab({ openerIsVisible: tabId === self.activeTab }),
-        group: parentGroup,
-        ...(openerProfile ? { profile: openerProfile } : {}),
-        ...(popupRect ? { popupRect } : {}),
-      });
-      // Track which source tab opened a new tab so `executeAction` can report the
-      // resulting tab and auto-follow it. Generic (any target=_blank / window.open).
-      self._openedTabs.set(tabId, { id: childId, at: Date.now(), url: urlToOpen });
-      return { action: 'deny' };
+      // ✅ 这里不 deny —— deny 会让 window.open() 返回 null，站点拿到的不是窗口而是
+      // 空值。老写法 `var w = window.open(""); w.location = url` 下一行就抛
+      // TypeError，用户看到的就是"点了去学习/去考试，开出一个永远空白的页面"
+      // （2026-12-06 继续教育站实测）。
+      //
+      // 两个条件缺一不可，任何一个漏了 window.open 都会返回 null：
+      //
+      // 1) `action: 'allow'` —— 让内核**亲自**建那个 browsing context。
+      //    不能在 createWindow 里交一个我们自建的 webContents：WindowProxy 不认它，
+      //    页面赋值 location 之后窗口永远停在 about:blank（实测 href 采三次都是
+      //    about:blank，而内核自建的那个 3 秒后已经跳到目标页）。
+      // 2) `sandbox: false` —— 子窗口默认 sandbox:true，与我们的沙箱设置不同时
+      //    Electron 会把它放进独立进程、与 opener **没有 opener 关系**。官方文档
+      //    window-open 一节原文："In that case the child is created in a process of
+      //    its own with no opener relationship: window.open() returns null in the
+      //    opener." 文档给的解法就是这一句。
+      //
+      // 建出来的窗口不给人看：show:false。它只是承载 browsing context 的壳，
+      // 真正的视图在 did-create-window 里被收养进我们的窗口，成为一页。
+      return {
+        action: 'allow',
+        // 独立标签不随 opener 关闭：浏览器里 opener 关掉，它开出来的页还在。
+        outlivesOpener: true,
+        overrideBrowserWindowOptions: { show: false, webPreferences: { sandbox: false } },
+      };
+    });
+
+    view.webContents.on('did-create-window', (child, details) => {
+      // 内核为 window.open 建好的那一页。它的 webContents 就是 WindowProxy 指向的
+      // browsing context —— 页面那句 `w.location = url` 会真的导航到这里。
+      // 把它收养进我们自己的 WebContentsView（Electron 的
+      // WebContentsView({webContents}) 支持"adopt 一个已有 webContents"），
+      // 再销毁那个只用来承载的空壳窗口。
+      let wc = null;
+      try {
+        wc = child.webContents;
+      } catch (e) {
+        return;
+      }
+      // 把内核建好的这一页变成我们的一页。两条路径：
+      //
+      // A) webContents 还没挂窗口时可以直接收养（WebContentsView({webContents})）。
+      // B) 已挂窗口时 Electron 明确拒绝收养（报错原文："options.webContents is
+      //    already attached to a window"），而且壳窗口的承载视图不在 children 里
+      //    （实测 root=View kids=0），没有任何 API 能把它摘下来。
+      //    那就换个对象：把**壳窗口承载这一页的那个 View** 整体挪进我们的窗口。
+      //    移的是 View 不是 webContents，不碰那条限制。
+      let wv = null;
+      try {
+        wv = createView({ webContents: wc });
+      } catch (_) {
+        wv = null;
+      }
+      if (!wv) {
+        try {
+          const cv = child.contentView;
+          // tab 系统按 view.webContents 取页面；View 本身没有这个字段，补上。
+          cv.webContents = wc;
+          // 关这一页时要连壳窗口一起销毁 —— 它已经空了，只是承载关系的证明。
+          cv.__popupShell = child;
+          self.window.contentView.addChildView(cv);
+          child.hide();
+          wv = cv;
+        } catch (e) {
+          let shape = 'unknown';
+          try {
+            const cv = child.contentView;
+            const kids = (cv && cv.children) || [];
+            shape = 'root=' + (cv && cv.constructor && cv.constructor.name)
+              + ' kids=' + kids.length
+              + ' kidHasWc=' + kids.map((v) => (v && v.webContents === wc) ? '1' : '0').join('');
+          } catch (_) { shape = 'probe-failed'; }
+          recordError('popup_adopt_failed', {
+            tab: tabId,
+            url: String((details && details.url) || '').slice(0, 200),
+            error: String((e && e.message) || e),
+            shape,
+          });
+          try { child.destroy(); } catch (_) { /* 已销毁 */ }
+          return;
+        }
+      }
+      // 归属跟 opener 走（agent 的页弹出来的还是 agent 的页）；几何沿用窗口特性串
+      // 里请求的尺寸，判据与原生入口共用 shared/popup_geometry.cjs。
+      const group = self.groupOfTab(tabId);
+      let popupRect = null;
+      const features = (details && details.features) || '';
+      if (popupGeometry.wantsPopup(features)) {
+        try { popupRect = popupGeometry.popupRect(features, self._expectedBounds(null)); }
+        catch (_) { /* 内容区拿不到（窗口正在销毁）就按整号标签页处理 */ }
+      }
+      let childId = null;
+      try {
+        childId = self.newTab((details && details.url) || null, {
+          show: shouldShowChildTab({ openerIsVisible: tabId === self.activeTab }),
+          group,
+          ...(popupRect ? { popupRect } : {}),
+          view: wv,
+          // 导航已经由内核发起（页面赋值 location 那一发），我们不能再 loadURL，
+          // 否则这一页会被导航两遍。
+          externalNav: true,
+        });
+      } catch (e) {
+        recordError('popup_tab_failed', { tab: tabId, error: String((e && e.message) || e) });
+      }
+      if (childId !== null) {
+        // Track which source tab opened a new tab so `executeAction` can report the
+        // resulting tab and auto-follow it. Generic (any target=_blank / window.open).
+        self._openedTabs.set(tabId, { id: childId, at: Date.now(), url: (details && details.url) || '' });
+      }
+      // A 路径的空壳窗口已经没用了；B 路径还要靠它养着那个 webContents，只隐藏。
+      if (!wv.__popupShell) {
+        try { child.destroy(); } catch (_) { /* 已销毁 */ }
+      }
     });
 
     // 可见与否由调用方决定，但**所有**标签页都挂进窗口、用 z 序决定谁在上面。
@@ -5502,7 +5607,34 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         wc0.loadURL(targetUrl).catch(() => {});
       };
 
-      if (!this._popupShimWanted(targetUrl)) {
+      if (opts.externalNav) {
+        // 这一页的导航**由内核发起**（createWindow 返回的 webContents 就是它）。
+        // Electron 会把目标地址 load 进去；我们再发一次 loadURL 就是导航两遍。
+        // 所以这里只把状态机摆好，出口和 navigate() 对称。
+        //
+        // url 为空时是站点的老写法 `w = window.open(""); w.location = url`：
+        // 内核先给 about:blank，真实导航由页面那次赋值触发 —— 状态等它。
+        signalReady();
+        this._tabNavState.set(tabId, targetUrl ? 'loading' : 'blank');
+        if (targetUrl) {
+          this._pendingNavUrl.set(tabId, targetUrl);
+          const settle = () => {
+            if (this._pendingNavUrl.get(tabId) !== targetUrl) return;
+            this._pendingNavUrl.delete(tabId);
+            if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
+          };
+          wc0.once('did-finish-load', settle);
+          wc0.once('did-fail-load', settle);
+          const fallback = setTimeout(settle, 20000);
+          if (fallback.unref) fallback.unref();
+        } else {
+          // 站点赋值 location 之后这一页才真正加载；第一次 did-finish-load
+          // 可能就是 about:blank，也可能是目标页，都算"这一页已经能看了"。
+          wc0.once('did-finish-load', () => {
+            if (this._tabNavState.get(tabId) === 'blank') this._tabNavState.set(tabId, 'ready');
+          });
+        }
+      } else if (!this._popupShimWanted(targetUrl)) {
         // 默认路径：垫片本来就关着，没有任何理由先把页面换成 loading.html。
         // 旧实现无条件走"占位页 → did-finish-load → 真实导航"：一次点击多出
         // 两份文档、两次可感知的切换，地址栏先变成目标、画面还停在旧页，
@@ -6472,6 +6604,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         try { view.webContents.debugger.detach(); } catch(e) {}
         view.webContents.close();
       }
+      // window.open 收养来的页：那个隐藏的壳窗口只为承载这一页而存在（见
+      // did-create-window），页关掉它就没用了 —— 不销毁的话每开一个弹窗就留一个
+      // 看不见的窗口，越积越多。
+      try {
+        const shell = view.__popupShell;
+        if (shell && !shell.isDestroyed()) shell.destroy();
+      } catch (_) { /* 已经没了 */ }
     } finally {
       flightEnd(flight);
     }

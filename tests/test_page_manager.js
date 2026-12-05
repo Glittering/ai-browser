@@ -158,7 +158,9 @@ vi.mock('electron', async () => {
   class FakeView {
     constructor(opts) {
       this.opts = opts || {};
-      this.webContents = new FakeWebContents();
+      // 与真 Electron 的 WebContentsView 一致：给了 webContents 就"收养"它，
+      // 不再新建（window.open 那条路靠这个把内核建好的页收编成一页）。
+      this.webContents = (opts && opts.webContents) ? opts.webContents : new FakeWebContents();
       this.bounds = null;
     }
     setBounds(b) { this.bounds = b; }
@@ -1156,6 +1158,20 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
   // freshWindow 的内容区是 1280×800，减去标签栏 74 → 整号视图是 {0,74,1280,726}。
   const FULL = { x: 0, y: 74, width: 1280, height: 726 };
 
+  // 一次 window.open 在内核里分两步：handler 决定允不允许，然后内核建出那个
+  // browsing context（壳窗口），最后 did-create-window 交给我们收养。
+  // 只测 handler 的返回值测不到"这一页到底有没有建出来 / 收养成没成功"。
+  function openWith(wc, args) {
+    const res = wc.windowOpenHandler(args);
+    let child = null;
+    if (res && res.action === 'allow') {
+      const shell = new electronMock.WebContentsView();   // 内核建出来的壳
+      child = { webContents: shell.webContents, destroy() { this.destroyed = true; } };
+      wc.emit('did-create-window', child, { url: args.url || '', features: args.features || '' });
+    }
+    return { res, child };
+  }
+
   it('PM-30 popupRect 在挂视图之前就记好：新建那一刻就是浮层尺寸', () => {
     const rect = { x: 120, y: 154, width: 420, height: 520 };
     const tid = pm.newTab('https://a.example/login', { popupRect: rect });
@@ -1190,17 +1206,20 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
 
   it('PM-33 setWindowOpenHandler：写了尺寸才当弹窗，没写尺寸照旧整号', () => {
     const opener = pm.newTab('https://a.example/');
-    const handler = pm.tabs.get(opener).webContents.windowOpenHandler;
+    const wc = pm.tabs.get(opener).webContents;
+    const handler = wc.windowOpenHandler;
     expect(typeof handler, 'newTab 没装 setWindowOpenHandler').toBe('function');
 
-    const r = handler({ url: 'https://a.example/login', features: 'width=420,height=520,left=120,top=80' });
-    expect(r.action, '仍然自建 tab，不交给 Electron 开原生窗口').toBe('deny');
-    const child = pm.tabs.get(pm.listTabs().find((t) => t.id !== opener).id);
-    expect(child.getBounds(), 'left/top 是相对内容区的偏移，y 已含标签栏').toEqual({ x: 120, y: 154, width: 420, height: 520 });
+    const { res: r } = openWith(wc, { url: 'https://a.example/login', features: 'width=420,height=520,left=120,top=80' });
+    expect(r.action, 'allow：交给内核建 browsing context，页面才拿得到真实 WindowProxy').toBe('allow');
+    expect(r.overrideBrowserWindowOptions.webPreferences.sandbox,
+      'sandbox 必须与 opener 一致，否则子窗口进独立进程、window.open 返回 null').toBe(false);
+    const childTab = pm.tabs.get(pm.listTabs().find((t) => t.id !== opener).id);
+    expect(childTab.getBounds(), 'left/top 是相对内容区的偏移，y 已含标签栏').toEqual({ x: 120, y: 154, width: 420, height: 520 });
 
     const before = pm.tabs.size;
     // noopener / _blank 不是尺寸 —— Chrome 也不把它们当弹窗，否则所有外链都弹成小窗
-    handler({ url: 'https://c.example/', features: 'noopener=yes,noreferrer=yes' });
+    openWith(wc, { url: 'https://c.example/', features: 'noopener=yes,noreferrer=yes' });
     const plain = pm.tabs.get(before + 1);
     expect(plain.getBounds()).toEqual(FULL);
     expect(pm._popupRects.has(before + 1)).toBe(false);
@@ -1214,23 +1233,29 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
     const base = count();
 
     // 没有输入手势（页面自己弹的）：两条回调照旧各开一页 —— 不改变既有行为。
-    handler({ url: 'https://auto.example/1', features: '' });
-    handler({ url: 'https://auto.example/2', features: '' });
+    openWith(wc, { url: 'https://auto.example/1', features: '' });
+    openWith(wc, { url: 'https://auto.example/2', features: '' });
     expect(count() - base, '无手势时不拦').toBe(2);
 
     // 一次点击 = 一个 mouseDown epoch：同一手势里的第二条打开被丢掉
     // （内核里是 transient activation 被首个 window.open 消费掉）。
     const url = 'https://hot.example/search?q=x';
     wc.emit('input-event', {}, { type: 'mouseDown' });
-    const r1 = handler({ url, features: '' });
-    const r2 = handler({ url, features: '' });
-    expect(r1.action).toBe('deny');
-    expect(r2.action, '重复回调仍要 deny，不能让 Electron 真开原生窗口').toBe('deny');
+    const r1 = openWith(wc, { url, features: '' });
+    const r2 = openWith(wc, { url, features: '' });
+    expect(r1.res.action).toBe('allow');
+    expect(r2.res.action, '同一手势的第二条不许再建页（内核里它没有用户手势）').toBe('deny');
+    expect(r2.child, '被拒的那条不许建壳窗口').toBeNull();
     expect(count() - base, '一次手势只许建一个标签').toBe(3);
+
+    // 收编语义：这一页承载的必须是内核建出来的那个 webContents（WindowProxy 指向
+    // 它），壳窗口用完即毁 —— 否则用户眼里就多出一个弹窗、或者页面停在空白。
+    expect(pm.tabs.get(pm.listTabs()[pm.listTabs().length - 1].id).webContents, '必须收养内核的 webContents').toBe(r1.child.webContents);
+    expect(r1.child.destroyed, '壳窗口用完必须销毁').toBe(true);
 
     // 人真的再点一次 → 新的 mouseDown 重新武装，是另一次合法打开。
     wc.emit('input-event', {}, { type: 'mouseDown' });
-    handler({ url, features: '' });
+    openWith(wc, { url, features: '' });
     expect(count() - base, '两次真实点击必须各开一页').toBe(4);
 
     // 非 mouseDown（移动/抬起）不改变手势 —— 抬鼠标不能把闸重新打开，
@@ -1240,10 +1265,27 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
     expect(count() - base, 'mouseUp 不属于新手势').toBe(4);
   });
 
+  it('PM-34c 收养来的页关闭时连空壳窗口一起销毁（否则每开一个弹窗留一个隐藏窗口）', () => {
+    pm.newTab('https://a.example/');
+    const shell = {
+      destroyed: false,
+      isDestroyed() { return this.destroyed; },
+      destroy() { this.destroyed = true; },
+    };
+    const view = new electronMock.WebContentsView();
+    view.__popupShell = shell;
+    const id = 99;
+    pm.tabs.set(id, view);
+    pm._tabGroup.set(id, 'human');
+    pm.closeTab(id);
+    expect(shell.destroyed, '空壳窗口不能留').toBe(true);
+    expect(view.webContents.isDestroyed === undefined || view.webContents.isDestroyed(), '这一页自己也关掉').toBeTruthy();
+  });
+
   it('PM-34 两条打开入口给同一个几何：垫片 IPC 与原生 handler 判据一致', () => {
     const opener = pm.newTab('https://a.example/');
     const features = 'width=420,height=520,left=120,top=80';
-    pm.tabs.get(opener).webContents.windowOpenHandler({ url: 'https://a.example/x', features });
+    openWith(pm.tabs.get(opener).webContents, { url: 'https://a.example/x', features });
     const viaNative = pm.tabs.get(2).getBounds();
 
     electronMock.ipcMain.emit('ai:window_open',
