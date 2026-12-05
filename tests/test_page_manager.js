@@ -1206,6 +1206,23 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
     expect(pm._popupRects.has(before + 1)).toBe(false);
   });
 
+  it('PM-34b 一次点击触发两次打开回调（<a target=_blank> + window.open）只建一页', () => {
+    const opener = pm.newTab('https://a.example/');
+    const handler = pm.tabs.get(opener).webContents.windowOpenHandler;
+    const url = 'https://hot.example/search?q=x';
+    // 同一个 tick：百度落地页的真实形态——脚本 window.open + <a> 默认行为
+    const r1 = handler({ url, features: '' });
+    const r2 = handler({ url, features: '' });
+    expect(r1.action).toBe('deny');
+    expect(r2.action, '重复回调仍要 deny，不能让 Electron 真开原生窗口').toBe('deny');
+    const opened = pm.listTabs().filter((t) => t.id !== opener);
+    expect(opened.length, '两次回调只许建一个标签').toBe(1);
+
+    // 不同 URL 是两次不同的意图，各自开一页
+    handler({ url: 'https://hot.example/other', features: '' });
+    expect(pm.listTabs().filter((t) => t.id !== opener).length).toBe(2);
+  });
+
   it('PM-34 两条打开入口给同一个几何：垫片 IPC 与原生 handler 判据一致', () => {
     const opener = pm.newTab('https://a.example/');
     const features = 'width=420,height=520,left=120,top=80';
