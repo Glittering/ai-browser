@@ -928,6 +928,30 @@ function createWindow() {
     refreshTabBar();
     if (groupPanel) groupPanel.refresh();
   });
+  // pill 左侧那个「×」：关掉**整组**（macOS 那种"关掉一个窗口"的直觉）。
+  // 逐页 closeTab 已经负责组空后删组、无痕组释放内存 session —— 这里只做接线，
+  // 判据在 page_manager.closeGroup（有单测）。
+  ipcMain.on('group:close', (_e, groupId) => {
+    const gid = String(groupId || '');
+    if (!gid) return;
+    // 浮层正开在这一组上就先收起来：否则它会在下一帧被重新置顶，压在已经没有
+    // 页面的组上（看着像"关不掉"）。
+    try {
+      const hooks = pageManager && pageManager._panelHooks;
+      const st = hooks && typeof hooks.state === 'function' ? hooks.state() : null;
+      if (st && st.open === gid && typeof hooks.hide === 'function') hooks.hide();
+    } catch (_) { /* 浮层状态读不到也要把页关掉 */ }
+    let res = { closed: 0, tabs: [] };
+    try {
+      res = pageManager.closeGroup(gid) || res;
+    } catch (e) {
+      notifyTabBar('无法关闭这一组：', String((e && e.message) || e));
+      console.error('[index] close group failed:', (e && e.message) || e);
+    }
+    if (res.closed) recordError('group_closed_by_user', { group: gid, tabs: res.closed });
+    refreshTabBar();
+  });
+
   // 组上的「＋」：pill 上那个小加号与浮层底部的「＋新建一页」都发这条。
   // 两条入口共用同一个判据（tab_new_action 的显式 group 分支），失败时同样有
   // 状态栏回执 —— 不在这里再写一份"组不存在/组满了"的判断。

@@ -243,6 +243,24 @@ describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
     expect(sent.filter((s) => s[0] === 'group:panel')).toEqual([]);
   });
 
+  it('TB-19d: pill 左侧的「×」点一下就发 group:close（整组关闭），不打开浮层', async () => {
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const box = doc.querySelector('.group-box[data-group="private:1"]');
+    const x = box.querySelector('.g-close');
+    expect(x, '每个组都要有整组关闭按钮').toBeTruthy();
+    // 圆点和 × 是同一个按钮的两种形态：平时是组色圆点，悬停时露出 ×
+    expect(x.querySelector('.g-dot')).toBeTruthy();
+    expect(x.querySelector('.g-x').textContent).toBe('×');
+
+    x.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['group:close', 'private:1']);
+    expect(sent.filter((s) => s[0] === 'group:panel'), '点 × 不该顺手开浮层').toEqual([]);
+    // 也不该把这页"激活"或关单页（那是两个不同的动作）
+    expect(sent.filter((s) => s[0] === 'tab:close')).toEqual([]);
+    expect(sent.filter((s) => s[0] === 'tab:activate')).toEqual([]);
+  });
+
   it('TB-20: 当前页所在的组容器带 is-active，别的组不带（同一时刻只有一个是"当前"）', async () => {
     const { window, doc } = h;
     await window.renderTabs();

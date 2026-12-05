@@ -6246,6 +6246,35 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     return { ok, tab: tid, was_active: tid === this.activeTab, repaint_count: this._repaintCount || 0 };
   }
 
+  /**
+   * 关掉**一整组**（人点组 pill 左侧那个 ×）。
+   *
+   * 为什么不让调用方循环 `closeTab`：`this.tabs` 是 Map，边遍历边删会跳过元素
+   * （删掉 cur 之后 next 变成新的 cur），一组 8 页只会关掉一半。所以先收集 id
+   * 再逐个关。
+   *
+   * 逐页 closeTab 已经负责了该有的收尾：组空了 `_forgetTab` 会删组、无痕组还会
+   * 把那份内存 session 还给池。这里不重复实现，只保证"整组一起关"是**一个动作**。
+   *
+   * @returns {{ closed: number, tabs: number[] }}
+   */
+  closeGroup(groupId) {
+    const gid = String(groupId || '');
+    // human 不是"组"，它没有东家可关（标签栏也不会给它画 pill）。
+    if (!gid || gid === tabGroup.HUMAN_GROUP) return { closed: 0, tabs: [] };
+    const ids = [];
+    for (const id of this.tabs.keys()) {
+      if (this.groupOfTab(id) === gid) ids.push(id);
+    }
+    let closed = 0;
+    for (const id of ids) {
+      try {
+        if (this.closeTab(id)) closed += 1;
+      } catch (_) { /* 单页关失败不该让整组停在这里 */ }
+    }
+    return { closed, tabs: ids };
+  }
+
   closeTab(tabId) {
     const view = this._getView(tabId);
     if (!view) return false;

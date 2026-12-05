@@ -110,7 +110,22 @@
     background: transparent; max-width: 190px;
   }
   .group-pill:hover { background: rgba(255, 255, 255, 0.05); }
-  .g-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  /* 组色小圆点 —— 但它是**按钮**：鼠标进到这一组上，圆点变成 ×，点一下整组关闭
+     （macOS 关窗口的直觉）。圆点只有 8px，直接当点击目标太小，所以外面套一个
+     16px 的命中区；平时看不见它，悬停才有底。 */
+  .g-close {
+    width: 16px; height: 16px; border-radius: 4px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; -webkit-app-region: no-drag; transition: background 0.12s;
+  }
+  .g-close .g-dot { width: 8px; height: 8px; border-radius: 50%; }
+  .g-close .g-x { display: none; font-size: 13px; line-height: 1; color: #e4e4ea; }
+  .group-box:hover .g-close { background: rgba(255, 255, 255, 0.14); }
+  .group-box:hover .g-close .g-dot { display: none; }
+  .group-box:hover .g-close .g-x { display: block; }
+  /* 真的指到 × 上才变红：整组关闭是不可撤销的，给一次确认感（不是弹窗） */
+  .g-close:hover { background: #d9534f; }
+  .g-close:hover .g-x { color: #fff; }
   .g-label {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-size: 11px; color: #b8b8c0; max-width: 110px;
@@ -325,7 +340,9 @@ function makePillEl(item) {
     '\n悬停列出这一组的页面 · 点击看缩略图（' +
     item.count + '/' + (item.limit || '∞') + '）' +
     '\n右侧的「＋」在这一组里新建一页';
-  el.innerHTML = '<span class="g-dot" style="background:' + (item.color || colorFor(item.id)) + '"></span>' +
+  const color = item.color || colorFor(item.id);
+  el.innerHTML = '<span class="g-close" role="button" title="关闭这一组（连同组里 ' + item.count + ' 页）">' +
+      '<i class="g-dot" style="background:' + color + '"></i><span class="g-x">×</span></span>' +
     '<span class="g-label">' + escapeHtml(item.label) + '</span>' +
     '<span class="g-count' + (item.limit && item.count >= item.limit ? ' full' : '') + '">' + item.count + '</span>' +
     // 「＋」是 pill 里唯一的**动作**，其余是"看"（悬停/点击开浮层）。点它不展开浮层。
@@ -442,8 +459,21 @@ function pillLeft(el) {
 }
 
 tabsEl.addEventListener('click', function (e) {
-  // pill 里的「＋」优先：它要**开页**，不是开浮层。不先拦下来，点它会先命中
-  // 下面的 pill 分支（把宫格打开），两个动作叠在一起。
+  // pill 里的两个**动作**优先于"看"：左侧的 ×（关整组）与右侧的 ＋（组内开页）。
+  // 不先拦下来，点它们会先命中下面的 pill 分支去开浮层，两个动作叠在一起。
+  const closeBtn = e.target.closest ? e.target.closest('.g-close') : null;
+  if (closeBtn) {
+    const pillOfClose = closeBtn.closest ? closeBtn.closest('.group-pill') : null;
+    const cgid = pillOfClose && pillOfClose.dataset.group;
+    if (cgid) {
+      e.stopPropagation();
+      cancelHover();
+      hoverGroup = null;
+      suppressHover = cgid;   // 关掉之后别让悬停把浮层又弹回来
+      send('group:close', cgid);
+      return;
+    }
+  }
   const addBtn = e.target.closest ? e.target.closest('.g-add') : null;
   if (addBtn) {
     const pillOfAdd = addBtn.closest ? addBtn.closest('.group-pill') : null;
@@ -481,8 +511,8 @@ tabsEl.addEventListener('click', function (e) {
 });
 
 tabsEl.addEventListener('mouseover', function (e) {
-  // 手是冲着 pill 上的「＋」去的：别顺手把浮层弹出来盖住标签条。
-  if (e.target.closest && e.target.closest('.g-add')) { cancelHover(); return; }
+  // 手是冲着 pill 上的「＋」/「×」去的：别顺手把浮层弹出来盖住标签条。
+  if (e.target.closest && (e.target.closest('.g-add') || e.target.closest('.g-close'))) { cancelHover(); return; }
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
   if (!pill) return;
   const g = pill.dataset.group;

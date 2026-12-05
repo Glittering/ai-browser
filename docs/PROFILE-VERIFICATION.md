@@ -249,3 +249,5 @@ AI_BROWSER_PORT=9224 node e2e/multiagent_ws.cjs
 
 两套 profile e2e 的输出末尾都有 `==== profile PASS=n FAIL=m ====`（lifecycle 为
 `==== profile-lifecycle ... ====`），退出码非 0 表示有失败 —— 可直接进 CI。
+
+| 组 pill 左侧「×」整组关闭 | 单测 PM-CG-1..4（一次关完 6 页 / 不牵连别组 / 关掉当前页自动切页 / human 与不存在组不动）+ jsdom TB-19d（点 × 发 `group:close`，不开浮层、不关单页）+ 真机：4 页无痕组发 `group:close` → 4 页全关、组条目消失、别的页没动、浮层收起 |

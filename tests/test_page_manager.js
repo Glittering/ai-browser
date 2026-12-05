@@ -1995,6 +1995,74 @@ describe('无痕组（private）', () => {
   });
 });
 
+// 2026-12-05：组 pill 左侧那个 ×（用户要求"像 macOS 关窗口那样整组关掉"）。
+// 关键不是"能关"，而是**一次关干净**：边遍历 Map 边 closeTab 会跳过元素，
+// 一组 8 页只会关掉一半 —— 那比没有这个按钮更糟（人以为关完了，其实还剩几页）。
+describe('整组关闭（closeGroup）', () => {
+  it('PM-CG-1: 一组 6 页一次关完，组也没了', () => {
+    pm.setSessionPool({
+      ensure: () => {},
+      partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null,
+      remove: () => Promise.resolve({}),
+    });
+    const first = pm.newPrivateTab('https://example.com/0');
+    const gid = pm.groupOfTab(first);
+    for (let i = 1; i < 6; i += 1) pm.newTabInGroup(gid, 'https://example.com/' + i);
+    const ids = pm.tabsInGroup(gid).map((t) => t.id);
+    expect(ids.length).toBe(6);
+
+    const r = pm.closeGroup(gid);
+    expect(r.closed).toBe(6);
+    expect(r.tabs.sort((a, b) => a - b)).toEqual(ids.sort((a, b) => a - b));
+    expect(pm.tabsInGroup(gid).length).toBe(0);
+    expect(pm._groups.has(gid), '空组要删掉，不留 0 页的空壳').toBe(false);
+  });
+
+  it('PM-CG-2: 只关这一组，别人的页一页都不许动', () => {
+    pm.setSessionPool({
+      ensure: () => {}, partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null, remove: () => Promise.resolve({}),
+    });
+    const keep = pm.newTab('https://example.com/keep');
+    const p1 = pm.newPrivateTab('https://example.com/p1');
+    const gidA = pm.groupOfTab(p1);
+    const p2 = pm.newPrivateTab('https://example.com/p2');
+    const gidB = pm.groupOfTab(p2);
+
+    pm.closeGroup(gidA);
+    expect(pm.tabs.has(keep), '人的页不能被牵连').toBe(true);
+    expect(pm.tabs.has(p2), '另一组不能被牵连').toBe(true);
+    expect(pm.tabs.has(p1)).toBe(false);
+    expect(pm._groups.has(gidB)).toBe(true);
+  });
+
+  it('PM-CG-3: 关的是当前正在看的那一页 → 自动切到剩下的某一页，不留白屏', () => {
+    pm.setSessionPool({
+      ensure: () => {}, partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null, remove: () => Promise.resolve({}),
+    });
+    const survivor = pm.newTab('https://example.com/survivor');
+    const p = pm.newPrivateTab('https://example.com/p');
+    const gid = pm.groupOfTab(p);
+    pm.setActive(p);
+    expect(pm.activeTab).toBe(p);
+
+    pm.closeGroup(gid);
+    expect(pm.tabs.has(survivor)).toBe(true);
+    expect(pm.activeTab, '关掉当前页后必须换到还有的那一页').toBe(survivor);
+  });
+
+  it('PM-CG-4: human / 空串 / 不存在的组 → 什么都不做（不能误伤人的标签页）', () => {
+    const a = pm.newTab('https://example.com/a');
+    for (const g of ['human', '', null, undefined, 'private:999']) {
+      const r = pm.closeGroup(g);
+      expect(r.closed, String(g)).toBe(0);
+    }
+    expect(pm.tabs.has(a)).toBe(true);
+  });
+});
+
 // 2026-12-04：无痕组里开第二页（用户报「想在无痕组里操作，做不到」）。
 // 关键不是"能再开一页"，而是**必须是同一份身份** —— 换个池就等于换了个人。
 describe('同组开页（newTabInGroup）', () => {
