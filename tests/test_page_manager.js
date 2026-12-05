@@ -649,6 +649,26 @@ describe('页面背板：z 序里活动页紧上方永远是白板，不是另�
     expect(backdrop.bounds.width).toBe(1280);
     expect(backdrop.bounds.height).toBe(800 - config.tabBarHeight);
   });
+
+  it('PM-71 关掉眼前这一页：落位页必须压在背板之上（否则白屏）', () => {
+    const backdrop = withBackdrop();
+    const a = pm.newTab('https://a.example/');
+    const b = pm.newTab('https://b.example/');
+    pm.closeTab(b);
+    const kids = pm.window.contentView.children;
+    expect(kids[kids.length - 1], '关页后最上面必须是落位页，不是背板').toBe(pm.tabs.get(a));
+    expect(kids[kids.length - 2]).toBe(backdrop);
+  });
+
+  it('PM-72 关后台页：不动视野，背板仍在活动页下面', () => {
+    const backdrop = withBackdrop();
+    const a = pm.newTab('https://a.example/');
+    const b = pm.newTab('https://b.example/', { show: false });
+    pm.closeTab(b);
+    const kids = pm.window.contentView.children;
+    expect(kids[kids.length - 1]).toBe(pm.tabs.get(a));
+    expect(kids[kids.length - 2]).toBe(backdrop);
+  });
 });
 
 describe('热路径重绘档位：默认不抽搐，开了才付 hard 的代价', () => {

@@ -6482,6 +6482,10 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         // 而这一抛会把后面的重排、_syncMute 全跳过 —— 结果 activeTab 已经换了，
         // 视图和声音却还停在刚关掉的那一页上。
         this._attachView(nextView);
+        // 置顶只能走 _raiseView（背板→活动页两层一起摆）。这里以前直接改
+        // activeTab、只 attach+layout：没有背板时"摘掉最上面那张"恰好露出落位页，
+        // 有背板后露出来的是背板本身 —— 关页后上一页变白屏（2026-12-05 用户报）。
+        this._raiseView(nextView);
         this._layoutView(nextView);
         // Force repaint
         nextView.webContents.setBackgroundThrottling(false);
