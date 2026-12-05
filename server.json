@@ -14,16 +14,10 @@
       "version": "2.9.4",
       "runtimeHint": "npx",
       "runtimeArguments": [
-        {
-          "type": "positional",
-          "value": "-y"
-        }
+        { "type": "positional", "value": "-y" }
       ],
       "packageArguments": [
-        {
-          "type": "positional",
-          "value": "mcp"
-        }
+        { "type": "positional", "value": "mcp" }
       ],
       "transport": {
         "type": "stdio"
