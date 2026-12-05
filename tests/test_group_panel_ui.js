@@ -23,12 +23,16 @@ function makeHarness() {
     url: 'http://localhost/group_panel.html',
     beforeParse(window) {
       window.require = () => ({ ipcRenderer });
+      // jsdom 没有 rAF（真实 Chromium 一定有）。渲染层用它把"量几何"推到下一帧，
+      // 这里补一个等价的，别为测试环境往产品代码里塞兜底逻辑。
+      window.requestAnimationFrame = (fn) => window.setTimeout(() => fn(Date.now()), 0);
     },
   });
   return { window: dom.window, doc: dom.window.document, sent };
 }
 
 const payload = (mode, items) => ({
+  seq: 7,
   mode,
   cols: mode === 'grid' ? 2 : 1,
   label: 'Claude',
@@ -41,6 +45,30 @@ const items = () => ([
   { id: 2, title: '商品编辑 A', url: 'https://example.com/a', active: false },
   { id: 3, title: '商品编辑 B', url: 'https://example.com/b', active: true },
 ]);
+
+describe('GP-UI 布局契约', () => {
+  it('GPN-14: 渲染完把量到的几何（head/row/content）连同 seq 报回主进程', async () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    await new Promise((r) => setTimeout(r, 10));
+    const m = h.sent.filter((x) => x[0] === 'gp:measure').pop();
+    expect(m, '没有回报测量 → 面板高度只能靠猜').toBeTruthy();
+    expect(m[1].seq).toBe(7);
+    for (const k of ['head_h', 'content_h']) {
+      expect(typeof m[1][k], k).toBe('number');
+      expect(Number.isFinite(m[1][k]), k).toBe(true);
+    }
+  });
+
+  it('GPN-15: 渲染层不再依赖 payload 里的 cols / 格子尺寸（布局归 CSS）', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    const grid = h.doc.querySelector('#grid');
+    // 列数由样式表决定，不许被主进程的值覆盖
+    expect(grid.style.getPropertyValue('--cols')).toBe('');
+    expect(grid.style.gridTemplateColumns).toBe('');
+  });
+});
 
 describe('GP-UI 竖列表', () => {
   it('GPN-1: 一行一页，标题按原文显示（不截断成 30 字）', () => {

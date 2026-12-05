@@ -19,36 +19,28 @@ const HUMAN = 'human';
 const TOP = 36;
 
 const EDGE = 8;            // 与窗口左右边缘的最小留白
-const HEADER_H = 36;       // 标题行（组名 + 页数 + 提示）
-// 面板的 <body> 有一圈 1px 边框（圆角靠它收边）。`box-sizing: border-box` 下
-// 这 2px 是从**面板总高**里扣掉的，而 #body 的内容区只有 height-2。
-// 不把它算进来，每一档高度都会多算 2px —— 最后一行标题被削掉一条
-// （2026-12-05 在 1x/1.25x 实测：内容 648、可用 646）。
-const BODY_BORDER = 2;
-const PAD = 8;             // 面板内边距
-const LIST_ROW_H = 30;     // 竖列表每行高度
-const LIST_W = 320;
-const GRID_COLS = 2;
-// 列宽只是**目标值**（用来定面板宽度）。真正排版时列宽由面板实际宽度摊出来，
-// 缩略图高度再由列宽按比例推 —— 见底下 THUMB_AR_*。
-const GRID_COL_W = 230;
-const GRID_TITLE_H = 20;   // 缩略图下方的标题行
-const GAP = 8;
-// 缩略图宽高比（贴近常见网页视口）。**高度不写死像素**：以前是常量 132，
-// 面板一旦被窗口夹窄，列宽变小而高度不变 → 图被压成竖长条、只看得见中间一条。
-// 现在两端的比例来自这一处：主进程用它算面板高度，渲染层用 payload 里的
-// `thumb_ar` 写进 `aspect-ratio`，谁也抄不到第二份数值。
-const THUMB_AR_W = 16;
-const THUMB_AR_H = 10;
-// 竖向滚动条占掉的宽度。渲染层用 `::-webkit-scrollbar { width: 6px }` 明确指定，
-// 所以它在所有平台都是 6（不随系统滚动条设置变）。**必须固定预留**：不预留的话
-// 列宽就变成"滚不滚动时不一样"，而滚不滚动又取决于内容高度 —— 一个跟自己的
-// 结果互为原因的循环（2026-12-05 实测：算 229、画出来 226，差的正是这 6px）。
-// 配合渲染层的 `scrollbar-gutter: stable`，这块空间始终存在，不再来回跳。
-const SCROLLBAR_W = 6;
-
-// 缩略图按 2 倍像素抓（Retina 上 230 CSS px 的格子需要 460 设备像素才不糊）。
+const PREF_W = 484;        // 宫格的**首选**宽度（两列 226 + 间距/内边距/边框/滚动条槽）
+const LIST_W = 320;        // 竖列表的首选宽度
+const MIN_W = 160;
+const MIN_H = 120;
+// 抓缩略图时的像素宽度：只决定"图多清晰"，不参与任何布局。
 const THUMB_CAPTURE_W = 460;
+
+// ── 为什么这里**没有**格子尺寸常量 ──────────────────────────────────────
+// 2026-12-05 之前，这份文件里藏着整套"第二份布局"：
+//   列宽 230 / 缩略图高 132 / 标题 20 / 内边距 8 / 间距 8 / 边框 2 / 滚动条 6 …
+// 主进程按它算面板多高，渲染层再按 CSS 画一遍，然后靠"扣 2px 边框""预留 6px
+// 滚动条""按整行截断"这些补丁让两边勉强对上。任何一处没对上 —— 高 DPI、
+// Windows 的滚动条、字体行高、或者只是改了某个 CSS 值 —— 就是"缩略图乱了 /
+// 显示不全"，而且只在某些机器上出现（2026-12-05 用户 Windows 反馈）。
+//
+// 第一性原理：**布局只有一个权威，就是浏览器**。CSS 会给出一张图，主进程不需要
+// 猜它长什么样，只需要问它。所以：
+//   · 主进程只管策略：贴在哪、多宽、最高多少；
+//   · 列数 / 格子尺寸 / 行高 / 内容高度，全部由 CSS 决定（渲染层）；
+//   · 渲染完，渲染层把量到的 head/row/content 报回来，主进程据此定最终高度。
+// 这里剩下的常量**只影响第一帧的估算高度**：估错了也只错一帧，下一帧就被测量值
+// 纠正 —— 错误的常量不再能变成布局 bug。这是"让错的值无害"，而不是"要求值必须对"。
 
 /** 这一组里的页面，按标签栏顺序。groupId 省略时按人的标签页处理。 */
 function itemsForGroup(tabs, groupId) {
@@ -84,86 +76,53 @@ function groupMeta(tabs, groupId) {
 }
 
 /**
- * 面板该占的矩形。返回值直接喂给 view.setBounds。
+ * 面板该占的矩形 —— **只**回答"贴在哪、多宽、多高（估算）"。
  *
- * 夹取规则：
- *   - x 先按 pill 左沿对齐，再往回收进窗口（右端 pill 上展开时不能把面板顶出窗外）；
- *   - 高度按内容算，超过可用高度就截断并标记 scrolls（由面板自己滚）。
+ * `width` 是策略（设计选择，按窗口夹取），渲染层用 `auto-fill` 自己决定列数，
+ * 所以宽度差几像素不会压扁任何格子。
+ * `height` 只是**估算**：最终高度等渲染层把量到的内容高度报回来再定（fitHeight）。
+ * 因此 est 传错也只会让第一帧高一点/矮一点，不会造成裁剪或错乱。
  */
 function panelSize(opts) {
   const o = opts || {};
-  const mode = o.mode === 'grid' ? 'grid' : 'list';
-  const count = Math.max(0, Number(o.count) || 0);
   const windowWidth = Math.max(200, Number(o.windowWidth) || 1200);
   const windowHeight = Math.max(200, Number(o.windowHeight) || 800);
   const anchorLeft = Number(o.anchorLeft) || 0;
 
-  const usableW = Math.max(160, windowWidth - EDGE * 2);
-  // 面板宽度：先按目标列宽算；窗口放不下就**减列**（两列 → 一列），再把宽度
-  // 夹进可用区。不夹的话右边缘会顶出窗外，Chromium 会替我们把视图裁掉 ——
-  // 那时渲染层仍然按"整块宽度"排版，裁掉的正是右边那半列（看起来像少了内容）。
-  let cols = mode === 'grid' ? GRID_COLS : 1;
-  let width = mode === 'grid'
-    ? PAD * 2 + GRID_COL_W * cols + GAP * (cols - 1)
-    : LIST_W;
-  if (mode === 'grid') {
-    while (cols > 1 && width > usableW) {
-      cols -= 1;
-      width = PAD * 2 + GRID_COL_W * cols + GAP * (cols - 1);
-    }
-  }
-  width = Math.min(width, usableW);
+  const usableW = Math.max(MIN_W, windowWidth - EDGE * 2);
+  const want = o.mode === 'list' ? LIST_W : PREF_W;
+  const width = Math.min(want, usableW);
 
-  // 列宽与缩略图高度都从**最终宽度**推出来（百分比思路的等价写法）：
-  //   可用内宽 = 面板宽 − 1px 边框 ×2 − 左右内边距
-  //   列宽     = (可用内宽 − 列间距) / 列数
-  //   缩略图高 = 列宽 × 高/宽比
-  // 这样面板被夹窄时格子等比缩小，永远不会被压扁成竖条。
-  const innerW = Math.max(80, width - BODY_BORDER - PAD * 2 - SCROLLBAR_W);
-  const colW = mode === 'grid'
-    ? Math.floor((innerW - GAP * (cols - 1)) / cols)
-    : LIST_W;
-  const thumbH = Math.max(40, Math.round(colW * (THUMB_AR_H / THUMB_AR_W)));
-  const pitch = thumbH + GRID_TITLE_H + GAP;
+  const maxH = Math.max(MIN_H, windowHeight - TOP - EDGE);
+  const est = Number(o.est);
+  const height = Math.min(maxH, Number.isFinite(est) && est > 0 ? est : 200);
 
-  let contentH;
-  if (mode === 'grid') {
-    const rows = Math.max(1, Math.ceil(count / cols));
-    contentH = BODY_BORDER + HEADER_H + PAD * 2 + rows * pitch - GAP;
-  } else {
-    contentH = BODY_BORDER + HEADER_H + PAD * 2 + Math.max(1, count) * LIST_ROW_H;
-  }
-
-  const maxH = Math.max(120, windowHeight - TOP - EDGE);
-  let height = Math.min(contentH, maxH);
-  const scrolls = contentH > maxH;
-
-  // 超高处**按整行截**，不要留半行。
-  // 为什么：10 页一组的宫格是 6 行、需要滚动，直接 min() 会在第 5 行中间切断 ——
-  // 一排缩略图只有上半截，标题留在下面看不见，用起来就是"显示不全 / 错乱"
-  // （2026-12-05 用户报的现象）。截到整行以后，画面每块都是完整的，剩下的靠滚。
-  if (scrolls) {
-    const per = mode === 'grid' ? pitch : LIST_ROW_H;
-    const usable = maxH - HEADER_H - PAD * 2 - BODY_BORDER;
-    const fit = Math.max(1, Math.floor(usable / per));
-    // 宫格的最后一行后面没有 gap，所以减一个 GAP。
-    height = BODY_BORDER + HEADER_H + PAD * 2 + fit * per - (mode === 'grid' ? GAP : 0);
-  }
   const x = Math.max(EDGE, Math.min(Math.round(anchorLeft), windowWidth - width - EDGE));
+  return { x, y: TOP, width, height, max_h: maxH };
+}
 
-  return {
-    x,
-    y: TOP,
-    width,
-    height,
-    cols,
-    // 这一版实际会用的格子尺寸与比例（渲染层/自检都读这里，不再各写一份）。
-    col_w: colW,
-    thumb_h: thumbH,
-    thumb_ar: THUMB_AR_W + ' / ' + THUMB_AR_H,
-    mode,
-    scrolls,
-  };
+/**
+ * 由**量到的**内容高度决定面板高度：内容放得下就用内容高，放不下就用可用高度。
+ *
+ * 就这一行，为什么够了：
+ *   · 不再"按整行截断" —— 那需要知道行步进、内边距、间距，再用它们反推高度，
+ *     而反推公式一定会差一项（2026-12-05 实测：算 569、内容要 577，底部内边距
+ *     漏了 8px，最后一行标题被切掉一条）。补上这一项就还得再管滚动条、再管
+ *     DPR —— 那就是"屎上雕花"。
+ *   · 露出一部分末行是**滚动容器本来的样子**（Chrome 自己的列表也这样），
+ *     配合可见的滚动条与"可滚动"提示，用户不会以为少了页。
+ *
+ * @param {{content_h:number, max_h:number, min_h?:number}} o
+ * @returns {{height:number, scrolls:boolean}}
+ */
+function fitHeight(o) {
+  const o2 = o || {};
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
+  const content = num(o2.content_h, MIN_H);
+  const maxH = Math.max(MIN_H, num(o2.max_h, 10000));
+  const minH = Math.max(0, num(o2.min_h, MIN_H));
+  const height = Math.max(minH, Math.min(content, maxH));
+  return { height, scrolls: content > height + 0.5 };
 }
 
 /**
@@ -197,21 +156,14 @@ module.exports = {
   HUMAN,
   TOP,
   EDGE,
-  HEADER_H,
-  BODY_BORDER,
-  PAD,
-  LIST_ROW_H,
+  PREF_W,
   LIST_W,
-  GRID_COLS,
-  GRID_COL_W,
-  GRID_TITLE_H,
-  GAP,
-  THUMB_AR_W,
-  THUMB_AR_H,
-  SCROLLBAR_W,
+  MIN_W,
+  MIN_H,
   THUMB_CAPTURE_W,
   itemsForGroup,
   groupMeta,
   panelSize,
+  fitHeight,
   resolveAction,
 };

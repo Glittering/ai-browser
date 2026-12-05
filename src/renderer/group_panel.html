@@ -81,18 +81,18 @@
   .cell.new .cap { color: #7f94aa; }
 
   /* ---- 缩略图宫格 ----
-     排版全部相对化：列数走 `--cols`（主进程按窗口宽度算好），缩略图高度走
-     `aspect-ratio: --tw-ar`（由**列宽**决定，列宽又由面板宽度决定）。
-     以前这里是 `height: 132px`：面板一旦被窗口夹窄，列宽变小而高度不变，
-     图就被压成竖长条、只看得见中间一条 —— 那正是"缩略图乱"的一种。
-     像素只留给间距（gap）与标题行高这类**文字度量**，不参与内容缩放。 */
+     这里就是布局的**唯一权威**：列数由 `auto-fill` 按面板宽度自己决定（宽了自动
+     多一列，窄了少一列），格子高度由 `aspect-ratio` 从列宽推出来。
+     主进程不再下发 cols / 格子尺寸 —— 它只告诉面板"多宽"，剩下的浏览器算。
+     以前是 `height: 132px` + 主进程按常量算列宽：面板一被夹窄，列宽变小而高度
+     不变 → 图被压成竖长条（"缩略图乱"），而且两端要一直对齐常量，对不上就出错。 */
   #grid {
     display: grid; gap: 8px;
-    grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
   }
   .cell { cursor: pointer; min-width: 0; }
   .thumb {
-    width: 100%; height: auto; aspect-ratio: var(--tw-ar, 16 / 10);
+    width: 100%; height: auto; aspect-ratio: 16 / 10;
     border-radius: 5px; overflow: hidden;
     background: #17171a; border: 1px solid #34343a; position: relative;
   }
@@ -154,6 +154,50 @@ let current = { items: [], mode: 'list' };
 const thumbStore = new Map();
 
 /**
+ * 把**量到的**内容高度报回主进程：head（标题行，含 <body> 边框）+ content（整块
+ * 内容的总高，含内边距）。主进程只拿它定面板高度 —— 就一个数，没有行高、没有
+ * 行步进、没有"按整行截断"（那种反推公式一定会差一项，见 shared.fitHeight）。
+ *
+ * 为什么是"量"而不是"算"：行高取决于列宽、字体行高、系统 DPI、滚动条——只有
+ * 浏览器知道。主进程按常量算过一版（列宽 230 / 缩略图 132 / 标题 20 / 边框 2 /
+ * 滚动条 6），然后在 Windows / 高缩放下对不上，表现为"缩略图乱、显示不全"。
+ * 现在这份数据是唯一的布局输入，CSS 仍是唯一的布局权威：这份数据只影响面板
+ * **高度**，量错了也不会让格子变形。
+ */
+let measureSeq = 0;
+function measure(seq) {
+  if (!ipcRenderer) return;                 // 当普通网页打开（测试/预览）时没有 IPC
+  const head = document.getElementById('head');
+  const body = document.getElementById('body');
+  if (!head || !body) return;
+  const cs = getComputedStyle(document.body);
+  const border = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  measureSeq = seq;
+  send('gp:measure', {
+    seq: seq,
+    head_h: head.offsetHeight + border,
+    content_h: head.offsetHeight + body.scrollHeight + border,
+  });
+}
+
+function scheduleMeasure(seq) {
+  requestAnimationFrame(function () { measure(seq); syncHint(); });
+}
+
+/** "可滚动"由渲染层自己判断：溢出了才说，免得让人以为少了几页。 */
+function syncHint() {
+  const base = (current && current.mode === 'grid') ? '点击切换页面' : '点击组名看缩略图';
+  const over = bodyEl.scrollHeight > bodyEl.clientHeight + 1;
+  hintEl.textContent = base + (over ? ' · 可滚动' : '');
+}
+
+// 窗口尺寸变了 → 列数/行高可能变了 → 重新量一次（主进程据此重定高度）。
+// 宽度是主进程给的策略值，这里不参与决策，只被动适配。
+window.addEventListener('resize', function () {
+  requestAnimationFrame(function () { measure(measureSeq); syncHint(); });
+});
+
+/**
  * 主进程推来的整份数据。每次打开/刷新都会推一次 —— 面板是无状态渲染，
  * 不自己记"上次是哪个组"，避免和主进程的判断分叉。
  */
@@ -165,8 +209,9 @@ window.__render = function (p) {
   titleEl.title = p.label || '';
   countEl.textContent = String((p.items || []).length) +
     (p.limit ? '/' + p.limit : '');
-  hintEl.textContent = (p.mode === 'grid' ? '点击切换页面' : '点击组名看缩略图')
-    + (p.scrolls ? ' · 可滚动' : '');
+  // 提示文案由渲染层自己判断（溢出了才说"可滚动"）：主进程不知道也不需要知道
+  // 这一屏能放几个 —— 那是布局，布局归 CSS。
+  syncHint();
   bodyEl.innerHTML = '';
 
   const items = p.items || [];
@@ -182,10 +227,7 @@ window.__render = function (p) {
   if (p.mode === 'grid') {
     const grid = document.createElement('div');
     grid.id = 'grid';
-    // 列数与比例都来自主进程（= shared/group_panel.cjs 那一份常量），
-    // 渲染层不写死任何格子尺寸。
-    grid.style.setProperty('--cols', String(p.cols || 2));
-    if (p.thumb_ar) grid.style.setProperty('--tw-ar', p.thumb_ar);
+    // 列数与格子尺寸由 CSS 决定（见 #grid / .thumb）—— 这里什么都不设。
     for (const it of items) {
       const cell = document.createElement('div');
       cell.className = 'cell' + (it.active ? ' active' : '');
@@ -237,6 +279,8 @@ window.__render = function (p) {
   // 正在看的那一页滚进可视区：组里 8 页时，用户打开面板最想确认的就是"我在看哪个"
   const act = bodyEl.querySelector('.active');
   if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
+  // 画完了，把量到的几何报回主进程 —— 面板高度按它定（见 measure）。
+  scheduleMeasure(p.seq);
 };
 
 /** 缩略图是后到的（每张 10–1200ms 不等）。按 tab id 补进去，整份重画没必要。 */

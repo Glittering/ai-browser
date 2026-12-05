@@ -38,126 +38,124 @@ describe('GP 条目：这一组到底有哪几页', () => {
   });
 });
 
-describe('GP 几何：贴在哪、多大、被窗口边缘挡住时怎么夹', () => {
-  it('GP-4 竖列表：宽度固定，高度随页数长；顶边紧贴标签行下沿（不留死区）', () => {
-    const a = GP.panelSize({ mode: 'list', count: 2, anchorLeft: 100, windowWidth: 1200, windowHeight: 800 });
-    const b = GP.panelSize({ mode: 'list', count: 5, anchorLeft: 100, windowWidth: 1200, windowHeight: 800 });
+describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
+  it('GP-4 竖列表：宽度是首选值（放得下就用它），顶边紧贴标签行下沿', () => {
+    const a = GP.panelSize({ mode: 'list', anchorLeft: 100, windowWidth: 1200, windowHeight: 800 });
     expect(a.width).toBe(GP.LIST_W);
     expect(a.y).toBe(GP.TOP);
-    expect(a.y).toBe(36);                       // 不是 74：中间不能隔一条工具栏
-    expect(b.height).toBeGreaterThan(a.height);
-    expect(b.height - a.height).toBe(3 * GP.LIST_ROW_H);
+    expect(a.y).toBe(36);                 // 不是 74：中间不能隔一条工具栏
     expect(a.x).toBe(100);
-    expect(a.scrolls).toBe(false);
+    expect(a.max_h).toBe(800 - GP.TOP - GP.EDGE);
   });
 
-  it('GP-5 宫格：两列，宽度 = 内边距 + 两列 + 间距；高度按行数', () => {
-    const s = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
-    expect(s.cols).toBe(2);
-    expect(s.width).toBe(GP.PAD * 2 + GP.GRID_COL_W * 2 + GP.GAP);
-    const one = GP.panelSize({ mode: 'grid', count: 1, anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
-    const three = GP.panelSize({ mode: 'grid', count: 3, anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
-    expect(three.height).toBeGreaterThan(one.height);   // 3 张 = 两行
+  it('GP-5 宫格：宽度是首选值；高度只是估算，夹在窗口内', () => {
+    const s = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 800, est: 600 });
+    expect(s.width).toBe(GP.PREF_W);
+    expect(s.height).toBe(600);           // 估算值直接采用
+    const huge = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 400, est: 5000 });
+    expect(huge.height).toBe(huge.max_h); // 估算值再大也不许超出窗口
+    const none = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
+    expect(none.height).toBe(200);        // 没有估算（第一次打开）给个保守值
   });
 
   it('GP-6 贴右边的 pill：面板往左收进来，不能顶出窗口', () => {
-    const s = GP.panelSize({ mode: 'list', count: 3, anchorLeft: 1100, windowWidth: 1200, windowHeight: 800 });
+    const s = GP.panelSize({ mode: 'list', anchorLeft: 1100, windowWidth: 1200, windowHeight: 800 });
     expect(s.x).toBe(1200 - GP.LIST_W - GP.EDGE);
     expect(s.x + s.width).toBeLessThanOrEqual(1200 - GP.EDGE);
   });
 
   it('GP-7 负坐标（滚动区里的 pill）夹到左留白', () => {
-    const s = GP.panelSize({ mode: 'list', count: 3, anchorLeft: -40, windowWidth: 1200, windowHeight: 800 });
+    const s = GP.panelSize({ mode: 'list', anchorLeft: -40, windowWidth: 1200, windowHeight: 800 });
     expect(s.x).toBe(GP.EDGE);
   });
 
-  it('GP-8 页数很多时高度截断到窗口内，并标记要滚', () => {
-    const s = GP.panelSize({ mode: 'list', count: 30, anchorLeft: 10, windowWidth: 1200, windowHeight: 400 });
-    expect(s.height).toBeLessThanOrEqual(400 - GP.TOP - GP.EDGE);
-    expect(s.scrolls).toBe(true);
+  it('GP-8 窄窗口：宽度夹进可用区（列数由 CSS 自己决定，主进程不管）', () => {
+    const s = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 300, windowHeight: 800 });
+    expect(s.width).toBe(300 - GP.EDGE * 2);
+    expect(s.width).toBeLessThanOrEqual(GP.PREF_W);
+    expect(s.x + s.width).toBeLessThanOrEqual(300 - GP.EDGE);
   });
 
-  it('GP-9 窄窗口里宽度也不能超过窗口（否则右边一截点了等于没点）', () => {
-    const s = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 300, windowHeight: 800 });
-    expect(s.width).toBeLessThanOrEqual(300 - GP.EDGE * 2);
+  it('GP-9 面板矩形只由 anchor / 窗口 / 估算决定，与页数无关', () => {
+    const two = GP.panelSize({ mode: 'grid', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, est: 300 });
+    // 以前这里传 count 并按"几行"算高度 —— 那正是第二份布局。现在页数进不来。
+    const many = GP.panelSize({ mode: 'grid', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, count: 40, est: 300 });
+    expect(many).toEqual(two);
   });
-  it('GP-13 窄窗口放不下两列 → 退回**一列**（格子不被压扁成竖条）', () => {
-    const s = GP.panelSize({ mode: 'grid', count: 6, anchorLeft: 0, windowWidth: 420, windowHeight: 800 });
-    expect(s.cols).toBe(1);
-    expect(s.width).toBe(GP.PAD * 2 + GP.GRID_COL_W);
-    expect(s.width).toBeLessThanOrEqual(420 - GP.EDGE * 2);
-    // 432（两列 + 留白）刚好放得下；419 放不下 → 一列
-    const ok = GP.panelSize({ mode: 'grid', count: 6, anchorLeft: 0, windowWidth: 500, windowHeight: 800 });
-    expect(ok.cols).toBe(2);
+});
+
+describe('fitHeight：高度只由"量到的内容高"决定', () => {
+  const m = (o) => GP.fitHeight(o);
+
+  it('GF-1 内容放得下 → 高度就是内容高，不滚', () => {
+    const r = m({ content_h: 553, max_h: 716 });
+    expect(r.height).toBe(553);
+    expect(r.scrolls).toBe(false);
   });
 
-  it('GP-14 高度把 <body> 的 2px 边框算进去（否则每档削掉最后一行一条）', () => {
-    const oneRow = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
-    expect(oneRow.scrolls).toBe(false);
-    // 缩略图高度不再是个常量：由**实际列宽**按比例推（见 GP-16/17）
-    expect(oneRow.thumb_h).toBe(Math.round(oneRow.col_w * (GP.THUMB_AR_H / GP.THUMB_AR_W)));
-    expect(oneRow.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + (oneRow.thumb_h + GP.GRID_TITLE_H));
-    // 列表同理：n 行 = 2px 边框 + 标题 + 上下内边距 + n 行
-    const list = GP.panelSize({ mode: 'list', count: 3, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
-    expect(list.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + 3 * GP.LIST_ROW_H);
+  it('GF-2 放不下 → 撑到可用高度并标记要滚（末行露出一部分，这是滚动本来的样子）', () => {
+    const r = m({ content_h: 2000, max_h: 716 });
+    expect(r.height).toBe(716);
+    expect(r.scrolls).toBe(true);
   });
 
-  it('GP-15 截断后的高度放得下**正好整数行**：可用区减掉边框与内边距，再整除', () => {
-    const maxH = 684;
-    const s = GP.panelSize({ mode: 'grid', count: 11, anchorLeft: 0, windowWidth: 1200, windowHeight: maxH + GP.TOP + GP.EDGE });
-    expect(s.scrolls).toBe(true);
-    const pitch = s.thumb_h + GP.GRID_TITLE_H + GP.GAP;
-    const bodyArea = s.height - GP.BODY_BORDER - GP.HEADER_H;
-    const rows = (bodyArea - GP.PAD * 2 + GP.GAP) / pitch;
-    expect(Number.isInteger(rows), '必须是整数行，不能留半行').toBe(true);
-    expect(rows).toBeGreaterThanOrEqual(1);
-  });
-
-  it('GP-16 缩略图高度由列宽推：面板被夹窄 → 格子等比缩小，而不是压扁', () => {
-    const wide = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
-    // 窗口 200：放不下一列目标宽 → 面板被夹到 184，列宽 166（= 184 − 2px 边框 − 16 内边距）
-    const narrow = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 200, windowHeight: 2000 });
-    const ratio = GP.THUMB_AR_H / GP.THUMB_AR_W;
-    for (const s of [wide, narrow]) {
-      expect(s.thumb_h).toBe(Math.round(s.col_w * ratio));
-      // 比例必须贴着 16:10：差 1px 是取整，差多了就是"竖长条"
-      expect(Math.abs(s.thumb_h / s.col_w - ratio)).toBeLessThan(0.01);
+  it('GF-3 量到的高度是垃圾（0 / NaN / 负 / 缺失）→ 兜底，不返回 NaN', () => {
+    for (const bad of [{ content_h: NaN, max_h: 700 }, { content_h: -5, max_h: 0 }, {}]) {
+      const r = m(bad);
+      expect(Number.isFinite(r.height), JSON.stringify(bad)).toBe(true);
+      expect(r.height).toBeGreaterThan(0);
     }
-    // 面板夹窄时格子确实更窄，高度跟着缩（而不是原来的 132 硬撑着）
-    expect(narrow.col_w).toBeLessThan(wide.col_w);
-    expect(narrow.thumb_h).toBeLessThan(wide.thumb_h);
-    // 列宽 + 边框 + 左右内边距 + 滚动条槽 = 面板宽度（一列时没有列间距）
-    expect(narrow.col_w + GP.PAD * 2 + GP.BODY_BORDER + GP.SCROLLBAR_W).toBe(narrow.width);
   });
 
-  it('GP-17 列宽的来源是**最终宽度**：夹窄后不再按目标 230 算', () => {
-    // windowWidth 300 → 可用 284；一列目标 246 放得下 → 宽度 246（不是硬夹到 284）
-    const s = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 300, windowHeight: 2000 });
-    expect(s.width).toBe(GP.PAD * 2 + GP.GRID_COL_W);
-    expect(s.col_w).toBe(s.width - GP.BODY_BORDER - GP.PAD * 2 - GP.SCROLLBAR_W);
-    // 窗口再窄到 200：宽度被夹到 184，列宽跟着变成 166，比例不变
-    const tiny = GP.panelSize({ mode: 'grid', count: 4, anchorLeft: 0, windowWidth: 200, windowHeight: 2000 });
-    expect(tiny.width).toBe(200 - GP.EDGE * 2);
-    expect(tiny.col_w).toBe(tiny.width - GP.BODY_BORDER - GP.PAD * 2 - GP.SCROLLBAR_W);
-    expect(Math.abs(tiny.thumb_h / tiny.col_w - GP.THUMB_AR_H / GP.THUMB_AR_W)).toBeLessThan(0.01);
+  it('GF-4 不变式：高度永远在 [窗口可用高, 内容高] 之间（放得下时正好等于内容高）', () => {
+    for (const content of [40, 100, 553, 716, 2000]) {
+      const r = m({ content_h: content, max_h: 716 });
+      expect(r.height).toBeLessThanOrEqual(Math.max(content, 716));
+      expect(r.height).toBeLessThanOrEqual(716);
+      if (content <= 716) {
+        // 面板有个最小高度（MIN_H），比它还小的内容按 MIN_H 开
+        expect(r.height, `content ${content}`).toBe(Math.max(GP.MIN_H, content));
+        expect(r.scrolls).toBe(false);
+      }
+    }
   });
 
-  it('GP-18b 滚动条槽固定预留：滚与不滚，列宽必须一样', () => {
-    const tall = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
-    const many = GP.panelSize({ mode: 'grid', count: 40, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
-    expect(tall.scrolls, '2 页不该滚').toBe(false);
-    expect(many.scrolls, '40 页该滚').toBe(true);
-    expect(many.col_w, '滚动条不能把列宽挤窄 —— 那会让整块格子抖一下').toBe(tall.col_w);
+  it('GF-5 只吃 content_h 与 max_h：多给的字段（row_h 等）一律不影响结果', () => {
+    const a = m({ content_h: 800, max_h: 716 });
+    const b = m({ content_h: 800, max_h: 716, row_h: 169, head_h: 38, rows: 3 });
+    expect(b).toEqual(a);
+  });
+});
+
+describe('GP 单一权威：布局常量只许存在于 CSS', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const shared = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'group_panel.cjs'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'group_panel.html'), 'utf8');
+
+  it('GS-1 shared 不再导出任何格子/行高/边框常量（第二份布局的入口）', () => {
+    for (const k of ['GRID_COLS', 'GRID_COL_W', 'GRID_THUMB_H', 'GRID_TITLE_H', 'GAP', 'PAD',
+      'HEADER_H', 'BODY_BORDER', 'SCROLLBAR_W', 'THUMB_AR_W', 'THUMB_AR_H', 'LIST_ROW_H']) {
+      expect(GP[k], k + ' 又回到了 shared —— 布局会重新变成两份').toBeUndefined();
+    }
   });
 
-  it('GP-18 渲染层不写死格子尺寸：高度走 aspect-ratio，列数走 --cols', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'group_panel.html'), 'utf8');
-    // 这一条钉的是"别再有人把 132px 抄回来"：两侧只共享 shared 里的比例常量
-    expect(html).toContain('aspect-ratio: var(--tw-ar');
-    expect(html).toContain('repeat(var(--cols');
-    expect(html, '缩略图高度不许再写死像素').not.toMatch(/\.thumb\s*\{[^}]*height:\s*1[0-9][0-9]px/);
+  it('GS-2 列数由 CSS 决定（auto-fill），不是主进程传下来的', () => {
+    expect(html).toContain("repeat(auto-fill, minmax(");
+    expect(html, '不许再按主进程的 --cols 排').not.toContain('repeat(var(--cols');
+  });
+
+  it('GS-3 缩略图高度只由 aspect-ratio 决定，不许写死像素', () => {
+    expect(html).toContain('aspect-ratio: 16 / 10');
+    expect(html).not.toMatch(/\.thumb\s*\{[^}]*height:\s*1[0-9][0-9]px/);
+  });
+
+  it('GS-4 渲染层会把量到的几何报回主进程（gp:measure）', () => {
+    expect(html).toContain("'gp:measure'");
+    expect(html).toContain('head_h:');
+    expect(html).toContain('content_h:');
+    // 行高/行步进不在测量范围里：那属于"按整行截断"那套反推，已经删掉了
+    expect(html).not.toContain('row_h:');
   });
 });
 

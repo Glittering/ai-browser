@@ -46,18 +46,14 @@ export function createGroupPanel(deps) {
   let hideTimer = null;
   let thumbToken = 0;
   let lastPayload = null;   // 视图还在加载时 push 会落空，加载完补一次
-  let lastScrolls = false;  // 这一屏放不下（要滚动）—— 面板上要明说，别让人以为少了页
-  // 最近一次算出来的列数。payload 里的 cols **必须**用它：窄窗口会退回一列，
-  // 写死 GRID_COLS 的话渲染层仍按两列摆，格子被压扁（2026-12-05 修）。
-  let lastCols = groupPanel.GRID_COLS;
-  // 这一版**实际**用的格子尺寸与比例。渲染层照它画（`--tw-ar`），自检拿它跟
-  // 真实渲染出来的几何对比 —— 两端一旦分叉就会以 `geom-mismatch` 报出来，
-  // 而不是等用户说"缩略图乱了"。
-  let lastGeom = {
-    col_w: groupPanel.GRID_COL_W,
-    thumb_h: Math.round(groupPanel.GRID_COL_W * (groupPanel.THUMB_AR_H / groupPanel.THUMB_AR_W)),
-    thumb_ar: groupPanel.THUMB_AR_W + ' / ' + groupPanel.THUMB_AR_H,
-  };
+  let lastScrolls = false;  // 这一屏放不下（要滚）—— 由测量结果决定，不是算的
+  // 渲染层报回来的**真实**几何（head/row/content，单位 CSS px）与据此定下的高度。
+  // 这是主进程对布局唯一的信息来源：它不再自己算格子、行高、滚动条。
+  let lastMeasure = null;
+  let lastFit = null;
+  // 每次 push 递增，渲量测量回执带上它 —— 旧载荷的测量（比如刚换了组）不能拿来
+  // 决定新面板的高度。
+  let pushSeq = 0;
   // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
   // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
   const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null, reuses: 0 };
@@ -77,15 +73,6 @@ export function createGroupPanel(deps) {
     const pm = getPageManager();
     if (!pm || typeof pm.groupMeta !== 'function') return false;
     try { return (pm.groupMeta(groupId) || {}).kind === 'private'; } catch (_) { return false; }
-  }
-
-  /**
-   * 几何要用几个"格"来算：页面数 **+1**（那一格是「+」）。
-   * 少了这个 +1，浮层按"只有页面"的高度开出来，最后那行「+」被自己的边界裁掉 ——
-   * 人看到的是"这一组没有加页的入口"（2026-12-04 实测：320×82 只放得下一行）。
-   */
-  function geomCount(items) {
-    return items.length + (canAddIn(group) ? 1 : 0);
   }
 
   function windowUsable() {
@@ -144,14 +131,12 @@ export function createGroupPanel(deps) {
     // 能不能在这一组里再加一页：只给无痕组开。agent 的组归它自己管（人的页跑进去
     // 会打乱它的页数与清理），人的组本来就能随便开。
     return {
+      // 布局参数一个都不下发：列数、格子尺寸、行高全由 CSS 决定；"可滚动"
+      // 提示由渲染层按自己的溢出情况写。这里只给数据（哪几页、什么标题、哪张图）。
+      seq: ++pushSeq,
       mode,
-      cols: mode === 'grid' ? lastCols : 1,
-      // 比例交给渲染层写进 aspect-ratio（唯一来源在 shared/group_panel.cjs）。
-      thumb_ar: lastGeom.thumb_ar,
       group,
       can_add: canAddIn(group),
-      // 放不下时给一句提示：不然人看到"只有 8 格"会以为另外几页丢了。
-      scrolls: lastScrolls,
       label: meta.label,
       color: meta.color,
       limit: meta.limit,
@@ -240,21 +225,34 @@ export function createGroupPanel(deps) {
   }
 
   /**
-   * 按 size 摆面板，并记下这一版真实用的列数/格子尺寸。
+   * 渲染层报回的内容高度 → 定最终高度。
    *
-   * @returns {boolean} 列数或列宽变了 —— 变了就**必须重推 payload**：窗口一被
-   *   拖窄，主进程已按一列摆好，渲染层却还按两列排版，格子就被压扁（那正是
-   *   "缩略图乱"的一种）。以前这条路径（结构签名没变、只重摆）不推 payload，
-   *   于是只有关掉重开面板才能恢复。
+   * 这是整套几何唯一的收敛点：面板先在"估算高度"上画出来（可能高一帧矮一帧，
+   * 没人看得见），渲染完把 content_h 报回来，这里夹进窗口、setBounds 一次；
+   * 之后再测量得到同样的数（差 <1px 就不再 setBounds），不会来回抖。
+   *
+   * @param {{seq:number, head_h:number, content_h:number}} m
+   * @returns {{height:number, scrolls:boolean}|null}
    */
-  function applySize(size) {
-    const colsBefore = lastCols;
-    const colWBefore = lastGeom.col_w;
-    place(size);
-    lastScrolls = size.scrolls === true;
-    lastCols = size.cols || groupPanel.GRID_COLS;
-    lastGeom = { col_w: size.col_w, thumb_h: size.thumb_h, thumb_ar: size.thumb_ar };
-    return lastCols !== colsBefore || lastGeom.col_w !== colWBefore;
+  function applyMeasure(m) {
+    if (!visible || !view || !m) return null;
+    if (Number(m.seq) !== pushSeq) return null;   // 旧载荷的量测，丢掉
+    const win = windowUsable();
+    if (!win) return null;
+    let bounds = null;
+    try { bounds = view.getBounds(); } catch { return null; }
+    const content = win.getContentBounds();
+    const fit = groupPanel.fitHeight({
+      content_h: m.content_h,
+      max_h: content.height - groupPanel.TOP - groupPanel.EDGE,
+    });
+    lastMeasure = m;
+    lastFit = fit;
+    lastScrolls = fit.scrolls === true;
+    if (Math.abs(bounds.height - fit.height) >= 1) {
+      place({ x: bounds.x, y: bounds.y, width: bounds.width, height: fit.height });
+    }
+    return fit;
   }
 
   /** 打开（或按 resolveAction 的结论收起/忽略）。返回最终是否可见。 */
@@ -283,14 +281,13 @@ export function createGroupPanel(deps) {
     if (!v) return false;
 
     const bounds = win.getContentBounds();
-    const size = groupPanel.panelSize({
+    place(groupPanel.panelSize({
       mode,
-      count: geomCount(items),
       anchorLeft,
       windowWidth: bounds.width,
       windowHeight: bounds.height,
-    });
-    applySize(size);
+      est: lastFit && lastFit.height,
+    }));
     setShown(true);
     visible = true;
     cancelHide();
@@ -343,32 +340,23 @@ export function createGroupPanel(deps) {
     if (!win || !pm) { hide(); return; }
     const items = groupPanel.itemsForGroup(pm.listTabs(), group);
     if (!items.length) { hide(); return; }
+    // 每轮都重摆一次：位置/宽度可能因为窗口变化而不同（宽度是策略，不是布局），
+    // 顺手 raise 一下（有页面被 setActive 提上来时会盖住面板）。高度仍用上次
+    // 拟合结果，渲染层测量后会自己纠正。
+    const bounds = win.getContentBounds();
+    place(groupPanel.panelSize({
+      mode,
+      anchorLeft,
+      windowWidth: bounds.width,
+      windowHeight: bounds.height,
+      est: lastFit && lastFit.height,
+    }));
     const next = signatureOf(items);
     if (next !== sig) {
       sig = next;
-      const bounds = win.getContentBounds();
-      const size = groupPanel.panelSize({
-        mode,
-        count: geomCount(items),
-        anchorLeft,
-        windowWidth: bounds.width,
-        windowHeight: bounds.height,
-      });
-      applySize(size);
       push(items);
       const key = mode + '|' + items.map((i) => i.id).join(',');
       if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
-    } else {
-      const bounds = win.getContentBounds();
-      const size = groupPanel.panelSize({
-        mode,
-        count: geomCount(items),
-        anchorLeft,
-        windowWidth: bounds.width,
-        windowHeight: bounds.height,
-      });
-      // 结构没变、只是重摆：列数/列宽变了要补推一次（否则渲染层还按旧列数排）。
-      if (applySize(size) && mode === 'grid') push(items);
     }
   }
 
@@ -422,8 +410,12 @@ export function createGroupPanel(deps) {
         outOfView: cells.filter(c=>c.bottom > br.height+1).length,
         cellW: cells.length ? Math.round(cells[0].w) : 0,
         cellH: cells.length ? Math.round(cells[0].h) : 0,
-        // 缩略图框本身的宽高：这一块的**比例**必须等于 payload 里的 thumb_ar，
-        // 宽必须等于主进程算出来的列宽 —— 两者分叉就是"格子被压扁/裁掉"。
+        cellMinW: cells.length ? Math.round(Math.min.apply(null, cells.map(c=>c.w))) : 0,
+        cellMaxW: cells.length ? Math.round(Math.max.apply(null, cells.map(c=>c.w))) : 0,
+        cellMinH: cells.length ? Math.round(Math.min.apply(null, cells.map(c=>c.h))) : 0,
+        cellMaxH: cells.length ? Math.round(Math.max.apply(null, cells.map(c=>c.h))) : 0,
+        // 缩略图框本身的宽高：宽度必须等于格子宽度（铺满），比例由 CSS 的
+        // aspect-ratio 决定 —— 只要这两条成立，图就不可能被拉伸或裁切。
         thumbW: (function(){var t=document.querySelector('.cell .thumb');return t?Math.round(t.getBoundingClientRect().width):0;})(),
         thumbH: (function(){var t=document.querySelector('.cell .thumb');return t?Math.round(t.getBoundingClientRect().height):0;})(),
         twAr: grid ? getComputedStyle(grid).getPropertyValue('--tw-ar').trim() : '',
@@ -435,17 +427,20 @@ export function createGroupPanel(deps) {
     }
     const d = dom.value;
     const problems = [];
-    // 半行：顶边进来了、底边越界 —— 就是"显示不全/错乱"的样子
-    if (d.halfRow > 0) problems.push('half-row-clipped');
+    // 末行露出一部分：滚动容器本来就这样（内容放得下却还越界才是问题，见下一条）。
+    if (d.halfRow > 0 && lastScrolls !== true) problems.push('half-row-clipped');
     if (lastScrolls !== true && d.outOfView > 0) problems.push('overflow-without-scroll');
-    if (mode === 'grid' && d.cellW > 0 && d.cellW < 180) problems.push('cells-too-narrow');
-    // 主进程按常量算、渲染层按 CSS 排：两者必须落在同一组数上。差 2px 是取整/边框
-    // 的正常余量，再多就是"哪一端用了旧常量"。
-    if (mode === 'grid' && d.thumbW > 0) {
-      if (Math.abs(d.thumbW - lastGeom.col_w) > 2) problems.push('geom-mismatch');
-      const want = groupPanel.THUMB_AR_H / groupPanel.THUMB_AR_W;
-      const got = d.thumbH / d.thumbW;
-      if (Math.abs(got - want) > 0.03) problems.push('thumb-ratio-off');
+    // 主进程定的高度必须已经落到实际视图上（测量→setBounds 没生效就是这里）
+    if (lastFit && Math.abs((bounds ? bounds.height : 0) - lastFit.height) > 1) {
+      problems.push('height-not-applied');
+    }
+    if (mode === 'grid' && d.cellW > 0) {
+      // 所有格子必须一样大。不一样说明列宽被压扁/换行了 —— "缩略图乱"最直接的样子。
+      if (d.cellMinW && d.cellMaxW - d.cellMinW > 1) problems.push('cells-not-uniform');
+      if (d.cellH && d.cellMaxH - d.cellMinH > 1) problems.push('cells-not-uniform');
+      // 缩略图必须铺满格子（width:100%）：没铺满 = 图被拉伸或按原尺寸画
+      if (d.thumbW > 0 && Math.abs(d.thumbW - d.cellW) > 1) problems.push('thumb-not-filled');
+      if (d.cellW < 140) problems.push('cells-too-narrow');
     }
     if (mode === 'grid' && thumbStats.requested > 0 && d.imgs + 0 < d.cells - (canAddIn(group) ? 1 : 0) - thumbStats.failed) {
       problems.push('thumbs-missing');
@@ -456,8 +451,9 @@ export function createGroupPanel(deps) {
       electron: process.versions && process.versions.electron,
       bounds, mode, group, group_label: null,
       dom: d,
-      // 主进程这一版**以为**的几何：跟 dom 里量到的一比就能看出谁在用过时值。
-      expect: { cols: lastCols, col_w: lastGeom.col_w, thumb_h: lastGeom.thumb_h, thumb_ar: lastGeom.thumb_ar, scrolls: lastScrolls },
+      // 渲染层报回来的量测 + 据此拟合的高度：出问题时先看这两项
+      measured: lastMeasure,
+      fit: lastFit,
       thumbs: { ...thumbStats },
       problems,
     };
@@ -480,6 +476,7 @@ export function createGroupPanel(deps) {
     refresh,
     inspect,
     check,
+    applyMeasure,
     scheduleHide,
     cancelHide,
     destroy,
@@ -487,7 +484,11 @@ export function createGroupPanel(deps) {
     state: () => {
       let bounds = null;
       try { bounds = view && view.getBounds ? view.getBounds() : null; } catch { bounds = null; }
-      return { open: visible ? group : null, mode: visible ? mode : 'list', bounds, thumbs: { ...thumbStats } };
+      return {
+        open: visible ? group : null, mode: visible ? mode : 'list', bounds,
+        measured: lastMeasure, fit: lastFit, scrolls: lastScrolls,
+        thumbs: { ...thumbStats },
+      };
     },
   };
 }

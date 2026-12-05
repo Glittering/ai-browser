@@ -982,6 +982,15 @@ function createWindow() {
     refreshTabBar();
   });
 
+  // 浮层渲染层量完自己的几何报回来（head / row / content），主进程据此定面板高度。
+  // 为什么需要这条：布局权威是浏览器（CSS），主进程按常量算必然会在某些机器上对
+  // 不上（DPI / 滚动条 / 字体行高）。报回来的数只用来定高度，格子尺寸仍是 CSS 说了算。
+  ipcMain.on('gp:measure', (_e, m) => {
+    try { if (groupPanel) groupPanel.applyMeasure(m); } catch (e) {
+      console.error('[index] gp:measure failed:', (e && e.message) || e);
+    }
+  });
+
   // 错误横幅上的「×」：连关闭动作也走 IPC —— 横幅是独立视图，
   // 它没有别的通道能告诉主进程"把我收起来"。
   // setImmediate：不要在渲染进程自己派发的事件里销毁它所属的 frame（先让这条
