@@ -81,6 +81,35 @@ describe('GP 几何：贴在哪、多大、被窗口边缘挡住时怎么夹', (
     const s = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 300, windowHeight: 800 });
     expect(s.width).toBeLessThanOrEqual(300 - GP.EDGE * 2);
   });
+  it('GP-13 窄窗口放不下两列 → 退回**一列**（格子不被压扁成竖条）', () => {
+    const s = GP.panelSize({ mode: 'grid', count: 6, anchorLeft: 0, windowWidth: 420, windowHeight: 800 });
+    expect(s.cols).toBe(1);
+    expect(s.width).toBe(GP.PAD * 2 + GP.GRID_COL_W);
+    expect(s.width).toBeLessThanOrEqual(420 - GP.EDGE * 2);
+    // 432（两列 + 留白）刚好放得下；419 放不下 → 一列
+    const ok = GP.panelSize({ mode: 'grid', count: 6, anchorLeft: 0, windowWidth: 500, windowHeight: 800 });
+    expect(ok.cols).toBe(2);
+  });
+
+  it('GP-14 高度把 <body> 的 2px 边框算进去（否则每档削掉最后一行一条）', () => {
+    const oneRow = GP.panelSize({ mode: 'grid', count: 2, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
+    expect(oneRow.scrolls).toBe(false);
+    expect(oneRow.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + (GP.GRID_THUMB_H + GP.GRID_TITLE_H));
+    // 列表同理：n 行 = 2px 边框 + 标题 + 上下内边距 + n 行
+    const list = GP.panelSize({ mode: 'list', count: 3, anchorLeft: 0, windowWidth: 1200, windowHeight: 2000 });
+    expect(list.height).toBe(GP.BODY_BORDER + GP.HEADER_H + GP.PAD * 2 + 3 * GP.LIST_ROW_H);
+  });
+
+  it('GP-15 截断后的高度放得下**正好整数行**：可用区减掉边框与内边距，再整除', () => {
+    const maxH = 684;
+    const s = GP.panelSize({ mode: 'grid', count: 11, anchorLeft: 0, windowWidth: 1200, windowHeight: maxH + GP.TOP + GP.EDGE });
+    expect(s.scrolls).toBe(true);
+    const pitch = GP.GRID_THUMB_H + GP.GRID_TITLE_H + GP.GAP;
+    const bodyArea = s.height - GP.BODY_BORDER - GP.HEADER_H;
+    const rows = (bodyArea - GP.PAD * 2 + GP.GAP) / pitch;
+    expect(Number.isInteger(rows), '必须是整数行，不能留半行').toBe(true);
+    expect(rows).toBeGreaterThanOrEqual(1);
+  });
 });
 
 describe('GP 开关决策：鼠标来回来去移动时到底该干什么', () => {

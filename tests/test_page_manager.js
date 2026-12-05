@@ -2088,6 +2088,19 @@ describe('整组关闭的落位（与关单页同一套判据）', () => {
     expect(pm.activeTab).toBe(h);
   });
 
+  it('PM-CG-8 整组关掉、人这边没有页、还有别的组 → 补人页，不进另一个组', () => {
+    const gidA = mkAgent('s-cg8a');
+    const pA = pm.newTab('https://a.example/', { group: gidA });
+    const gidB = mkAgent('s-cg8b');
+    const pB = pm.newTab('https://b.example/', { show: false, group: gidB });
+    pm.setActive(pA);
+
+    pm.closeGroup(gidA);
+    expect(pm.tabs.has(pB), '另一个组不能被牵连').toBe(true);
+    expect(pm.activeTab, '不许跳到另一个组').not.toBe(pB);
+    expect(pm.groupOfTab(pm.activeTab)).toBe('human');
+  });
+
   it('PM-CG-7 人在看别的页时关掉一个后台组 → 视野不许被拽走', () => {
     const gid = mkAgent('s-cg7');
     const mine = pm.newTab('https://mine.example/');
@@ -2166,6 +2179,19 @@ describe('关掉一页之后看哪一页（落位）', () => {
     const only = pm.newTab('https://only.example/');
     pm.closeTab(only);
     expect(spy).toHaveBeenCalledWith('https://home.example/');
+  });
+
+  it('PM-CL-8 人这边关光了、别的组还有页 → 补一页人的，不许进别的组', () => {
+    const gid = mkAgent('s-cl8');
+    const mine = pm.newTab('https://mine.example/');
+    const p = pm.newTab('https://p.example/', { show: false, group: gid });
+    pm.setActive(mine);
+
+    pm.closeTab(mine);
+    expect(pm.tabs.has(p), '别的组的页不许被牵连').toBe(true);
+    expect(pm.activeTab, '必须落在新补的人页上，不是 agent 的页').not.toBe(p);
+    expect(pm.groupOfTab(pm.activeTab)).toBe('human');
+    expect(pm.tabs.get(pm.activeTab) && pm.tabs.get(pm.activeTab).webContents).toBeTruthy();
   });
 
   it('PM-CL-7 退出流程里不许补页（close() 之后关页一律不动）', () => {

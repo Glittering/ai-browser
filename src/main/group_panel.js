@@ -47,6 +47,9 @@ export function createGroupPanel(deps) {
   let thumbToken = 0;
   let lastPayload = null;   // 视图还在加载时 push 会落空，加载完补一次
   let lastScrolls = false;  // 这一屏放不下（要滚动）—— 面板上要明说，别让人以为少了页
+  // 最近一次算出来的列数。payload 里的 cols **必须**用它：窄窗口会退回一列，
+  // 写死 GRID_COLS 的话渲染层仍按两列摆，格子被压扁（2026-12-05 修）。
+  let lastCols = groupPanel.GRID_COLS;
   // 缩略图这一路的计数：宫格里只有"加载中 / 图"两种外部现象，抓不到时分不清
   // 是"这一页没画过"还是"这条路坏了"。这些数字经 ui.panel_debug 暴露出来。
   const thumbStats = { requested: 0, got: 0, pushed: 0, failed: 0, last_error: null, reuses: 0 };
@@ -134,7 +137,7 @@ export function createGroupPanel(deps) {
     // 会打乱它的页数与清理），人的组本来就能随便开。
     return {
       mode,
-      cols: mode === 'grid' ? groupPanel.GRID_COLS : 1,
+      cols: mode === 'grid' ? lastCols : 1,
       group,
       can_add: canAddIn(group),
       // 放不下时给一句提示：不然人看到"只有 8 格"会以为另外几页丢了。
@@ -261,6 +264,7 @@ export function createGroupPanel(deps) {
     });
     place(size);
     lastScrolls = size.scrolls === true;
+    lastCols = size.cols || groupPanel.GRID_COLS;
     setShown(true);
     visible = true;
     cancelHide();
@@ -326,6 +330,7 @@ export function createGroupPanel(deps) {
       });
       place(size);
       lastScrolls = size.scrolls === true;
+      lastCols = size.cols || groupPanel.GRID_COLS;
       push(items);
       const key = mode + '|' + items.map((i) => i.id).join(',');
       if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
@@ -358,6 +363,66 @@ export function createGroupPanel(deps) {
    * 推成功、界面却没变"的裂缝，从外面只能看到结果，看不到 `body` 里到底有几个
    * `.cell`、`__thumb` 有没有找到它。宁可开一个只读的探针，也别靠猜。
    */
+  /**
+   * 自检：这一块面板**实际画出来的**样子有没有毛病。
+   *
+   * 存在的理由：主进程按常量算几何，渲染层按 CSS 排版 —— 两边的字体、滚动条、
+   * 边框、缩放只要有一处不同，就会出现"最后一行被削掉一条""格子里只剩半个缩略图"
+   * 这类只在某些机器上出现的问题（2026-12-05 用户在 Windows 上反馈）。靠人描述
+   * 很难定位，所以在渲染进程里把真实几何量出来，连平台/DPR 一起回执。
+   *
+   * @returns {Promise<object>} { ok, platform, dpr, bounds, dom, thumbs, problems }
+   */
+  async function check() {
+    let bounds = null;
+    try { bounds = view && view.getBounds ? view.getBounds() : null; } catch { bounds = null; }
+    if (!visible) return { ok: false, error: 'panel not visible', platform: process.platform };
+    const js = `(()=>{
+      const bodyEl=document.getElementById('body'), head=document.getElementById('head'), grid=document.getElementById('grid');
+      if(!bodyEl||!head) return null;
+      const br=bodyEl.getBoundingClientRect();
+      const cells=[...document.querySelectorAll('.cell')].map(c=>{const r=c.getBoundingClientRect();
+        return {top:r.top-br.top, bottom:r.bottom-br.top, left:r.left-br.left, w:r.width, h:r.height,
+                img:!!c.querySelector('img'), ph:!!c.querySelector('.ph')};});
+      return {
+        dpr: window.devicePixelRatio,
+        innerW: window.innerWidth, innerH: window.innerHeight,
+        headH: head.getBoundingClientRect().height,
+        bodyClientH: bodyEl.clientHeight, bodyScrollH: bodyEl.scrollHeight,
+        bodyClientW: bodyEl.clientWidth, bodyScrollW: bodyEl.scrollWidth,
+        cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').length : 1,
+        cells: cells.length,
+        imgs: cells.filter(c=>c.img).length,
+        halfRow: cells.filter(c=>c.top < br.height-1 && c.bottom > br.height+1).length,
+        outOfView: cells.filter(c=>c.bottom > br.height+1).length,
+        cellW: cells.length ? Math.round(cells[0].w) : 0,
+        cellH: cells.length ? Math.round(cells[0].h) : 0,
+      };
+    })()`;
+    const dom = await inspect(js);
+    if (!dom || dom.ok !== true || !dom.value) {
+      return { ok: false, error: 'panel dom not readable', platform: process.platform, bounds, thumbs: { ...thumbStats } };
+    }
+    const d = dom.value;
+    const problems = [];
+    // 半行：顶边进来了、底边越界 —— 就是"显示不全/错乱"的样子
+    if (d.halfRow > 0) problems.push('half-row-clipped');
+    if (lastScrolls !== true && d.outOfView > 0) problems.push('overflow-without-scroll');
+    if (mode === 'grid' && d.cellW > 0 && d.cellW < 180) problems.push('cells-too-narrow');
+    if (mode === 'grid' && thumbStats.requested > 0 && d.imgs + 0 < d.cells - (canAddIn(group) ? 1 : 0) - thumbStats.failed) {
+      problems.push('thumbs-missing');
+    }
+    return {
+      ok: problems.length === 0,
+      platform: process.platform,
+      electron: process.versions && process.versions.electron,
+      bounds, mode, group, group_label: null,
+      dom: d,
+      thumbs: { ...thumbStats },
+      problems,
+    };
+  }
+
   function inspect(js) {
     if (!isAlive(view) || !frameAlive(view)) return Promise.resolve({ ok: false, error: 'panel not alive' });
     try {
@@ -374,6 +439,7 @@ export function createGroupPanel(deps) {
     hide,
     refresh,
     inspect,
+    check,
     scheduleHide,
     cancelHide,
     destroy,

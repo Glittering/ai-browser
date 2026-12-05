@@ -2388,29 +2388,80 @@ class PageManager {
     const timeoutMs = Math.max(100, Math.min(3000, Number(opts.timeoutMs) || 1200));
     const width = Math.max(80, Math.min(1200, Number(opts.width) || 460));
     const quality = Math.max(30, Math.min(90, Number(opts.quality) || 62));
-    const flight = flightBegin('native:capturePage', { tab: tabId, why: 'thumb' });
+    // 取图的来源（可切：AI_BROWSER_THUMB_SOURCE=auto|cdp|capture）。
+    //
+    // 为什么默认走 CDP：capturePage 拷的是**合成表面**。宫格一打开，浮层就盖在
+    // 那些页面上面；窗口在后台、或者页面从没被顶上来时，这块表面可能不存在
+    // （空图）或停在上一帧（旧内容）—— 后者在界面上就是"缩略图乱"，
+    // 而且只在某些平台上明显（2026-12-05 用户在 Windows 上反馈）。
+    // CDP 的 Page.captureScreenshot 由渲染进程自己出一帧，与遮挡无关；
+    // 实测 10 页一组每张 50–100ms，比"capturePage 空图重试 3 次"还快。
+    // 拿不到（页面卡死/调试器挂不上）再退回 capturePage。
+    const source = String(process.env.AI_BROWSER_THUMB_SOURCE || 'auto');
     let img = null;
-    try {
-      // 后台页（从来没被顶上来的）第一发是空图 —— 这一发本身会把它踢着画一帧，
-      // 但那一帧不是立刻就有：实测隔 80ms 再发还是空，150ms 才稳定拿得到。
-      // 3 次尝试 + 150ms 间隔是量出来的，不是拍的；再短就退化成"一半格子是空的"。
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (attempt) await new Promise((r) => setTimeout(r, 150));
-        try { img = await withDeadline(wc.capturePage(), timeoutMs, 'thumb'); }
-        catch (_) { img = null; }
-        if (img && typeof img.isEmpty === 'function' && img.isEmpty()) img = null;
-        if (img) break;
+    let from = 'cdp';
+    if (source !== 'capture') {
+      img = await this._thumbViaCdp(tabId, view, timeoutMs);
+    }
+    if (!img && source !== 'cdp') {
+      from = 'capture';
+      const flight = flightBegin('native:capturePage', { tab: tabId, why: 'thumb' });
+      try {
+        // 后台页（从来没被顶上来的）第一发是空图 —— 这一发本身会把它踢着画一帧，
+        // 但那一帧不是立刻就有：实测隔 80ms 再发还是空，150ms 才稳定拿得到。
+        // 3 次尝试 + 150ms 间隔是量出来的，不是拍的；再短就退化成"一半格子是空的"。
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt) await new Promise((r) => setTimeout(r, 150));
+          try { img = await withDeadline(wc.capturePage(), timeoutMs, 'thumb'); }
+          catch (_) { img = null; }
+          if (img && typeof img.isEmpty === 'function' && img.isEmpty()) img = null;
+          if (img) break;
+        }
+      } finally {
+        flightEnd(flight);
       }
-    } finally {
-      flightEnd(flight);
     }
     if (!img) return null;
+    this._lastThumbSource = from;
     try {
       let out = img;
       const size = typeof img.getSize === 'function' ? img.getSize() : null;
       if (size && size.width > width) out = img.resize({ width });
       const buf = out.toJPEG(quality);
       return buf && buf.length ? 'data:image/jpeg;base64,' + buf.toString('base64') : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * 缩略图的 CDP 档：让渲染进程自己出一帧（不依赖合成表面）。
+   *
+   * 返回 **NativeImage**（不是 data URL）：缩放与编码统一交给 `thumb()` 做，
+   * 这样两档（CDP / capturePage）出来的是同一种东西，不会出现"一档是图、
+   * 一档是字符串"的分叉 —— 2026-12-05 我就把这里写错过一次，表现是
+   * "CDP 明明抓到了，面板上一张都没有"。
+   */
+  async _thumbViaCdp(tabId, view, timeoutMs) {
+    const wc = view && view.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    try {
+      this._ensureCdp(tabId, view, 'Page');
+    } catch (e) {
+      console.error('[thumb] cdp attach failed:', (e && e.message) || e);
+      return null;
+    }
+    const dbg = wc.debugger;
+    if (!dbg) return null;
+    try {
+      const shot = await withDeadline(
+        dbg.sendCommand('Page.captureScreenshot', { format: 'jpeg', quality: 78, fromSurface: true }),
+        Math.max(400, timeoutMs), 'thumbCdp'
+      );
+      if (!shot || typeof shot.data !== 'string') return null;
+      const img = nativeImage.createFromBuffer(Buffer.from(shot.data, 'base64'));
+      if (!img || img.isEmpty()) return null;
+      return img;
     } catch (_) {
       return null;
     }
@@ -6257,25 +6308,28 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   }
 
   /**
-   * 一页都不剩时补一页。
+   * 补一页**人的标签**（不是"随便一页"，也不是"进别人的组"）。
    *
-   * 为什么必须有：窗口的 contentView 里一页都没有时，macOS 上是个空白窗口，
-   * Windows 上甚至会出现一个关不掉的白框。浏览器在这种情况下都会开一页
-   * （Chrome 开新标签页），而不是留一个空壳。
+   * 什么时候需要它：关掉一页之后，落位判据在人这边找不到任何页（人自己那排空了），
+   * 即使别的组还有页。这时**不能**把人扔进 agent / 无痕组 —— 那是另一间屋子，
+   * 用户明确说过"不应该跳到其它组里"。正确做法是补一页人的标签，让视野落在
+   * 人自己的页面上（浏览器也都是这么做的：关掉最后一个标签等于开一个新的）。
    *
-   * 只在**真的没有页**时动手；`_closed` 之后一律不开（退出流程里拆窗口，
+   * 只在"确实没有人页"时动手；`_closed` 之后一律不开（退出流程里拆窗口，
    * 这中间开一个 WebContents 会把收尾卡住）。
    *
-   * @returns {number|null} 新页的 id
+   * @returns {number|null} 人页的 id
    */
-  _ensureOneTab() {
-    if (this.tabs.size > 0) return null;
+  _ensureHumanTab() {
     if (this._closed) return null;
+    for (const id of this.tabs.keys()) {
+      if (this.groupOfTab(id) === tabGroup.HUMAN_GROUP) return id;
+    }
     try {
       return this.newTab(this.homeUrl === undefined ? null : this.homeUrl);
     } catch (e) {
       // 补页失败不该让"关页"这个动作失败 —— 人已经关掉了，回执照常。
-      console.error('[page_manager] ensure one tab failed:', (e && e.message) || e);
+      console.error('[page_manager] ensure human tab failed:', (e && e.message) || e);
       return null;
     }
   }
@@ -6332,13 +6386,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     if (activeWasInGroup) {
       const target = pick ? pick.tab : null;
       if (target !== null && this.tabs.has(target)) this.setActive(target);
-      else this._ensureOneTab();
+      else this._ensureHumanTab();
     } else if (this.activeTab === null) {
       // 批处理里把 activeTab 置空了（理论上只会在"关的就是眼前那页"时发生）：
       // 兜底落位，别留一个 activeTab=null 的窗口。
       const target = pick ? pick.tab : null;
       if (target !== null && this.tabs.has(target)) this.setActive(target);
-      else this._ensureOneTab();
+      else this._ensureHumanTab();
     }
     return { closed, tabs: ids };
   }
@@ -6408,8 +6462,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         // Force repaint
         nextView.webContents.setBackgroundThrottling(false);
       } else if (this._batchClosing === 0) {
-        // 一页都不剩了：别留一个空窗口（Windows 上那会是个关不掉的白框）。
-        this._ensureOneTab();
+        // 人这边一页都没有了（别的组还有页也不进组）：补一页人的标签。
+        this._ensureHumanTab();
       }
     }
     // 关掉的如果是"人眼前那一页"，activeTab 已经换人，声音的归属要跟着重算。

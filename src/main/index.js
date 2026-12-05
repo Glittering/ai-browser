@@ -807,6 +807,8 @@ function createWindow() {
     state: () => groupPanel.state(),
     // 只给 ui.panel_debug 的只读探针：在浮层自己的渲染进程里跑一段 JS。
     eval: (js) => groupPanel.inspect(js),
+    // 自检：把面板真实渲染出来的几何量一遍（跨平台排查用，见 group_panel.check）。
+    check: () => groupPanel.check(),
     // 标签栏上每个 pill 的矩形（含屏幕坐标）：悬停/点击都是鼠标事件，
     // 自动化拿不到这个坐标就只能靠人手点，这块 UI 也就没法自动验证。
     rects: async () => {

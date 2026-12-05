@@ -20,6 +20,11 @@ const TOP = 36;
 
 const EDGE = 8;            // 与窗口左右边缘的最小留白
 const HEADER_H = 36;       // 标题行（组名 + 页数 + 提示）
+// 面板的 <body> 有一圈 1px 边框（圆角靠它收边）。`box-sizing: border-box` 下
+// 这 2px 是从**面板总高**里扣掉的，而 #body 的内容区只有 height-2。
+// 不把它算进来，每一档高度都会多算 2px —— 最后一行标题被削掉一条
+// （2026-12-05 在 1x/1.25x 实测：内容 648、可用 646）。
+const BODY_BORDER = 2;
 const PAD = 8;             // 面板内边距
 const LIST_ROW_H = 30;     // 竖列表每行高度
 const LIST_W = 320;
@@ -80,18 +85,27 @@ function panelSize(opts) {
   const windowHeight = Math.max(200, Number(o.windowHeight) || 800);
   const anchorLeft = Number(o.anchorLeft) || 0;
 
-  const cols = mode === 'grid' ? GRID_COLS : 1;
-  const width = mode === 'grid'
+  const usableW = Math.max(160, windowWidth - EDGE * 2);
+  // 先按两列算；窗口放不下两列就退回**一列**。
+  // 不退回的话，宽度被夹到 <484 时列宽被压扁，而格子高度还是 132 ——
+  // 缩略图变成竖长条、只能看到中间一条（"缩略图乱了"最像的一种）。
+  // 判据只看窗口宽度，不看 DPI：CSS 像素 = DIP，两端一致。
+  let cols = mode === 'grid' ? GRID_COLS : 1;
+  let width = mode === 'grid'
     ? PAD * 2 + GRID_COL_W * cols + GAP * (cols - 1)
     : LIST_W;
+  if (mode === 'grid' && width > usableW) {
+    cols = 1;
+    width = PAD * 2 + GRID_COL_W;
+  }
 
+  const pitch = GRID_THUMB_H + GRID_TITLE_H + GAP;
   let contentH;
   if (mode === 'grid') {
     const rows = Math.max(1, Math.ceil(count / cols));
-    contentH = HEADER_H + PAD + rows * (GRID_THUMB_H + GRID_TITLE_H)
-      + (rows - 1) * GAP + PAD;
+    contentH = BODY_BORDER + HEADER_H + PAD * 2 + rows * pitch - GAP;
   } else {
-    contentH = HEADER_H + PAD + Math.max(1, count) * LIST_ROW_H + PAD;
+    contentH = BODY_BORDER + HEADER_H + PAD * 2 + Math.max(1, count) * LIST_ROW_H;
   }
 
   const maxH = Math.max(120, windowHeight - TOP - EDGE);
@@ -103,15 +117,11 @@ function panelSize(opts) {
   // 一排缩略图只有上半截，标题留在下面看不见，用起来就是"显示不全 / 错乱"
   // （2026-12-05 用户报的现象）。截到整行以后，画面每块都是完整的，剩下的靠滚。
   if (scrolls) {
-    if (mode === 'grid') {
-      const usable = maxH - HEADER_H - PAD * 2 + GAP;
-      const fit = Math.max(1, Math.floor(usable / (GRID_THUMB_H + GRID_TITLE_H + GAP)));
-      height = HEADER_H + PAD + fit * (GRID_THUMB_H + GRID_TITLE_H) + (fit - 1) * GAP + PAD;
-    } else {
-      const usable = maxH - HEADER_H - PAD * 2;
-      const fit = Math.max(1, Math.floor(usable / LIST_ROW_H));
-      height = HEADER_H + PAD + fit * LIST_ROW_H + PAD;
-    }
+    const per = mode === 'grid' ? pitch : LIST_ROW_H;
+    const usable = maxH - HEADER_H - PAD * 2 - BODY_BORDER;
+    const fit = Math.max(1, Math.floor(usable / per));
+    // 宫格的最后一行后面没有 gap，所以减一个 GAP。
+    height = BODY_BORDER + HEADER_H + PAD * 2 + fit * per - (mode === 'grid' ? GAP : 0);
   }
   const x = Math.max(EDGE, Math.min(Math.round(anchorLeft), windowWidth - width - EDGE));
 
@@ -158,6 +168,7 @@ module.exports = {
   TOP,
   EDGE,
   HEADER_H,
+  BODY_BORDER,
   PAD,
   LIST_ROW_H,
   LIST_W,

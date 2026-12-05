@@ -6,12 +6,15 @@
 // 激活的都会变回最早的 [1]」）。它也是唯一一处"关页"和"切页"耦合的地方，
 // 混在原生视图的 detach/destroy 之间根本没法单测。
 //
-// 规则（用户口述 + 浏览器惯例，顺序有意义）：
+// 规则（用户口述，2026-12-05 第二版，顺序有意义）：
 //   1. 关的是**组里的页**，而这一组还有别的页 → 落在**同组**：
 //      先找这一页之前最近的那一页，没有就找之后最近的那一页。
-//   2. 组里一页都不剩了（或关的是人的页）→ 落在**全局**：
-//      先找这一页在标签条上位置之前最近的那一页，没有就找之后最近的。
-//   3. 一页都不剩 → null（调用方负责开一页，别留一个空窗口）。
+//   2. 组里一页都不剩了（或关的是人的页）→ 落在**人的标签区**：
+//      先找位置在它之前最近的那个人页，没有就找之后最近的那个人页。
+//      **不跨组**：组与组之间是各自的屋子，关掉一页被扔进另一个组（尤其是 agent
+//      的组）非常不合适 —— 用户原话"如果还有其它组的话，不应该会跳到其它组里"。
+//   3. 人这边一页都没有 → null。调用方必须**补一页人的标签**（即使别的组还有页），
+//      因为空的不是"整个浏览器"，而是人自己那一排;把人留在别人的组里才是真的错。
 //
 // 为什么"前一个优先"而不是"后一个"：这是用户明确要的，也是 Firefox/Safari
 // 的做法。关掉一页时，人刚才读的内容在左边，眼睛不用往右跳。
@@ -29,7 +32,7 @@
  *   groupOf: (id: number|string) => string,
  *   humanGroup?: string,                  // 默认 'human'
  * }} o
- * @returns {{ tab: number|string, scope: 'group'|'global' } | null}
+ * @returns {{ tab: number|string, scope: 'group'|'human' } | null}
  */
 function nextActiveAfterClose(o) {
   const opts = o || {};
@@ -76,9 +79,11 @@ function nextActiveAfterClose(o) {
     }
   }
 
-  const { prev, next } = nearest(alive);
+  // 只在**人的标签**里找。别的组还在页，也不进去 —— 那是另一间屋子。
+  const humans = alive.filter((id) => groupOf(id) === human);
+  const { prev, next } = nearest(humans);
   const target = prev !== null ? prev : next;
-  return target === null ? null : { tab: target, scope: 'global' };
+  return target === null ? null : { tab: target, scope: 'human' };
 }
 
 module.exports = { nextActiveAfterClose };
