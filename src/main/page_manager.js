@@ -165,6 +165,11 @@ const ERROR_PAGE_RE = /\/renderer\/error_page\.html/;
 // MCP server 要 300ms+），所以不会挡住真正的"我回来了"。
 const GROUP_ADOPT_IDLE_MS = 200;
 
+// Chromium transient user activation lasts 5 seconds and is consumed by
+// window.open(). Keep the one-popup guard scoped to that activation, not forever
+// until the next mouseDown (which would also suppress unrelated later popups).
+const WINDOW_OPEN_GESTURE_TTL_MS = 5000;
+
 // 具名按键 → CDP Input.dispatchKeyEvent 参数。agent 用自然名字（'Delete'、
 // 'Escape'、'ArrowRight'、'a'）而不是让人去查 Windows 虚拟键码。
 // vk 用 Windows 虚拟键码（Chromium 在 macOS 上也按它解释）。
@@ -5342,35 +5347,44 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       } catch (_) { /* 记录不许影响导航 */ }
     });
 
-    // 用户手势的边界就是 mouseDown —— 内核的 transient activation 也由它建立。
-    // 这里只记 epoch（不需要时间戳，也就没有"多近算同一次"这种拍脑袋参数）。
+    // 将一次真实用户输入记成一个短暂、单次消费的 popup activation。
+    // 不能只靠 mouseDown：键盘 Enter/Space 激活链接也会触发 target=_blank。
+    // 不设定长寿命 epoch；Chromium 的 transient activation 约 5 秒后过期，
+    // 且 window.open 会消费它。过期后必须回到"没有当前手势"状态，不能误伤
+    // 后续由页面定时器/异步逻辑发起的弹窗。
+    const armPopupGesture = () => {
+      self._gesture.set(tabId, {
+        used: false,
+        expiresAt: Date.now() + WINDOW_OPEN_GESTURE_TTL_MS,
+      });
+    };
     view.webContents.on('input-event', (_e, inputEvent) => {
-      if (!inputEvent || inputEvent.type !== 'mouseDown') return;
-      const st = self._gesture.get(tabId) || { epoch: 0, used: 0 };
-      st.epoch += 1;
-      self._gesture.set(tabId, st);
+      if (inputEvent && inputEvent.type === 'mouseDown') armPopupGesture();
+    });
+    view.webContents.on('before-input-event', (_e, input) => {
+      if (!input || input.type !== 'keyDown' || input.isAutoRepeat || input.isComposing) return;
+      const key = String(input.key || '');
+      // 修饰键本身、Escape 和系统快捷键不会作为页面的 popup activation。
+      if (!key || ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Escape'].includes(key)) return;
+      if (input.control || input.alt || input.meta) return;
+      armPopupGesture();
     });
 
     // Intercept window.open / new-window → create new tab instead
     view.webContents.setWindowOpenHandler(({ url: urlToOpen, features }) => {
-      // 一次用户手势只消费一次打开 —— 这条规则原本在内核里，被我们拿走了，得还回去。
-      //
-      // 现场（百度移动落地页右侧热搜，2026-12-06 抓页面源码确认）：
-      //   <li on-click="handleItemClick(item)">        ← 脚本里 window.open(item.url)
-      //     <a href="{{item.url}}" target="_blank">    ← 链接默认导航
-      // 点一下同一个 URL 的打开请求进两次 handler，各建一个标签。
-      //
-      // 真实 Chromium 里只开一个：首个 window.open 消费掉这次手势的 transient
-      // activation，随后 <a target=_blank> 的默认导航因"没有用户手势"被弹窗策略
-      // 丢掉（同一现象的真实用户报告：Firefox 双开、Chrome/Opera 单开）。
-      // Electron 把这个决策点整个交给我们（handler 返回 allow 就真开），于是这道
-      // 闸消失了。所以判据不是"多近算同一次"，而是"这一次鼠标手势用掉没有"。
-      // 用 mouseDown→下一次 mouseDown 作 epoch：人真点两次必然跨两个 epoch。
-      // epoch 为 0（页面自己弹的、没有输入手势）时不管，保持既有行为不变。
+      // Electron delegates every new-window decision to this handler. Match
+      // Chromium's one-popup-per-transient-activation rule: allow the first
+      // request from the current activation and deny any additional requests
+      // until a new input event or the activation expires.
       const gesture = self._gesture.get(tabId);
-      if (gesture && gesture.epoch !== 0) {
-        if (gesture.used === gesture.epoch) return { action: 'deny' };
-        gesture.used = gesture.epoch;
+      if (gesture) {
+        if (gesture.expiresAt <= Date.now()) {
+          self._gesture.delete(tabId);
+        } else if (gesture.used) {
+          return { action: 'deny' };
+        } else {
+          gesture.used = true;
+        }
       }
       // 派生标签页跟**打开它的那一个**走：可见页里弹出来的照旧弹到人眼前
       // （浏览器惯例），后台页里弹出来的留在后台 —— agent 流程里登录/预览/
