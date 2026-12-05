@@ -1206,21 +1206,38 @@ describe('window.open 弹窗按请求的几何呈现（不再长成整号标签�
     expect(pm._popupRects.has(before + 1)).toBe(false);
   });
 
-  it('PM-34b 一次点击触发两次打开回调（<a target=_blank> + window.open）只建一页', () => {
+  it('PM-34b 一次鼠标手势只消费一次打开：<a target=_blank> + window.open 只建一页', () => {
     const opener = pm.newTab('https://a.example/');
-    const handler = pm.tabs.get(opener).webContents.windowOpenHandler;
+    const wc = pm.tabs.get(opener).webContents;
+    const handler = wc.windowOpenHandler;
+    const count = () => pm.listTabs().length;
+    const base = count();
+
+    // 没有输入手势（页面自己弹的）：两条回调照旧各开一页 —— 不改变既有行为。
+    handler({ url: 'https://auto.example/1', features: '' });
+    handler({ url: 'https://auto.example/2', features: '' });
+    expect(count() - base, '无手势时不拦').toBe(2);
+
+    // 一次点击 = 一个 mouseDown epoch：同一手势里的第二条打开被丢掉
+    // （内核里是 transient activation 被首个 window.open 消费掉）。
     const url = 'https://hot.example/search?q=x';
-    // 同一个 tick：百度落地页的真实形态——脚本 window.open + <a> 默认行为
+    wc.emit('input-event', {}, { type: 'mouseDown' });
     const r1 = handler({ url, features: '' });
     const r2 = handler({ url, features: '' });
     expect(r1.action).toBe('deny');
     expect(r2.action, '重复回调仍要 deny，不能让 Electron 真开原生窗口').toBe('deny');
-    const opened = pm.listTabs().filter((t) => t.id !== opener);
-    expect(opened.length, '两次回调只许建一个标签').toBe(1);
+    expect(count() - base, '一次手势只许建一个标签').toBe(3);
 
-    // 不同 URL 是两次不同的意图，各自开一页
-    handler({ url: 'https://hot.example/other', features: '' });
-    expect(pm.listTabs().filter((t) => t.id !== opener).length).toBe(2);
+    // 人真的再点一次 → 新的 mouseDown 重新武装，是另一次合法打开。
+    wc.emit('input-event', {}, { type: 'mouseDown' });
+    handler({ url, features: '' });
+    expect(count() - base, '两次真实点击必须各开一页').toBe(4);
+
+    // 非 mouseDown（移动/抬起）不改变手势 —— 抬鼠标不能把闸重新打开，
+    // 否则同一击的 `<a>` 默认导航会漏过去（它发生在 mouseUp 之后的 click 阶段）。
+    wc.emit('input-event', {}, { type: 'mouseUp' });
+    handler({ url, features: '' });
+    expect(count() - base, 'mouseUp 不属于新手势').toBe(4);
   });
 
   it('PM-34 两条打开入口给同一个几何：垫片 IPC 与原生 handler 判据一致', () => {

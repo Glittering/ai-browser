@@ -79,7 +79,6 @@ import { normalizeInputText, skeletalInputText } from '../shared/input_verify.js
 import screenshotOpts from '../shared/screenshot_opts.cjs';
 // window.open 的窗口特性 → 视图几何（纯函数）：站点请求的 420×520 浮层不该长成整号标签页。
 import popupGeometry from '../shared/popup_geometry.cjs';
-import popupDedup from '../shared/popup_dedup.cjs';
 // 谁的声音能出喇叭（纯函数）：音频没有 z 序，agent 在后台开的页会一路响到人看不见它。
 import tabAudio from '../shared/tab_audio.cjs';
 // 这一页收不收得到 CDP 受信输入（纯函数）：hidden 文档会被 Chromium 直接丢弃模拟输入，
@@ -326,9 +325,11 @@ class PageManager {
     this._groupSeq = 0;             // 组编号（Agent 1 / Agent 2 …）
     this.evictions = [];            // 被上限挤掉的标签页（最多 20 条，ui.list_tabs 回采后清空）
     this._openedTabs = new Map();   // sourceTabId -> { id, url } (new tab opened by window.open)
-    // key -> 最近一次打开的时间：同一次点击的多条打开回调只建一个 tab。
-    // 判据（50ms 窗口）在 shared/popup_dedup.cjs，这里只存时间。
-    this._popupRecent = new Map();
+    // 用户手势账本：tabId -> { epoch, used }。
+    // 每来一个 mouseDown 就 epoch+1（一次点击 = 一个 epoch）；handler 打开一页时把
+    // used 记成当前 epoch，同一个 epoch 里的第二次打开就被丢掉 —— 这是内核
+    // "一次用手势只消费一次打开"的语义，见 handler 处的说明。
+    this._gesture = new Map();
     this._windowOpenTokens = new Map(); // token -> { tabId, sourceTabId } (window.open shim, preload bridge.cjs)
     this._windowOpenShimTabs = new Set(); // 已注入 window.open 垫片的 tabId
     // tabId -> 请求来的弹窗矩形（视图坐标系，已经夹进可用区）。
@@ -5339,20 +5340,36 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       } catch (_) { /* 记录不许影响导航 */ }
     });
 
+    // 用户手势的边界就是 mouseDown —— 内核的 transient activation 也由它建立。
+    // 这里只记 epoch（不需要时间戳，也就没有"多近算同一次"这种拍脑袋参数）。
+    view.webContents.on('input-event', (_e, inputEvent) => {
+      if (!inputEvent || inputEvent.type !== 'mouseDown') return;
+      const st = self._gesture.get(tabId) || { epoch: 0, used: 0 };
+      st.epoch += 1;
+      self._gesture.set(tabId, st);
+    });
+
     // Intercept window.open / new-window → create new tab instead
     view.webContents.setWindowOpenHandler(({ url: urlToOpen, features }) => {
-      // 一次点击 = 一次打开：百度落地页的热搜条目既有 <a target=_blank>（浏览器
-      // 默认行为）又在脚本里调 window.open(url)，两条路都落到这里；不幂等就开
-      // 两个一模一样的标签。判据与窗口见 shared/popup_dedup.cjs（实测两次回调
-      // 相差 10ms、分属两个宏任务，所以不能用 tick 边界）。
-      const openKey = popupDedup.openKey(tabId, urlToOpen);
-      const now = Date.now();
-      if (popupDedup.isSameClick(self._popupRecent, openKey, now)) return { action: 'deny' };
-      self._popupRecent.set(openKey, now);
-      // 只留最近一次的时间戳：Map 的键随打开过的 URL 增长，定时清掉过期的。
-      setTimeout(() => {
-        if (self._popupRecent.get(openKey) === now) self._popupRecent.delete(openKey);
-      }, popupDedup.SAME_CLICK_MS + 50).unref?.();
+      // 一次用户手势只消费一次打开 —— 这条规则原本在内核里，被我们拿走了，得还回去。
+      //
+      // 现场（百度移动落地页右侧热搜，2026-12-06 抓页面源码确认）：
+      //   <li on-click="handleItemClick(item)">        ← 脚本里 window.open(item.url)
+      //     <a href="{{item.url}}" target="_blank">    ← 链接默认导航
+      // 点一下同一个 URL 的打开请求进两次 handler，各建一个标签。
+      //
+      // 真实 Chromium 里只开一个：首个 window.open 消费掉这次手势的 transient
+      // activation，随后 <a target=_blank> 的默认导航因"没有用户手势"被弹窗策略
+      // 丢掉（同一现象的真实用户报告：Firefox 双开、Chrome/Opera 单开）。
+      // Electron 把这个决策点整个交给我们（handler 返回 allow 就真开），于是这道
+      // 闸消失了。所以判据不是"多近算同一次"，而是"这一次鼠标手势用掉没有"。
+      // 用 mouseDown→下一次 mouseDown 作 epoch：人真点两次必然跨两个 epoch。
+      // epoch 为 0（页面自己弹的、没有输入手势）时不管，保持既有行为不变。
+      const gesture = self._gesture.get(tabId);
+      if (gesture && gesture.epoch !== 0) {
+        if (gesture.used === gesture.epoch) return { action: 'deny' };
+        gesture.used = gesture.epoch;
+      }
       // 身份从 opener 自己的 session 反查（同上：能推导就不要传参）。
       const openerProfile = self.profileOfSession(view.webContents.session) || undefined;
       // 派生标签页跟**打开它的那一个**走：可见页里弹出来的照旧弹到人眼前

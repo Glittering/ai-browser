@@ -70,6 +70,8 @@ const PER_TAB = [
   { field: '_canvasHookForced' },
   // ---- 身份（UA-CH 元数据）下发记账 ----
   { field: '_identityApplied' },
+  // ---- 用户手势（一次点击只消费一次打开）----
+  { field: '_gesture' },
 ];
 
 /**
@@ -86,7 +88,6 @@ const NOT_PER_TAB = {
   _keyToGroup: '键是 agent 的 groupKey（进程级身份），值是 groupId；由 _pruneKeyMap 清掉指向已删组的条目，与单个 tab 无关',
   _groupIdent: '键是 scope（agent 身份）或 groupId，值是编号/颜色；专为"组被回收后再次出现"保留，按条数上限淘汰，绝不能随 tab 关闭清',
   _windowOpenTokens: '值是 {tabId}，closeTab 里手写遍历清（结构不是直接 tabId）',
-  _popupRecent: '键是 opener+URL 复合键（不是纯 tabId），每条 100ms 后自己过期；与 tab 生死无关，关 tab 时不需清',
   _snapshots: '值是 {tab, ...}，_cleanupTabResources 里手写遍历清（结构不是直接 tabId）',
   _networkRequestMap: '值是 {tabId, ...}，_cleanupTabResources 里手写遍历清',
   _cdpTabs: '值是 {wc}，清理前必须 debugger.detach()（有副作用，不能放进纯函数）',
