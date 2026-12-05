@@ -26,6 +26,8 @@ describe('release metadata stays aligned across registries', () => {
       'Persistent, visible browser for local AI agents. Semantic-first MCP control, with human sign-in and verification in the same session.',
     );
     expect(server.description).toBe(pkg.description);
+    expect(pkg.keywords).toContain('web-automation');
+    expect(pkg.keywords).not.toContain('web-scraping');
   });
 
   it('normal release publishes npm before MCP Registry and waits for npm indexing', () => {
