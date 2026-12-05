@@ -46,6 +46,11 @@
     min-height: 34px;
   }
   .hint { color: #858585; font-size: 12px; line-height: 1.7; }
+  /* https 打不开时的那条出路。只在等了一会儿之后才出现 —— 一开始就摆出来
+     会让人以为"这站点坏了"，而多数时候只是慢。 */
+  .alt { margin-top: 12px; font-size: 12px; color: #9a9a9a; }
+  .alt a { color: #569cd6; text-decoration: none; }
+  .alt a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -59,6 +64,11 @@
       新标签页需要先准备好脚本注入环境，再跳转目标地址。<br>
       长时间停在这里通常意味着目标地址连接超时（常见于被墙或缓慢的第三方登录）。
     </div>
+    <!-- 只对 https 出现：不少政务/行业站只有 80 端口，而搜索给的是 https。
+         等 4 秒还没打开就让人可以一键换成 http，而不是盯着转圈等到超时。 -->
+    <div class="alt" id="alt" hidden>
+      这个站点可能只支持 HTTP（443 端口没有响应）：<a id="altLink" href="#">用 http 打开</a>
+    </div>
   </div>
 <script>
   // 只做展示：把目标地址从 query 里取出来显示。
@@ -67,7 +77,23 @@
     try {
       var q = new URLSearchParams(location.search);
       var u = q.get('url') || '';
-      if (u) document.getElementById('u').textContent = u;
+      if (!u) return;
+      document.getElementById('u').textContent = u;
+
+      // https 打不开时的一条快速出路（不必等到连接超时）。
+      // 判据与主进程一致：shared/placeholder.cjs 的 httpFallbackOf —— 这里拿不到
+      // require（nodeIntegration 关着），只能照抄"https:// → http://"这一句。
+      // 主进程另外还有自动降级（did-fail-load 的 -118 等），两条路不冲突：
+      // 人点了就立刻换，不点就等超时后自己换。
+      if (!/^https:\/\//i.test(u)) return;
+      var ms = Number(q.get('hint_ms')) || 4000;
+      setTimeout(function () {
+        var alt = document.getElementById('alt');
+        var link = document.getElementById('altLink');
+        if (!alt || !link) return;
+        link.href = 'http://' + u.slice('https://'.length);
+        alt.hidden = false;
+      }, ms);
     } catch (e) {}
   })();
 </script>

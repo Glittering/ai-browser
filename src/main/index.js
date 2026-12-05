@@ -17,7 +17,7 @@ import profileUtil from '../shared/profile.cjs';
 import { createGroupPanel } from './group_panel.js';
 import { config } from '../shared/config.js';
 import mediaDoc from '../shared/media_doc.cjs';
-import { parseWatchdogTargets, isWatchdogEnabled } from '../shared/watchdog.js';
+import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRestartLog } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
@@ -556,6 +556,10 @@ const WATCHDOG_TARGETS = parseWatchdogTargets(process.env.AI_BROWSER_WATCHDOG_UR
 const WATCHDOG_INTERVAL = 30000; // probe cadence
 const WATCHDOG_TIMEOUT = 5000;   // per-target per-probe deadline
 const WATCHDOG_FAIL_LIMIT = 5;   // relaunch after this many consecutive failures
+// 重拉账本（跨进程）：relaunch 是**新进程**，进程内计数会归零，于是"断网 →
+// 每 2 分钟重拉一次"能无限循环（2026-12-05 实测一天 121 次）。把它落盘。
+const WATCHDOG_RESTART_LIMIT = 3;         // 这个窗口内最多重拉 3 次
+const WATCHDOG_RESTART_WINDOW = 60 * 60 * 1000;
 
 let mainWindow = null;
 let wsServer = null;
@@ -801,6 +805,8 @@ function createWindow() {
     open: (req) => groupPanel.show(req || {}),
     hide: () => groupPanel.hide(),
     state: () => groupPanel.state(),
+    // 只给 ui.panel_debug 的只读探针：在浮层自己的渲染进程里跑一段 JS。
+    eval: (js) => groupPanel.inspect(js),
     // 标签栏上每个 pill 的矩形（含屏幕坐标）：悬停/点击都是鼠标事件，
     // 自动化拿不到这个坐标就只能靠人手点，这块 UI 也就没法自动验证。
     rects: async () => {
@@ -866,18 +872,21 @@ function createWindow() {
     } catch (_) { /* 提示失败不影响主流程 */ }
   };
 
+  // 站点只有 http 时（https 连不上）：page_manager 已经在同一个 tab 里重试了
+  // http，这里只负责**告诉人一声** —— 地址栏悄悄变 scheme 会让人以为是别的问题。
+  pageManager._onHttpsFallback = (info) => {
+    notifyTabBar('', '该站点不支持 HTTPS，已用 HTTP 打开：' + String((info && info.to) || ''));
+  };
+
   // { private: true } = 人点的是「+无痕」。判据与失败回执在
   // main/tab_new_action.js（那里能被单测覆盖），这里只做接线。
+  // 往已有组里加页走 `{ group }` 那一条（pill 上的「＋」与浮层底部的「＋」），
+  // **不**从"当前页在哪组"推 —— 那个状态在标签栏上不直观，推出来就是误操作
+  // （2026-12-05 用户要求：「+」只加普通网页）。
   ipcMain.on('tab:new', (_e, opts) => {
     handleTabNew({
       pageManager,
       startUrl: START_URL,
-      // 「+」跟着当前页走：正看着无痕组里的页时，新页也进那个组、那份身份。
-      // 判据在 tab_new_action（只认 kind === 'private'），这里只回答"当前是哪组"。
-      activeGroup: () => {
-        const act = (pageManager.listTabs() || []).find((t) => t.active);
-        return act && act.group ? act.group : null;
-      },
       notify: (msg) => notifyTabBar('无法新建标签页：', msg),
     }, opts);
     refreshTabBar();
@@ -919,17 +928,27 @@ function createWindow() {
     refreshTabBar();
     if (groupPanel) groupPanel.refresh();
   });
-  // 浮层上的「+」：在同一组、同一份身份里再开一页。无痕组只能这样加页 ——
-  // 标签栏的「+」虽然也会跟着当前页走，但那要求人先切到那一组。
-  ipcMain.on('gp:new-tab', (_e, groupId) => {
-    try {
-      const id = pageManager.newTabInGroup(String(groupId || ''), START_URL);
-      // 人点这个按钮就是想看新页：收起浮层、切过去。留在浮层上会盖住刚开的那页。
-      if (groupPanel) groupPanel.hide();
-      if (typeof id === 'number') pageManager.setActive(id);
-    } catch (e) {
-      notifyTabBar('无法在这一组新建页面：', String((e && e.message) || e));
-      console.error('[index] new tab in group failed:', (e && e.message) || e);
+  // 组上的「＋」：pill 上那个小加号与浮层底部的「＋新建一页」都发这条。
+  // 两条入口共用同一个判据（tab_new_action 的显式 group 分支），失败时同样有
+  // 状态栏回执 —— 不在这里再写一份"组不存在/组满了"的判断。
+  ipcMain.on('gp:new-tab', async (_e, groupId) => {
+    const r = handleTabNew({
+      pageManager,
+      startUrl: START_URL,
+      notify: (msg) => notifyTabBar('无法在这一组新建页面：', msg),
+    }, { group: String(groupId || '') });
+    if (!r || !r.ok) {
+      // handleTabNew 已经发过提示，这里只补日志（IPC 里抛错会变成 uncaught）。
+      if (r && r.error === 'group_not_supported') {
+        console.error('[index] new tab in group failed: group_not_supported');
+      }
+      refreshTabBar();
+      return;
+    }
+    // 人点这个按钮就是想看新页：收起浮层、切过去。留在浮层上会盖住刚开的那页。
+    try { if (groupPanel) groupPanel.hide(); } catch (_) { /* 没有浮层也要把页切过去 */ }
+    if (typeof r.tab === 'number') {
+      try { pageManager.setActive(r.tab); } catch (_) { /* 切不过去也已经开出来了 */ }
     }
     refreshTabBar();
   });
@@ -1336,6 +1355,35 @@ async function probeNetwork() {
   return results.some(Boolean);
 }
 
+// 重拉账本：`<userData>/.watchdog-restarts.json`，存最近若干次 relaunch 的时间戳。
+// 为什么要落盘：relaunch 起来的是**新进程**，内存里的计数每次归零，于是"网断了 →
+// 每 2 分钟重启一次"可以无限循环（2026-12-05 实测 121 次/天，每次都清空标签页）。
+const restartLedgerPath = path.join(config.userDataDir, '.watchdog-restarts.json');
+
+function readRestartLedger() {
+  try {
+    const raw = fs.readFileSync(restartLedgerPath, 'utf8');
+    const arr = JSON.parse(raw);
+    return pruneRestartLog(arr, Date.now(), WATCHDOG_RESTART_WINDOW);
+  } catch (_) {
+    return [];
+  }
+}
+
+function appendRestartLedger() {
+  try {
+    const list = readRestartLedger().concat(Date.now());
+    fs.writeFileSync(restartLedgerPath, JSON.stringify(list));
+    return list;
+  } catch (_) {
+    return [];
+  }
+}
+
+function clearRestartLedger() {
+  try { if (fs.existsSync(restartLedgerPath)) fs.unlinkSync(restartLedgerPath); } catch (_) { /* 清不掉不影响判据 */ }
+}
+
 function StartNetworkWatchdog() {
   if (!isWatchdogEnabled(process.env.AI_BROWSER_WATCHDOG)) {
     console.error('[index] watchdog disabled via AI_BROWSER_WATCHDOG');
@@ -1343,6 +1391,7 @@ function StartNetworkWatchdog() {
   }
   if (networkWatchdog) clearInterval(networkWatchdog);
   let failStreak = 0;
+  let gaveUp = false;
   const spin = async () => {
     if (isQuitting) return;
     let ok;
@@ -1354,15 +1403,55 @@ function StartNetworkWatchdog() {
       console.error('[index] watchdog probe error:', (e && e.message) || e);
       return;
     }
-    if (ok) { failStreak = 0; return; }
-    failStreak += 1;
-    if (failStreak >= WATCHDOG_FAIL_LIMIT) {
-      console.error('[index] NetworkService wedged — relaunching AI Browser');
-      failStreak = 0; // prevent double-relaunch in flight
-      if (pageManager) { try { pageManager._broadcast('network_wedged', { reason: 'network service unreachable' }); } catch (e) {} }
-      app.relaunch();
-      app.exit(0);
+    if (ok) {
+      failStreak = 0;
+      gaveUp = false;
+      clearRestartLedger();   // 网好了：账本清空，下次真卡死还是能救三次
+      return;
     }
+    failStreak += 1;
+    // 明确离线（OS 说没网）时**不要重拉**：外网不通，重启进程只会把标签页
+    // 清空一遍又一遍。等探测自己恢复即可。
+    let online = null;
+    try { online = typeof net.isOnline === 'function' ? net.isOnline() : null; } catch (_) { online = null; }
+    const action = decideWatchdogAction({
+      online,
+      failStreak,
+      failLimit: WATCHDOG_FAIL_LIMIT,
+      restartsInWindow: readRestartLedger().length,
+      restartLimit: WATCHDOG_RESTART_LIMIT,
+    });
+    if (action === 'wait') {
+      if (online === false && failStreak === WATCHDOG_FAIL_LIMIT) {
+        recordError('watchdog_offline', { fail_streak: failStreak });
+        console.error('[index] 网络处于离线状态 —— 看门狗等待恢复，不重启');
+      }
+      return;
+    }
+    if (action === 'give_up') {
+      if (!gaveUp) {
+        gaveUp = true;
+        recordError('watchdog_give_up', {
+          restarts: readRestartLedger().length, fail_streak: failStreak,
+        });
+        console.error('[index] 一小时内已重拉 ' + readRestartLedger().length +
+          ' 次仍探测失败 —— 不再重启，等网络/人工处理');
+        if (pageManager) {
+          try { pageManager._broadcast('network_wedged', { reason: 'network service unreachable', gave_up: true }); } catch (e) {}
+        }
+      }
+      return;
+    }
+    // relaunch：记账 + 写一条 shutdown（否则下次启动会记成 previous_run_no_shutdown，
+    // 把"上次是崩溃"这条最关键的诊断线索污染掉）+ 广播。
+    appendRestartLedger();
+    recordError('watchdog_relaunch', { fail_streak: failStreak, restarts_in_window: readRestartLedger().length });
+    console.error('[index] NetworkService wedged — relaunching AI Browser');
+    failStreak = 0; // prevent double-relaunch in flight
+    if (pageManager) { try { pageManager._broadcast('network_wedged', { reason: 'network service unreachable' }); } catch (e) {} }
+    try { markShutdown('watchdog_relaunch'); } catch (_) { /* 写不下去也要重启 */ }
+    app.relaunch();
+    app.exit(0);
   };
   spin();
   networkWatchdog = setInterval(spin, WATCHDOG_INTERVAL);

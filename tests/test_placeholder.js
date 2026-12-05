@@ -35,6 +35,17 @@ describe('PH 构造占位页地址', () => {
   });
 });
 
+describe('PH http 降级地址（2026-12-05）', () => {
+  it('PH-8 https → http，其余原样返回 null', () => {
+    expect(P.httpFallbackOf('https://only80.example/a?b=1')).toBe('http://only80.example/a?b=1');
+    expect(P.httpFallbackOf('HTTPS://ONLY80.EXAMPLE/')).toBe('http://ONLY80.EXAMPLE/');
+    expect(P.httpFallbackOf('http://plain.example/')).toBe(null);
+    expect(P.httpFallbackOf('file:///tmp/x.html')).toBe(null);
+    expect(P.httpFallbackOf('')).toBe(null);
+    expect(P.httpFallbackOf(null)).toBe(null);
+  });
+});
+
 describe('PH 判定"还在不在占位页上"', () => {
   it('PH-4 打包路径（%20）认得出 —— 这一条就是那次事故的回归', () => {
     const u = P.placeholderUrlFor(PACKAGED, 'https://example.com');

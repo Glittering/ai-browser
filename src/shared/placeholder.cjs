@@ -47,6 +47,20 @@ function placeholderUrlFor(pagePath, targetUrl) {
 }
 
 /**
+ * https 地址对应的 http 版本；不是 https 就返回 null。
+ *
+ * 为什么放在这里：国内不少政务/行业站点只有 80 端口（443 没人听），而搜索结果
+ * 给的链接是 https —— https 那一发要等到 ERR_CONNECTION_TIMED_OUT（实测 50s 上下）
+ * 才会落到错误页。浏览器该做的事是"同 tab 换 http 再试一次"（Chrome 的
+ * HTTPS-First 也是这个语义），所以 scheme 改写在主进程和占位页两处都要用。
+ * 占位页拿不到 require（nodeIntegration 关着），那边只能照抄这三行 —— 判据以这里为准。
+ */
+function httpFallbackOf(url) {
+  const u = String(url || '');
+  return /^https:\/\//i.test(u) ? 'http://' + u.slice('https://'.length) : null;
+}
+
+/**
  * 这个地址还是不是"我的占位页"。
  *
  * 空 / about:blank 也算 —— 占位页刚发起的那一瞬 getURL() 还是空，把它判成
@@ -67,4 +81,4 @@ function isPlaceholderUrl(url) {
   }
 }
 
-module.exports = { PLACEHOLDER_FILE, fileUrlWithQuery, placeholderUrlFor, isPlaceholderUrl };
+module.exports = { PLACEHOLDER_FILE, fileUrlWithQuery, placeholderUrlFor, isPlaceholderUrl, httpFallbackOf };

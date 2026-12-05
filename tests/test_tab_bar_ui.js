@@ -181,6 +181,114 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
   });
 });
 
+describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
+  // 用户三条要求：
+  //   1. 右上角的「+」只加普通网页（见 test_tab_new_action TN-8）；
+  //   2. 当前激活的标签组要**很明显**（以前只有一个组色小圆点，看着像没选中）；
+  //   3. 组 pill 上直接有个小加号（组名 · 页数 · ＋），不用先开浮层再加页。
+  const gTabs = () => ([
+    { id: 1, title: '百度', url: 'https://www.baidu.com/', group: 'human', active: false },
+    { id: 2, title: '组里第一页', url: 'https://example.com/1', group: 'private:1',
+      group_label: '无痕 1', group_color: '#8f8f96', private: true, active: true },
+    { id: 3, title: '组里第二页', url: 'https://example.com/2', group: 'private:1',
+      group_label: '无痕 1', group_color: '#8f8f96', private: true, active: false },
+    { id: 4, title: 'agent 页', url: 'https://example.com/3', group: 'agent:a',
+      group_label: 'Claude', group_color: '#7c6cf0', group_limit: 8, active: false },
+  ]);
+
+  let h;
+  beforeEach(() => { h = makeHarness(gTabs()); });
+
+  it('TB-19: 每个组 pill 上都有一个「＋」，点了发 gp:new-tab{组 id}（不是 tab:new）', async () => {
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const pills = [...doc.querySelectorAll('#tabs .group-pill')];
+    expect(pills.length).toBe(2);
+    for (const p of pills) expect(p.querySelector('.g-add'), p.dataset.group).toBeTruthy();
+
+    const add = doc.querySelector('.group-box[data-group="private:1"] .g-add');
+    add.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['gp:new-tab', 'private:1']);
+    // 加页不许顺带把宫格打开（两个动作叠在一起最烦人）
+    expect(sent.filter((s) => s[0] === 'group:panel')).toEqual([]);
+  });
+
+  it('TB-19b: 组里正在看的那一页是该组容器的子节点（包含关系是结构，不是配色）', async () => {
+    const { window, doc } = h;
+    await window.renderTabs();
+    const box = doc.querySelector('.group-box[data-group="private:1"]');
+    expect(box).toBeTruthy();
+    // pill（组标签）与页面（.tab.in-group）都在这一个容器里
+    expect(box.querySelector('.group-pill')).toBeTruthy();
+    const child = box.querySelector('.tab.in-group');
+    expect(child, '活跃页必须缩进在组容器里').toBeTruthy();
+    expect(child.dataset.id).toBe('2');
+    // 组外的页面不许被算进去（agent:a 里没有活跃页 → 那个容器里只有 pill）
+    const other = doc.querySelector('.group-box[data-group="agent:a"]');
+    expect(other.querySelector('.tab')).toBeNull();
+    // 也不许出现"同一页既在组里又在标签条上"的重复节点
+    expect(doc.querySelectorAll('.tab[data-id="2"]').length).toBe(1);
+  });
+
+  it('TB-19c: 挪进容器之后，组里那页的点击/关闭仍然走原来的通道', async () => {
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const card = doc.querySelector('.group-box[data-group="private:1"] .tab.in-group');
+    card.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['tab:activate', 2]);
+    sent.length = 0;
+    card.querySelector('.tab-close').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['tab:close', 2]);
+    // 点这一页不该被当成"点了组"（那会去开浮层）
+    expect(sent.filter((s) => s[0] === 'group:panel')).toEqual([]);
+  });
+
+  it('TB-20: 当前页所在的组容器带 is-active，别的组不带（同一时刻只有一个是"当前"）', async () => {
+    const { window, doc } = h;
+    await window.renderTabs();
+    const priv = doc.querySelector('.group-box[data-group="private:1"]');
+    const ag = doc.querySelector('.group-box[data-group="agent:a"]');
+    expect(priv.classList.contains('is-active')).toBe(true);
+    expect(ag.classList.contains('is-active')).toBe(false);
+    expect(priv.querySelector('.g-label').textContent).toBe('无痕 1');
+  });
+
+  it('TB-21: 换到另一组的页 → 高亮跟着换（增量路径也要更新，不能只在重建时对）', async () => {
+    const { window, doc, state } = h;
+    await window.renderTabs();
+    expect(doc.querySelector('.group-box[data-group="private:1"]').classList.contains('is-active')).toBe(true);
+
+    // 只改 active（同一组内换页不算结构变化，走增量分支）
+    state.tabs = gTabs().map((t) => ({ ...t, active: t.id === 3 }));
+    await window.renderTabs();
+    expect(doc.querySelector('.group-box[data-group="private:1"]').classList.contains('is-active')).toBe(true);
+
+    // 换到别的组：结构签名变了 → 重建，高亮和"哪一页在里面"都必须跟过去
+    state.tabs = gTabs().map((t) => ({ ...t, active: t.id === 4 }));
+    await window.renderTabs();
+    expect(doc.querySelector('.group-box[data-group="private:1"]').classList.contains('is-active')).toBe(false);
+    const agBox = doc.querySelector('.group-box[data-group="agent:a"]');
+    expect(agBox.classList.contains('is-active')).toBe(true);
+    expect(agBox.querySelector('.tab.in-group').dataset.id).toBe('4');
+    expect(doc.querySelector('.group-box[data-group="private:1"] .tab')).toBeNull();
+  });
+
+  it('TB-22: 右上角「+」的提示固定是"新建标签页"（不再说"在无痕组里新建一页"）', async () => {
+    const { window, doc } = h;
+    await window.renderTabs();
+    expect(doc.getElementById('new-tab').title).toBe('新建标签页');
+  });
+
+  it('TB-23: 悬停到「＋」上不弹浮层（手是来加页的，不是来看图的）', async () => {
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const add = doc.querySelector('.group-pill[data-group="private:1"] .g-add');
+    add.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 200));   // HOVER_OPEN_MS = 120
+    expect(sent.filter((s) => s[0] === 'group:panel')).toEqual([]);
+  });
+});
+
 describe('tab bar 在非 Electron 环境下的降级', () => {
   it('TB-6: 没有 require 也不抛错，标签依然渲染（布局/滚动可用）', async () => {
     const errors = [];
@@ -253,17 +361,19 @@ describe('标签组浮层（jsdom）', () => {
     const h = makeHarness(grouped());
     const { window, doc } = h;
     await window.renderTabs();
-    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+    // 开合态挂在**组容器**上（`.group-box`）—— pill 只是组里的标签，见 2026-12-05 的
+    // 容器+卡片改版。断言仍然钉"主进程回推的状态真的落到 DOM 上了"。
+    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
 
     window.__panelState({ open: 'agent:a', mode: 'grid' });
     await flush();
     await window.renderTabs();
-    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(true);
+    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(true);
 
     window.__panelState({ open: null, mode: 'list' });
     await flush();
     await window.renderTabs();
-    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
   });
 });
 
@@ -287,7 +397,9 @@ describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
 
     const after = doc.querySelector('#tabs .group-pill');
     expect(after, 'pill 被重建了 —— 鼠标底下那个节点一换，就会补发 mouseout/mouseover').toBe(pill);
-    expect(after.classList.contains('open'), 'pill 的高亮没有走增量更新').toBe(true);
+    const box = doc.querySelector('#tabs .group-box');
+    expect(box, '组容器被重建了 —— 它会带着 pill 一起换节点').toBeTruthy();
+    expect(box.classList.contains('open'), '组的高亮没有走增量更新').toBe(true);
   });
 
   it('TB-11: 浮层已经开着时，悬停不再发任何请求（发了就会被判成开关）', async () => {
@@ -335,12 +447,12 @@ describe('点击 pill 是开关，不是"只能开"（2026-12-01）', () => {
     pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await flush(); await flush();
     expect(panelMsgs(sent).pop()).toMatchObject({ mode: 'grid' });
-    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(true);
+    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(true);
 
     // 再点一次 = 关（主进程按"同组同形态"判成开关；标签栏这边立刻取消高亮）
     doc.querySelector('#tabs .group-pill').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await flush(); await flush();
-    expect(doc.querySelector('.group-pill').classList.contains('open')).toBe(false);
+    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
 
     // 关掉之后在同一个 pill 上再晃：不许再自动弹（suppressHover）
     sent.length = 0;

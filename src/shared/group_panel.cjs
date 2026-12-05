@@ -95,7 +95,24 @@ function panelSize(opts) {
   }
 
   const maxH = Math.max(120, windowHeight - TOP - EDGE);
-  const height = Math.min(contentH, maxH);
+  let height = Math.min(contentH, maxH);
+  const scrolls = contentH > maxH;
+
+  // 超高处**按整行截**，不要留半行。
+  // 为什么：10 页一组的宫格是 6 行、需要滚动，直接 min() 会在第 5 行中间切断 ——
+  // 一排缩略图只有上半截，标题留在下面看不见，用起来就是"显示不全 / 错乱"
+  // （2026-12-05 用户报的现象）。截到整行以后，画面每块都是完整的，剩下的靠滚。
+  if (scrolls) {
+    if (mode === 'grid') {
+      const usable = maxH - HEADER_H - PAD * 2 + GAP;
+      const fit = Math.max(1, Math.floor(usable / (GRID_THUMB_H + GRID_TITLE_H + GAP)));
+      height = HEADER_H + PAD + fit * (GRID_THUMB_H + GRID_TITLE_H) + (fit - 1) * GAP + PAD;
+    } else {
+      const usable = maxH - HEADER_H - PAD * 2;
+      const fit = Math.max(1, Math.floor(usable / LIST_ROW_H));
+      height = HEADER_H + PAD + fit * LIST_ROW_H + PAD;
+    }
+  }
   const x = Math.max(EDGE, Math.min(Math.round(anchorLeft), windowWidth - width - EDGE));
 
   return {
@@ -105,7 +122,7 @@ function panelSize(opts) {
     height,
     cols,
     mode,
-    scrolls: contentH > maxH,
+    scrolls,
   };
 }
 

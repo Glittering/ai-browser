@@ -101,16 +101,51 @@ describe('TBL 无痕组', () => {
   it('TBL-11 无痕组折叠成一个 pill，和 agent 组一样可以悬停/点击', () => {
     const priv = {
       id: 9, group: 'private:1', group_label: '无痕 1', group_color: '#8f8f96',
-      group_limit: 8, private: true, title: 'p', url: 'https://example.com',
+      private: true, title: 'p', url: 'https://example.com',
     };
     const view = L.build([human(1), priv], L.empty());
     const pill = view.items.find((i) => i.type === 'group');
     expect(pill && pill.id).toBe('private:1');
     expect(pill && pill.label).toBe('无痕 1');
     expect(pill && pill.count).toBe(1);
+    // 无痕组没有"每组上限"：别给一个 8 让人以为最多开 8 页（以前就是这样）
+    expect(pill && pill.limit).toBe(null);
     // 悬停/点击对任何非 human 组都成立（判据里没有"是不是 agent"）
     expect(L.hover(L.empty(), 'private:1').open).toBe('private:1');
     expect(L.grid(L.empty(), 'private:1').mode).toBe('grid');
+  });
+});
+
+describe('TBL 当前组必须看得出来（2026-12-05）', () => {
+  // 用户原话：「现在如果选中了一个组，点 + 会在组里添加。但是选中哪个组这个事情，
+  // 显示的不明显。比如当前我选中的无痕 1，但是标签栏看到的是百度。」
+  // 判据放在 build() 里（而不是渲染层自己比 id）：这样"哪一组算当前"只有一处实现，
+  // 也才能在 vitest 里钉住。
+  it('TBL-12 活跃页所在的 pill 带 active，其余组不带', () => {
+    const tabs = [
+      human(1),
+      { id: 2, group: 'private:1', group_label: '无痕 1', private: true, title: 'p', active: true },
+      agent(3, 'agent:a'),
+    ];
+    const v = L.build(tabs, L.empty());
+    const pills = v.items.filter((i) => i.type === 'group');
+    expect(pills.find((p) => p.id === 'private:1').active).toBe(true);
+    expect(pills.find((p) => p.id === 'agent:a').active).toBe(false);
+    expect(v.activeGroup).toBe('private:1');
+  });
+
+  it('TBL-13 活跃页在人的标签里：没有任何 pill 是 active（否则会同时亮两个）', () => {
+    const tabs = [human(1, { active: true }), agent(2, 'agent:a'), agent(3, 'agent:b')];
+    const v = L.build(tabs, L.empty());
+    expect(v.items.filter((i) => i.type === 'group').every((p) => p.active === false)).toBe(true);
+    expect(v.activeGroup).toBe('human');
+  });
+
+  it('TBL-14 换到另一组的那页 → active 跟着换（同一时刻只有一个）', () => {
+    const tabs = [agent(1, 'agent:a'), agent(2, 'agent:b', { active: true })];
+    const v = L.build(tabs, L.empty());
+    const act = v.items.filter((i) => i.type === 'group').filter((p) => p.active);
+    expect(act.map((p) => p.id)).toEqual(['agent:b']);
   });
 });
 

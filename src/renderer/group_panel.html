@@ -128,6 +128,15 @@ function esc(s) {
 }
 
 let current = { items: [], mode: 'list' };
+// 已经到手的缩略图（id → { url }，url 为 null 表示"抓过但抓不到"）。
+//
+// 为什么渲染层也要存一份：图是异步一张张补的，而 `__render` 会被 refresh 重推
+// （标题变化就会触发）。主进程在**生成 payload 的那一刻**读自己的缓存，如果那条
+// 渲染指令晚于后面几张图的 `__thumb` 落地，它就会用"还没有这几张"的旧 payload
+// 把 DOM 整块重画 —— 已经显示的图被换回"加载中"，而这几张不会再推第二次
+// （主进程认为推过了）。实测 10 页一组时 6 格永远停在"加载中"。
+// 渲染层自己记一份，重画时先查这里，这条竞态就不成立了。
+const thumbStore = new Map();
 
 /**
  * 主进程推来的整份数据。每次打开/刷新都会推一次 —— 面板是无状态渲染，
@@ -141,10 +150,15 @@ window.__render = function (p) {
   titleEl.title = p.label || '';
   countEl.textContent = String((p.items || []).length) +
     (p.limit ? '/' + p.limit : '');
-  hintEl.textContent = p.mode === 'grid' ? '点击切换页面' : '点击组名看缩略图';
+  hintEl.textContent = (p.mode === 'grid' ? '点击切换页面' : '点击组名看缩略图')
+    + (p.scrolls ? ' · 可滚动' : '');
   bodyEl.innerHTML = '';
 
   const items = p.items || [];
+  // 只留还在这一组里的 id：组里的页关掉后，别把它们的图一直攥着。
+  for (const key of Array.from(thumbStore.keys())) {
+    if (!items.some((it) => String(it.id) === String(key))) thumbStore.delete(key);
+  }
   if (!items.length) {
     bodyEl.innerHTML = '<div class="empty">这一组没有页面了</div>';
     return;
@@ -162,10 +176,13 @@ window.__render = function (p) {
       cell.title = it.title + (it.url ? '\n' + it.url : '');
       // 三态：有图 / 抓过但没抓到(暂无预览) / 还没抓(加载中)。
       // 主进程重推 payload 时会带回已缓存的图，所以这一格不会在刷新时跳回占位符。
-      const ph = it.thumb ? '' : (it.thumb_done ? '暂无预览' : '加载中…');
+      const saved = thumbStore.get(String(it.id));
+      const url = it.thumb || (saved ? saved.url : null);
+      const done = it.thumb_done || !!saved;
+      const ph = url ? '' : (done ? '暂无预览' : '加载中…');
       cell.innerHTML =
         '<div class="thumb">' +
-        (it.thumb ? '<img alt="" src="' + it.thumb + '">' : '<div class="ph">' + ph + '</div>') +
+        (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
         (it.active ? '<span class="live">当前</span>' : '') + '</div>' +
         '<div class="cap">' + esc(it.title) + '</div>';
       grid.appendChild(cell);
@@ -206,6 +223,7 @@ window.__render = function (p) {
 
 /** 缩略图是后到的（每张 10–1200ms 不等）。按 tab id 补进去，整份重画没必要。 */
 window.__thumb = function (id, dataUrl) {
+  thumbStore.set(String(id), { url: dataUrl || null });
   const cell = bodyEl.querySelector('.cell[data-id="' + id + '"]');
   if (!cell) return;
   const box = cell.querySelector('.thumb');

@@ -176,7 +176,9 @@ partition 走不带 `persist:` 的 base → Electron 给内存 session）。
 | agent 组 / 人的组没有这个入口 | jsdom GPN-13：`can_add` 缺省时两种形态都不画 |
 | 浮层高度把「＋」算进去 | 实测：1 页的无痕组面板 82px → 修后 112px（`geomCount = items + 1`）；宫格 3 页 + 「＋」= 2 行 364px |
 | 同一组 = 同一身份 | 黑盒：`ui.new_tab {group:"private:1"}` 回执 `profile` 与组里其它页相同（`~private-1`），第二页读到第一页写的 `pv=one` |
-| "+" 跟着当前页走（只认无痕组） | 单测 TN-8（无痕 → 进组）/ TN-9（agent 组、人的页 → 不跟）；TN-11（`group:""`/非字符串 = 没点名） |
+| 组 pill 上有「＋」（组名 · 页数 · ＋） | jsdom TB-19：每个 pill 都有 `.g-add`，点了发 `gp:new-tab{组id}`，**不**打开浮层 |
+| 当前组一眼看得出来 | 布局单测 TBL-12/13/14（`active` 只落在活跃页所属的 pill）+ jsdom TB-20/21（`is-active` 走增量也更新） |
+| 右上角「+」**只开普通页**（2026-12-05 撤销"跟着当前页走"） | 单测 TN-8：当前页在无痕组里也开普通页，且**根本不读** `activeGroup`；jsdom TB-22：tooltip 固定"新建标签页" |
 | 组不存在 / 组满 / 参数矛盾 | 单测 PM-PRIV-5、W-PRIV-5、W-PRIV-4；`group`+`profile` 同时给 → `invalid_params` |
 | 关一页 ≠ 收组 | 黑盒：关掉 2 页组的其中一页 → 组仍在；关掉最后一页 → 组与池都回收 |
 

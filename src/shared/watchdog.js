@@ -55,3 +55,51 @@ export function isWatchdogEnabled(envValue) {
   return !WATCHDOG_OFF_VALUES.includes(envValue.trim().toLowerCase());
 }
 
+
+/**
+ * 探测连续失败之后，到底该不该 relaunch？
+ *
+ * 为什么需要这个判据（2026-12-05 实测）：本机 12-05 断网，看门狗每 30s 探一次、
+ * 连续 5 次失败就 `app.relaunch()` —— 结果**每 120 秒自杀重开一次，一天 121 次**，
+ * 每次都把标签页清空、还留下一行 `previous_run_no_shutdown`（看起来像崩溃）。
+ * 断网是"外网不通"，重启进程一分钱都不治；它只该等网络回来。
+ *
+ * 三条规则（顺序有意义）：
+ *   1. `online === false`（OS 自己说没网）→ wait。这是最明确的一种"重拉没用"。
+ *   2. 没到失败上限 → wait。
+ *   3. 一小时内已经重拉够多次 → give_up。防的是"网络层卡死但 OS 认为在线"那种
+ *      查不出来的循环：宁可停在一个能用的窗口上，也不要无限重启把它搞成幻灯片。
+ * 其余 → relaunch。
+ *
+ * @param {{ online?: boolean|null, failStreak: number, failLimit: number,
+ *           restartsInWindow?: number, restartLimit?: number }} o
+ * @returns {'wait'|'relaunch'|'give_up'}
+ */
+export function decideWatchdogAction(o) {
+  const online = o && o.online;
+  const failStreak = Math.max(0, Number(o && o.failStreak) || 0);
+  const failLimit = Math.max(1, Number(o && o.failLimit) || 1);
+  const restarts = Math.max(0, Number(o && o.restartsInWindow) || 0);
+  const restartLimit = Math.max(1, Number(o && o.restartLimit) || 1);
+  // 明确离线：重启治不了外网，等探测自己恢复（恢复时调用方把 streak 清零）。
+  if (online === false) return 'wait';
+  if (failStreak < failLimit) return 'wait';
+  if (restarts >= restartLimit) return 'give_up';
+  return 'relaunch';
+}
+
+/**
+ * 重拉账本的窗口裁剪：只留最近 `windowMs` 内的记录（跨进程持久化用）。
+ * @param {number[]} stamps 毫秒时间戳
+ * @param {number} now
+ * @param {number} windowMs
+ * @returns {number[]}
+ */
+export function pruneRestartLog(stamps, now, windowMs) {
+  const t = Number(now) || 0;
+  const w = Math.max(1, Number(windowMs) || 1);
+  const list = Array.isArray(stamps) ? stamps : [];
+  return list
+    .map((x) => Number(x))
+    .filter((x) => Number.isFinite(x) && x > t - w && x <= t + 1000);
+}
