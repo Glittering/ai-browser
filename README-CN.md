@@ -65,9 +65,9 @@ npx -y @glittering0717/ai-browser mcp
 
 国内网络下载 Electron 慢的话，加镜像：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。
 
-macOS 用户也可以直接用打包好的 `.dmg`（Release 里），不用装 Node.js——但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。
+如果 [Releases](https://github.com/Glittering/ai-browser/releases) 提供适合你设备架构的 macOS `.dmg`，可以直接下载安装，不必单独安装 Node.js；但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。不同版本提供的安装包可能不同，请以对应 Release 的实际附件为准。
 
-Windows x64：项目有 Windows 构建与历史真机测试路径，但 **v2.9.4 GitHub Release 当前没有附带 `Setup.exe`**。这个版本请使用下面的 npm 启动方式；下载前先核对 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 实际提供的安装包，避免找不到文件。
+Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附带 Windows 安装包，可下载对应的 x64 安装程序；若没有提供安装包，则使用下面的 npm 启动方式。具体以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准。
 
 ## 5 分钟跑第一个任务
 
@@ -292,7 +292,7 @@ agent 的任务一点不受影响。
 
 ## 诚实边界（请先看这里）
 
-- **平台与安装包状态**：macOS arm64：v2.9.4 Release 附有 DMG；Windows x64：有 Windows 构建/历史真机测试路径，但 v2.9.4 Release 当前未附 `Setup.exe`，请走 npm 启动方式；Linux：暂无安装包，走 npm。CI 目前只在 macOS 执行单测，因此每个新版本不一定都经过 Windows 自动复测。
+- **平台与安装包状态**：macOS arm64、Windows x64 和 Linux 均有运行路径。预编译安装包会按平台和发布情况提供，请以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准；没有对应安装包时使用 npm 启动方式。Windows 有真机安装/卸载和 e2e 测试路径，但 CI 目前只在 macOS 执行单测，因此 Windows 不会随每个版本自动复测。
 - 首次启动要准备 ~110MB Electron 引擎
 - WebSocket 控制端口只绑 `127.0.0.1`，**且没有鉴权**——不要转发这个端口，不要在不可信网络里暴露
 - canvas 捕获默认关闭（见上）
