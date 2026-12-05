@@ -79,84 +79,69 @@
        2. 摊开只给标题，标题一样的两页永远分不出来 —— 就是"挨个盲目找"的来源。
      浮层是独立视图（main/group_panel.js），不占标签栏这 74px 的高度，也不推
      页面视图的几何 —— 那正是本项目历史上闪烁/几何脱节的来源。 */
-  /* ---- 标签组：一块"组"里放着一张"页" ----------------------------------
-     2026-12-05 第二次反馈：「选中的组跟后边的一个标签是一个整体；要能表现出
-     包含关系；激活效果不太清楚，不太好看」。上一版 pill 和它后面那页都是 36px、
-     紧挨着、同一档底色 —— 读起来是"两个并排的东西"，甚至糊成一坨。
-     这一版换成**容器 + 卡片**：
-       · 组 = 一整块带组色底纹的连续区域（`.group-box`），组名/页数/＋ 是它的标签；
-       · 组里正在看的那一页 = **缩进在这块区域里的小卡片**（上下留白、圆角、浅底、
-         组色左条）。卡片在底纹里 ⇒ 包含关系不用猜。
-     激活只加重同一套语言（底纹深一点 + 底部通条 + 组名变白 + 页数反白），
-     不换另一套 —— 上一版的"整块描边 + 左粗条"就是糊成一块的来源。 */
+  /* ---- 标签组：一块"组"里装着"页"（2026-12-05 第三版，用户选定 A 文件夹）----
+     前两版都不对：第一版 pill 与页并排（像两个按钮），第二版把页缩进成小卡片
+     嵌在底纹里（chip 套 chip，更别扭）。用户原话是「应该是标签组包含着后边的
+     网页标签的感觉」—— 所以让**组的边界真实包住页**：
+       · `.group-box` 是一块圆角底纹（组色 13%），组名/页数/＋ 与页都在里面；
+       · 页**全高**落在底纹上（不缩进、不复用卡片外观），只用一条 1px 分隔线
+         把"组的标签"和"组里的页"分开；
+       · 激活不再靠描边，而是同一套语言的加重：底纹 22% + 底部 3px 组色通条 +
+         组名变白加粗 + 页数变白。
+     这一版没有"第二个圆角块"，所以不会再读成"按钮里套按钮"。 */
   .group-box {
-    position: relative; display: flex; align-items: center; flex: none;
-    height: 36px; margin: 0 2px; border-radius: 7px;
-    overflow: hidden;                 /* 底纹跟着圆角走，不露出直角 */
+    position: relative; display: flex; align-items: stretch; flex: none;
+    height: 36px; margin: 0 2px; border-radius: 8px;
+    overflow: hidden;                 /* 底纹跟着圆角走，页的右端被圆角裁齐 */
     -webkit-app-region: no-drag;
   }
-  /* 组色底纹：整块区域 = 这个组的地盘。::before 单画一层，是为了让"组色"
-     直接来自 --g（十六进制），不需要在 JS 里算 rgba。 */
   .group-box::before {
     content: ''; position: absolute; inset: 0;
-    background: var(--g, #666); opacity: 0.10; pointer-events: none;
+    background: var(--g, #666); opacity: 0.13; pointer-events: none;
   }
-  .group-box > * { position: relative; z-index: 1; }  /* 标签与卡片浮在底纹上 */
-  .group-box.open::before { opacity: 0.15; }
-  .group-box.is-active::before { opacity: 0.18; }
-  /* 激活：底部 3px 的组色通条 + 一圈极淡的同色描边。通条是"这一组在用"的
-     主信号（横跨整块，不会和组里那张卡片混成一个色团）。 */
-  .group-box.is-active {
-    box-shadow: inset 0 -3px 0 var(--g, #666), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  }
+  .group-box > * { position: relative; z-index: 1; }  /* 标签与页浮在底纹上 */
+  .group-box.open::before { opacity: 0.18; }
+  .group-box.is-active::before { opacity: 0.22; }
+  .group-box.is-active { box-shadow: inset 0 -3px 0 var(--g, #666); }
 
   .group-pill {
     display: flex; align-items: center; gap: 6px; flex: none;
-    height: 36px; padding: 0 6px 0 10px; cursor: pointer;
+    height: 36px; padding: 0 8px 0 10px; cursor: pointer;
     background: transparent; max-width: 190px;
   }
   .group-pill:hover { background: rgba(255, 255, 255, 0.05); }
   .g-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .g-label {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 11px; color: #a0a0a8; max-width: 110px;
+    font-size: 11px; color: #b8b8c0; max-width: 110px;
   }
-  .group-box.open .g-label { color: #dcdce2; }
-  .g-count {
-    font-size: 10px; color: #a0a0a8; background: #2f2f36;
-    border-radius: 9px; padding: 1px 5px; flex: none;
-  }
-  .g-count.full { color: #f0b46a; background: #3a2f1e; }
-  /* 当前组：底纹加深 + 底部通条之外，组名与页数也要自己站出来 */
-  .group-box.is-active .g-label { color: #f6f6f8; font-weight: 600; }
-  .group-box.is-active .g-count { color: #14151a; background: var(--g, #8a8a92); font-weight: 600; }
+  .group-box.open .g-label { color: #e2e2e8; }
+  /* 页数不再是个胶囊按钮，就是一个数字 —— 胶囊会让整块看起来像"一组按钮" */
+  .g-count { font-size: 10px; color: #8f8f98; flex: none; }
+  .g-count.full { color: #e0a05c; }
+  .group-box.is-active .g-label { color: #fff; font-weight: 600; }
+  .group-box.is-active .g-count { color: #fff; font-weight: 600; }
   /* pill 上直接开一页（= 组名 · 页数 · ＋）。以前只能先悬停/点开浮层再按
      底部的「＋新建一页」—— 两步，而且浮层会盖住刚开的那页。 */
   .g-add {
     flex: none; width: 17px; height: 17px; border-radius: 4px;
     display: flex; align-items: center; justify-content: center;
-    font-size: 13px; line-height: 1; color: #9a9a9a; background: rgba(255, 255, 255, 0.07);
+    font-size: 13px; line-height: 1; color: #a8a8b2; background: rgba(255, 255, 255, 0.08);
     cursor: pointer; -webkit-app-region: no-drag;
   }
-  .g-add:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+  .g-add:hover { background: rgba(255, 255, 255, 0.20); color: #fff; }
   .group-box.is-active .g-add { color: #e8e8ee; background: rgba(255, 255, 255, 0.13); }
-  /* 组里正在看的那一页：缩进在底纹里的卡片。上下留 4px + 圆角 + 组色左条 ——
-     这三条一起才说明"它在组里面"，而不是"它和组并排"。 */
+  /* 组里正在看的那一页：全高，落在组底纹上；与组标签之间一条 1px 分隔线。
+     它的"当前"由"在亮起来的组底纹里 + 组色通条"表达，不需要再叠一层卡片底。
+     注意 border-bottom: 0 —— 普通激活页那条蓝线在这里会和组色通条打架。 */
   .tab.in-group {
     position: relative;
-    height: 28px; margin: 0 5px 0 2px; padding: 0 8px;
-    border-radius: 5px; border-right: none; border-bottom: 0;
-    background: #26262c; color: #eaeaf0;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 3px 0 0 var(--g, #666);
+    height: 36px; padding: 0 6px 0 10px; max-width: 200px;
+    border-right: none; border-bottom: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
+    background: transparent; color: #fff;
   }
-  .tab.in-group:hover { background: #31313a; }
-  .tab.in-group.active { background: #303038; border-bottom: 0; }
-  /* 组里那页的「当前」标记：卡片本来就比底纹浅、比组标签重，再加一道
-     与底栏同色的下缘，说明"这一张就是正在看的那页"。 */
-  .tab.in-group.active::after {
-    content: ''; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 1px;
-    background: rgba(255, 255, 255, 0.10);
-  }
+  .tab.in-group:hover { background: rgba(255, 255, 255, 0.06); }
 
   /* ---- 第二行：工具栏（地址栏 + 导航按钮）---- */
   #toolbar {
