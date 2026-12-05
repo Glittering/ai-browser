@@ -5310,8 +5310,15 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     view.webContents.on('did-create-window', (child) => {
       // 这一页由内核自己建窗口承载 —— 这是唯一能正常渲染的形态（两条"变成标签页"
       // 的路都不成立，见 handler 上方的注释）。位置/尺寸由内核按 features 摆好，
-      // 这里只做一件必须做的事：**不抢焦点**。agent 在后台页里弹登录框时，不能
-      // 把人正在用的窗口顶下去。
+      // 这里只做一件必须做的事：**不抢焦点、也不抢视野**。
+      //
+      // 判据复用 `_windowOnScreen()`（"窗口在不在屏幕上"的唯一实现），而不是本地
+      // 再写一句 isVisible：主窗口不可见（AI_BROWSER_START_HIDDEN / 最小化 / 人把
+      // 它藏起来）时，弹窗也不许冒到屏幕上 —— 否则 agent 在后台页里弹登录框，
+      // 人的桌面上就会凭空多出一个窗口。窗口留在后台照常加载，与"派生标签页跟
+      // 可见性走"是同一条规矩。
+      const onScreen = self._windowOnScreen();
+      if (onScreen === false) return;
       try { child.showInactive(); } catch (_) { try { child.show(); } catch (_) { /* 已销毁 */ } }
     });
 

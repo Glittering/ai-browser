@@ -45,6 +45,14 @@ const LAYER = (title, next, mark) => `<!doctype html><html><head><meta charset="
 <h1>${title}</h1>
 <p>${mark}</p>
 <a href="#" id="go" onclick="var w=window.open('', '_blank'); window.__diag='got:'+(!!w)+' loc:'+(w?typeof w.location:'-')+' err:none'; try{ w.location='${next}'; }catch(e){ window.__diag+=' THROW:'+e.message; } return false;">进入学习</a>
+<script>
+// 被打开的那一层要**自报到达**：只有 window.open 拿到对象还不够 —— 用户真正看到的
+// bug 是"窗口开着但永远空白"。子页加载完成后往 opener 发一句话，opener 记下来，
+// 套件就有"目标页真的渲染了"的正面证据（跨窗口读 DOM 是拿不到的）。
+window.__arrived = '';
+window.addEventListener('message', function (e) { window.__arrived = String(e.data); });
+if (window.opener) { try { window.opener.postMessage('ARRIVED:${title}', '*'); } catch (e) {} }
+</script>
 </body></html>`;
 
 const FIXTURES = {
@@ -67,6 +75,14 @@ const FIXTURES = {
 </body></html>`,
   '/small.html': `<!doctype html><html><head><meta charset="utf-8"><title>small</title></head><body>
 <h1>POPUP-TARGET</h1></body></html>`,
+  // 同一手势里连开两次：这是"点一下开两个一样的标签"的最小复现
+  // （百度热搜那条：`<li onclick>` 里 window.open，里面还有 `<a target=_blank>`）。
+  // 内核里首个 window.open 消费掉这次 transient activation，第二个因"没有用户手势"
+  // 被弹窗策略丢掉 → 页面拿到 null。我们接管了这个决策点，就得把这条语义还回去。
+  '/twice.html': `<!doctype html><html><head><meta charset="utf-8"><title>twice</title></head><body>
+<h1>TWICE-SOURCE</h1>
+<a href="#" id="go" onclick="var a=window.open('/small.html'); var b=window.open('/small.html'); window.__diag='a:'+!!a+' b:'+!!b; return false;">连开两次</a>
+</body></html>`,
 };
 
 // ---------------------------------------------------------------- 断言计数
@@ -168,6 +184,25 @@ async function innerSize(b, tabId) {
   try { return JSON.parse(r && r.value) || {}; } catch { return {}; }
 }
 
+/**
+ * 等被打开的那一页自报"到达"（见 fixture 里 LAYER 的 script）。
+ *
+ * 为什么需要它：窗口对象的真假只说明 WindowProxy 通了，不说明**里面有东西**。
+ * 用户报的原始故障就是"窗口开着、永远空白"，所以判据必须是"目标页的 JS 真的跑了"
+ * —— 这一句由目标页自己发出来，跨窗口读 DOM 是拿不到的。
+ */
+async function waitArrived(b, tabId, want, timeoutMs = 8000) {
+  const t0 = Date.now();
+  let last = '';
+  while (Date.now() - t0 < timeoutMs) {
+    const r = unwrap(await b.call('ui.evaluate', { tab: tabId, js: 'String(window.__arrived || "")' }));
+    last = String(r && r.value);
+    if (last.indexOf(want) >= 0) return last;
+    await sleep(200);
+  }
+  return '';
+}
+
 /** 在一个 tab 里问：window.open 还是原生的吗？（不再有垫片替换它） */
 async function shimState(b, tabId) {
   const expr = 'JSON.stringify({openNative: /native code/.test(String(window.open)),'
@@ -258,6 +293,11 @@ async function main() {
     console.log('  页面 diag: ' + text);
     check('L1 ★ window.open("") 返回了真窗口（不是 null）', /got:true/.test(text), text);
     check('L1 赋 location 没有抛异常', !/THROW:/.test(text), text);
+    // 拿到窗口只是必要条件。用户看到的 bug 是"窗口开着、永远空白"，所以再要一条
+    // 目标页真的载入并执行了的证据（子页自报，见 LAYER 的 script）。
+    // 自报的是**子页自己的标题** —— a.html（第一层）点开后落的是 /l1.html（第二层）。
+    const arrived = await waitArrived(b, src, 'ARRIVED:第二层');
+    check('L1 ★ 目标页真的渲染了（子页自报到达，不是空白窗口）', arrived, arrived || '子页没回话');
     await b.call('ui.close_tab', { tab: src });
   }
 
@@ -277,6 +317,25 @@ async function main() {
     await sleep(1200);
     const d = unwrap(await b.call('ui.evaluate', { tab: src, js: 'String(window.__pdiag || "")' }));
     check('PX window.open(url) 也拿到了真窗口', /got:true/.test(String(d && d.value)), String(d && d.value));
+    await b.call('ui.close_tab', { tab: src });
+  }
+
+  // 同一手势连开两次 —— 用户报的"点一下开两个一样的页面"。
+  //
+  // 不依赖"打开次数"这种观察（弹窗是独立窗口，RPC 视野里没有它们），而是问页面
+  // 自己：内核把它拦下来时，第二次 window.open 返回 null。这个返回值就是
+  // transient activation 被消费掉的对外表现，页面拿得到、我们也断言得到。
+  console.log('\n[DUP] 同一手势里第二次打开必须被丢掉');
+  {
+    const src = unwrap(await b.call('ui.new_tab', { url: `${HOST}/twice.html` })).tab;
+    await sleep(2000);
+    const act = await clickGo(b, src, '连开两次');
+    check('DUP 点击成功返回', act && act.success !== false, JSON.stringify(act));
+    const d = unwrap(await b.call('ui.evaluate', { tab: src, js: 'String(window.__diag || "")' }));
+    const text = String(d && d.value);
+    console.log('  页面 diag: ' + text);
+    check('DUP ★ 第一次拿到窗口', /a:true/.test(text), text);
+    check('DUP ★ 第二次被丢掉（返回 null，= 没有用户手势了）', /b:false/.test(text), text);
     await b.call('ui.close_tab', { tab: src });
   }
 

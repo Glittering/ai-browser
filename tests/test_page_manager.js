@@ -640,6 +640,30 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(pm.listTabs().length, 'handler 不再自己建页').toBe(base);
   });
 
+  it('PM-33c 弹窗不许抢视野：主窗口不在屏幕上时，did-create-window 不显示子窗口', () => {
+    const opener = pm.newTab('https://a.example/');
+    const wc = pm.tabs.get(opener).webContents;
+    // 假子窗口：只记"有没有被叫去显示"，并保持 webContents 可用。
+    const makeChild = () => {
+      const c = { shown: 0, focused: 0 };
+      c.showInactive = () => { c.shown += 1; };
+      c.show = () => { c.shown += 1; c.focused += 1; };
+      c.hide = () => { c.hidden = true; };
+      return c;
+    };
+    const shown = makeChild();
+    wc.emit('did-create-window', shown, { url: 'https://a.example/x' });
+    expect(shown.shown, '窗口在屏幕上（默认可见）：照浏览器惯例显示，但不抢焦点').toBe(1);
+    expect(shown.focused, '必须用 showInactive —— agent 弹登录框不能把人正在用的窗口顶下去').toBe(0);
+
+    // 主窗口不可见（后台模式 / 有人把它藏了）：弹窗留在后台，人的桌面上不许凭空多窗口。
+    pm.window.isVisible = () => false;
+    const hiddenChild = makeChild();
+    wc.emit('did-create-window', hiddenChild, { url: 'https://a.example/y' });
+    expect(hiddenChild.shown, '主窗口不在屏幕上时，弹窗也不许冒出来').toBe(0);
+    delete pm.window.isVisible;
+  });
+
   it('PM-35 listTabs 把浮层的矩形报出去（agent 按整屏点这一页会打空）', () => {
     const normal = pm.newTab('https://a.example/');
     const popup = pm.newTab('https://b.example/', { show: false, popupRect: { x: 10, y: 84, width: 300, height: 200 } });
