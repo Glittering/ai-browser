@@ -701,32 +701,62 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(pm._tabNavState.get(fresh.id), '自己收尾后变 ready').toBe('ready');
   });
 
-  it('PM-34b 一次鼠标手势只消费一次打开：<a target=_blank> + window.open 只放行一条', () => {
+  it('PM-34b 弹窗只消费当前 transient activation，并覆盖鼠标、键盘和过期', () => {
     const opener = pm.newTab('https://a.example/');
     const wc = pm.tabs.get(opener).webContents;
     const handler = wc.windowOpenHandler;
     const base = pm.listTabs().length;
     const url = 'https://hot.example/search?q=x';
 
-    // 没有输入手势（页面自己弹的）：不拦 —— 那是站点自己的行为，与浏览器一致。
-    expect(handler({ url: 'https://auto.example/1', features: '' }).action).toBe('allow');
-    expect(handler({ url: 'https://auto.example/2', features: '' }).action).toBe('allow');
+    vi.useFakeTimers();
+    try {
+      // 没有当前用户激活（页面自己发起）：保留现有行为，不把无手势弹窗误判为重复。
+      expect(handler({ url: 'https://auto.example/1', features: '' }).action).toBe('allow');
+      expect(handler({ url: 'https://auto.example/2', features: '' }).action).toBe('allow');
 
-    // 一次点击 = 一个 mouseDown epoch：同一手势里的第二条打开被丢掉
-    // （内核里是 transient activation 被首个 window.open 消费掉）。
-    wc.emit('input-event', {}, { type: 'mouseDown' });
-    expect(handler({ url, features: '' }).action).toBe('allow');
-    expect(handler({ url, features: '' }).action,
-      '同一手势的第二条不许再开（内核里它没有用户手势）').toBe('deny');
+      // 同一次鼠标激活只能允许第一条 window-open 请求。
+      wc.emit('input-event', {}, { type: 'mouseDown', button: 'left' });
+      expect(handler({ url, features: '' }).action).toBe('allow');
+      wc.emit('input-event', {}, { type: 'mouseUp', button: 'left' });
+      expect(handler({ url, features: '' }).action,
+        'mouseUp 和同一点击的默认链接导航不能重新武装').toBe('deny');
 
-    // 人真的再点一次 → 新的 mouseDown 重新武装，是另一次合法打开。
-    wc.emit('input-event', {}, { type: 'mouseDown' });
-    expect(handler({ url, features: '' }).action).toBe('allow');
+      // 真正的第二次点击创建新激活；即使旧激活尚未过期，也可以再打开一次。
+      wc.emit('input-event', {}, { type: 'mouseDown', button: 'left' });
+      expect(handler({ url, features: '' }).action).toBe('allow');
+      expect(handler({ url, features: '' }).action).toBe('deny');
 
-    // 非 mouseDown（移动/抬起）不改变手势 —— 抬鼠标不能把闸重新打开，
-    // 否则同一击的 `<a>` 默认导航会漏过去（它发生在 mouseUp 之后的 click 阶段）。
-    wc.emit('input-event', {}, { type: 'mouseUp' });
-    expect(handler({ url, features: '' }).action, 'mouseUp 不属于新手势').toBe('deny');
+      // Chromium transient activation 的有效期为 5 秒。过期后恢复无手势行为；
+      // 上一轮 used 状态不能永久误伤后续弹窗。
+      vi.advanceTimersByTime(5001);
+      expect(handler({ url: 'https://auto.example/after-expiry', features: '' }).action,
+        '短暂激活过期后，后续独立脚本弹窗不应继承旧的 consumed 状态').toBe('allow');
+      expect(handler({ url: 'https://auto.example/after-expiry-2', features: '' }).action).toBe('allow');
+
+      // 键盘激活也要遵守同样规则（Enter/Space 激活 target=_blank）。
+      wc.emit('before-input-event', {}, {
+        type: 'keyDown', key: 'Enter', code: 'Enter',
+        isAutoRepeat: false, isComposing: false, control: false, alt: false, meta: false,
+      });
+      expect(handler({ url, features: '' }).action).toBe('allow');
+      // 自动重复的 keyDown 不是新的用户激活，不能让第二个弹窗漏过去。
+      wc.emit('before-input-event', {}, {
+        type: 'keyDown', key: 'Enter', code: 'Enter',
+        isAutoRepeat: true, isComposing: false, control: false, alt: false, meta: false,
+      });
+      expect(handler({ url, features: '' }).action).toBe('deny');
+
+      // 修饰键 / 系统快捷键不伪造新的页面激活。
+      vi.advanceTimersByTime(5001);
+      wc.emit('before-input-event', {}, {
+        type: 'keyDown', key: 'k', code: 'KeyK',
+        isAutoRepeat: false, isComposing: false, control: true, alt: false, meta: false,
+      });
+      expect(handler({ url: 'https://auto.example/shortcut', features: '' }).action).toBe('allow');
+      expect(handler({ url: 'https://auto.example/shortcut-2', features: '' }).action).toBe('allow');
+    } finally {
+      vi.useRealTimers();
+    }
 
     expect(pm.listTabs().length, 'handler 不再自己建页').toBe(base);
   });

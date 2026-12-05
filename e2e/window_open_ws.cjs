@@ -84,6 +84,16 @@ const FIXTURES = {
 <h1>TWICE-SOURCE</h1>
 <a href="#" id="go" onclick="var a=window.open('/small.html'); var b=window.open('/small.html'); window.__diag='a:'+!!a+' b:'+!!b; return false;">连开两次</a>
 </body></html>`,
+  // 与百度热搜组件保持同样的事件传播结构：父级 li 的 click handler
+  // window.open(url)，内部 a[target=_blank] 同时执行默认导航。
+  '/bubble-twice.html': `<!doctype html><html><head><meta charset="utf-8"><title>bubble-twice</title></head><body>
+<h1>BAIDU-HOTLIST-SHAPE</h1>
+<ul data-testid="top-list">
+  <li id="hot-item" onclick="window.open('/small.html', '_blank')">
+    <a href="/small.html" target="_blank" id="hot-link">模拟百度热搜项</a>
+  </li>
+</ul>
+</body></html>`,
 };
 
 // ---------------------------------------------------------------- 断言计数
@@ -395,6 +405,31 @@ async function main() {
     await sleep(1500);
     const fresh = (await listTabs(b)).filter((t) => before.indexOf(t.id) < 0);
     check('DUP ★ 整次点击只多出一页', fresh.length === 1, '新增 ' + fresh.length + ' 页');
+    for (const t of fresh) await b.call('ui.close_tab', { tab: t.id });
+    await b.call('ui.close_tab', { tab: src });
+  }
+
+  // 与百度右侧热搜组件同构的双路径打开：父级 click handler 先 window.open(url)，
+  // 随后子级 <a target=_blank> 执行默认导航。不能靠 URL 全局去重，否则真正的
+  // 第二次点击同一链接也会被误吞；这里只消费同一次用户激活的第二条打开请求。
+  console.log('\n[BUBBLE-DUP] 父级脚本打开 + 子级 target=_blank 默认打开只能产生一页');
+  {
+    const src = unwrap(await b.call('ui.new_tab', { url: `${HOST}/bubble-twice.html` })).tab;
+    await sleep(2000);
+    const tree = unwrap(await b.call('ui.get_tree', { tab: src, subset: 'interactive' }));
+    const linkId = findClickable(tree && tree.tree, '模拟百度热搜项');
+    check('BUBBLE-DUP 找到嵌套热搜链接', !!linkId, String(linkId));
+    const before = (await listTabs(b)).map((t) => t.id);
+    const act = linkId ? await b.call('ui.act', { tab: src, action: 'click', target: linkId }) : null;
+    check('BUBBLE-DUP 点击成功返回', !!(act && unwrap(act).success !== false), JSON.stringify(unwrap(act)));
+    await sleep(1800);
+    const fresh = (await listTabs(b)).filter((t) => !before.includes(t.id));
+    check('BUBBLE-DUP 同一次事件只新增一个标签', fresh.length === 1,
+      '新增 ' + fresh.length + ' 页：' + fresh.map(t => t.url).join(' | '));
+    if (fresh[0]) {
+      const landed = await waitUrl(b, fresh[0].id, /small\.html/);
+      check('BUBBLE-DUP 新标签只导航一次到目标页', /small\.html/.test(String(landed)), String(landed));
+    }
     for (const t of fresh) await b.call('ui.close_tab', { tab: t.id });
     await b.call('ui.close_tab', { tab: src });
   }
