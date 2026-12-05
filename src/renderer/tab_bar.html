@@ -79,47 +79,84 @@
        2. 摊开只给标题，标题一样的两页永远分不出来 —— 就是"挨个盲目找"的来源。
      浮层是独立视图（main/group_panel.js），不占标签栏这 74px 的高度，也不推
      页面视图的几何 —— 那正是本项目历史上闪烁/几何脱节的来源。 */
+  /* ---- 标签组：一块"组"里放着一张"页" ----------------------------------
+     2026-12-05 第二次反馈：「选中的组跟后边的一个标签是一个整体；要能表现出
+     包含关系；激活效果不太清楚，不太好看」。上一版 pill 和它后面那页都是 36px、
+     紧挨着、同一档底色 —— 读起来是"两个并排的东西"，甚至糊成一坨。
+     这一版换成**容器 + 卡片**：
+       · 组 = 一整块带组色底纹的连续区域（`.group-box`），组名/页数/＋ 是它的标签；
+       · 组里正在看的那一页 = **缩进在这块区域里的小卡片**（上下留白、圆角、浅底、
+         组色左条）。卡片在底纹里 ⇒ 包含关系不用猜。
+     激活只加重同一套语言（底纹深一点 + 底部通条 + 组名变白 + 页数反白），
+     不换另一套 —— 上一版的"整块描边 + 左粗条"就是糊成一块的来源。 */
+  .group-box {
+    position: relative; display: flex; align-items: center; flex: none;
+    height: 36px; margin: 0 2px; border-radius: 7px;
+    overflow: hidden;                 /* 底纹跟着圆角走，不露出直角 */
+    -webkit-app-region: no-drag;
+  }
+  /* 组色底纹：整块区域 = 这个组的地盘。::before 单画一层，是为了让"组色"
+     直接来自 --g（十六进制），不需要在 JS 里算 rgba。 */
+  .group-box::before {
+    content: ''; position: absolute; inset: 0;
+    background: var(--g, #666); opacity: 0.10; pointer-events: none;
+  }
+  .group-box > * { position: relative; z-index: 1; }  /* 标签与卡片浮在底纹上 */
+  .group-box.open::before { opacity: 0.15; }
+  .group-box.is-active::before { opacity: 0.18; }
+  /* 激活：底部 3px 的组色通条 + 一圈极淡的同色描边。通条是"这一组在用"的
+     主信号（横跨整块，不会和组里那张卡片混成一个色团）。 */
+  .group-box.is-active {
+    box-shadow: inset 0 -3px 0 var(--g, #666), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
+
   .group-pill {
     display: flex; align-items: center; gap: 6px; flex: none;
-    height: 36px; padding: 0 10px; cursor: pointer;
-    background: #232326; border-right: 1px solid #2a2a2a;
-    -webkit-app-region: no-drag; max-width: 190px;
+    height: 36px; padding: 0 6px 0 10px; cursor: pointer;
+    background: transparent; max-width: 190px;
   }
-  .group-pill:hover { background: #2c2c30; }
-  .group-pill.open { background: #303036; }
-  /* 当前正在看的页属于这一组：整块提亮 + 组色描边 + 左侧粗组色条 + 组名加粗。
-     单靠"组色圆点"不够 —— 人看到的是组里那一页的标题，不是组名，于是
-     "我选中的是无痕 1，标签栏显示的是百度"（2026-12-05 用户报的误操作）。 */
-  .group-pill.is-active {
-    background: #3a3a42;
-    box-shadow: inset 0 0 0 1px var(--g, #666), inset 4px 0 0 var(--g, #666);
-  }
-  .group-pill.is-active:hover { background: #42424b; }
-  .group-pill.is-active .g-label { color: #f2f2f2; font-weight: 600; }
+  .group-pill:hover { background: rgba(255, 255, 255, 0.05); }
   .g-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .g-label {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 11px; color: #9a9a9a; max-width: 96px;
+    font-size: 11px; color: #a0a0a8; max-width: 110px;
   }
-  .group-pill.open .g-label { color: #e8e8e8; }
+  .group-box.open .g-label { color: #dcdce2; }
   .g-count {
-    font-size: 10px; color: #999; background: #333338;
-    border-radius: 8px; padding: 1px 5px; flex: none;
+    font-size: 10px; color: #a0a0a8; background: #2f2f36;
+    border-radius: 9px; padding: 1px 5px; flex: none;
   }
   .g-count.full { color: #f0b46a; background: #3a2f1e; }
-  .group-pill.is-active .g-count { color: #15161a; background: var(--g, #8a8a92); }
+  /* 当前组：底纹加深 + 底部通条之外，组名与页数也要自己站出来 */
+  .group-box.is-active .g-label { color: #f6f6f8; font-weight: 600; }
+  .group-box.is-active .g-count { color: #14151a; background: var(--g, #8a8a92); font-weight: 600; }
   /* pill 上直接开一页（= 组名 · 页数 · ＋）。以前只能先悬停/点开浮层再按
      底部的「＋新建一页」—— 两步，而且浮层会盖住刚开的那页。 */
   .g-add {
     flex: none; width: 17px; height: 17px; border-radius: 4px;
     display: flex; align-items: center; justify-content: center;
-    font-size: 13px; line-height: 1; color: #9a9a9a; background: #2e2e33;
+    font-size: 13px; line-height: 1; color: #9a9a9a; background: rgba(255, 255, 255, 0.07);
     cursor: pointer; -webkit-app-region: no-drag;
   }
-  .g-add:hover { background: #4a4a52; color: #fff; }
-  .group-pill.is-active .g-add { color: #ddd; background: #303038; }
-  /* 组内的标签：左侧一条组色，一眼看出"这页是那个 agent 的" */
-  .tab.in-group { box-shadow: inset 3px 0 0 var(--g, #555); }
+  .g-add:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+  .group-box.is-active .g-add { color: #e8e8ee; background: rgba(255, 255, 255, 0.13); }
+  /* 组里正在看的那一页：缩进在底纹里的卡片。上下留 4px + 圆角 + 组色左条 ——
+     这三条一起才说明"它在组里面"，而不是"它和组并排"。 */
+  .tab.in-group {
+    position: relative;
+    height: 28px; margin: 0 5px 0 2px; padding: 0 8px;
+    border-radius: 5px; border-right: none; border-bottom: 0;
+    background: #26262c; color: #eaeaf0;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 3px 0 0 var(--g, #666);
+  }
+  .tab.in-group:hover { background: #31313a; }
+  .tab.in-group.active { background: #303038; border-bottom: 0; }
+  /* 组里那页的「当前」标记：卡片本来就比底纹浅、比组标签重，再加一道
+     与底栏同色的下缘，说明"这一张就是正在看的那页"。 */
+  .tab.in-group.active::after {
+    content: ''; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 1px;
+    background: rgba(255, 255, 255, 0.10);
+  }
 
   /* ---- 第二行：工具栏（地址栏 + 导航按钮）---- */
   #toolbar {
@@ -293,14 +330,12 @@ function makeTabEl(tab, groupColor) {
 
 /** 一个折叠组：组色圆点 + 名字 + 页数 + 「＋」（满额时数字变暖色，提示该关了）。
  *
- *  `is-active` = 当前正在看的那一页就在这一组里 —— 必须一眼看出来，否则人会
- *  把"标签栏显示的那个标题"当成"我选中的组"（2026-12-05 用户报的误操作）。
+ *  它只是组这块区域里的**标签**；"这个组"整体是外面那层 `.group-box`（见 makeGroupBoxEl）。
  */
 function makePillEl(item) {
   const el = document.createElement('div');
-  el.className = 'group-pill' + (item.open ? ' open' : '') + (item.active ? ' is-active' : '');
+  el.className = 'group-pill';
   el.dataset.group = item.id;   // 存**组 id**：颜色表与展开状态都以 id 为键
-  el.style.setProperty('--g', item.color || colorFor(item.id));
   el.title = '标签组：' + item.label + (item.active ? '（当前）' : '') +
     '\n悬停列出这一组的页面 · 点击看缩略图（' +
     item.count + '/' + (item.limit || '∞') + '）' +
@@ -311,6 +346,21 @@ function makePillEl(item) {
     // 「＋」是 pill 里唯一的**动作**，其余是"看"（悬停/点击开浮层）。点它不展开浮层。
     '<span class="g-add" role="button" title="在「' + escapeHtml(item.label) + '」里新建一页">＋</span>';
   return el;
+}
+
+/** 组这块区域：底纹 + 组标签 +（如果这一组正有被看的页）那张**缩进的小卡片**。
+ *
+ *  为什么要有这一层（2026-12-05 第二次反馈）：pill 与后面那一页如果只是两个相邻的
+ *  兄弟节点，无论怎么调颜色都读成"两个并排的东西"。把它们放进同一个容器里，
+ *  并把页做成缩进在底纹里的卡片，"包含关系"才是结构上成立的，不是靠颜色暗示。
+ */
+function makeGroupBoxEl(item) {
+  const box = document.createElement('div');
+  box.className = 'group-box' + (item.open ? ' open' : '') + (item.active ? ' is-active' : '');
+  box.dataset.group = item.id;
+  box.style.setProperty('--g', item.color || colorFor(item.id));
+  box.appendChild(makePillEl(item));
+  return box;
 }
 
 async function renderTabs() {
@@ -331,9 +381,21 @@ async function renderTabs() {
       // 横向滚动位置 —— 否则在右端关掉一个标签后视图会跳回最左。
       const prevScroll = tabsEl.scrollLeft;
       tabsEl.innerHTML = '';
-      for (const item of view.items) {
-        if (item.type === 'group') tabsEl.appendChild(makePillEl(item));
-        else tabsEl.appendChild(makeTabEl(item.tab, item.inGroup ? (item.color || colorFor(item.tab.group)) : null));
+      for (let i = 0; i < view.items.length; i++) {
+        const item = view.items[i];
+        if (item.type !== 'group') {
+          tabsEl.appendChild(makeTabEl(item.tab, item.inGroup ? (item.color || colorFor(item.tab.group)) : null));
+          continue;
+        }
+        // 组 + 紧跟其后的"正在看的那一页" = 一个容器。两者是父子，不是邻居 ——
+        // 这正是"包含关系"要传达的东西（见 makeGroupBoxEl 的注释）。
+        const box = makeGroupBoxEl(item);
+        const next = view.items[i + 1];
+        if (next && next.type === 'tab' && next.inGroup) {
+          box.appendChild(makeTabEl(next.tab, item.color || colorFor(item.id)));
+          i += 1;   // 这一页已经被装进组里了，不要在标签条上再放一遍
+        }
+        tabsEl.appendChild(box);
       }
       lastSig = sig;
       tabsEl.scrollLeft = prevScroll;
@@ -350,14 +412,14 @@ async function renderTabs() {
         const tip = tabTooltip(t);
         if (el.title !== tip) el.title = tip;
       }
-      // 浮层开合也走增量：换 class，不换节点。重建会让浏览器给鼠标底下那个
-      // pill 补发 mouseout，于是"点开宫格"变成"点开又被自己关掉"。
+      // 浮层开合 / 当前组变化也走增量：换 class，不换节点。重建会让浏览器给鼠标
+      // 底下那个 pill 补发 mouseout，于是"点开宫格"变成"点开又被自己关掉"。
       for (const item of view.items) {
         if (item.type !== 'group') continue;
-        const pill = tabsEl.querySelector('.group-pill[data-group="' + item.id + '"]');
-        if (pill) {
-          pill.classList.toggle('open', !!item.open);
-          pill.classList.toggle('is-active', !!item.active);
+        const box = tabsEl.querySelector('.group-box[data-group="' + item.id + '"]');
+        if (box) {
+          box.classList.toggle('open', !!item.open);
+          box.classList.toggle('is-active', !!item.active);
         }
       }
     }
