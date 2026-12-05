@@ -16,7 +16,6 @@ import { NetworkMonitor, MAX_POST_DATA_SIZE } from './network_monitor.js';
 import { CanvasMonitor, isCanvasHookEnabled } from './canvas_monitor.js';
 import { buildCanvasHookSource } from './canvas_hook_source.js';
 // window.open("") + location 赋值模式的兼容垫片（主 world 源码，见文件头注释）
-import { WINDOW_OPEN_SHIM_SOURCE } from './window_open_shim_source.js';
 import { pickOpenedTab, openedTabGraceMs } from '../shared/opened_tab.js';
 // 动作回执自带的"页面到底动没动"三态，以及 ref 过期诊断（两个纯函数模块）。
 import { withEffectState, isTargetMiss as isTargetMissError } from '../shared/effect_state.js';
@@ -139,11 +138,6 @@ const CANVAS_BRIDGE_KEY = '__aiCanvasBridge';
 // 网络抓包默认开：只在有订阅时才启用会导致首屏/导航阶段的请求全丢（POST body、
 // 请求头都拿不到）。关闭开关：AI_BROWSER_NETWORK_CAPTURE=0。
 const NETWORK_CAPTURE_DEFAULT = !(process.env.AI_BROWSER_NETWORK_CAPTURE === '0' || process.env.AI_BROWSER_NETWORK_CAPTURE === 'false');
-
-// window.open("") 派生 tab 的"等垫片再导航"上限。超过就照常导航（退化成
-// 该 tab 没有垫片），页面绝不能因为垫片安装慢而永久空白。
-// 实测正常路径约 120–300ms（about:blank 的 did-finish-load + 两次 CDP 命令）。
-const WINDOW_OPEN_NAV_WAIT_MS = 2000;
 
 // 风控墙的 URL 形状（验证码 / 反爬拦截 / "网络环境异常"）。命中就把**现场**记下来。
 // 为什么要有这个：2026-11-06 用四种姿势在百度上都没能复现用户报的"经常弹验证码"
@@ -330,8 +324,6 @@ class PageManager {
     // used 记成当前 epoch，同一个 epoch 里的第二次打开就被丢掉 —— 这是内核
     // "一次用手势只消费一次打开"的语义，见 handler 处的说明。
     this._gesture = new Map();
-    this._windowOpenTokens = new Map(); // token -> { tabId, sourceTabId } (window.open shim, preload bridge.cjs)
-    this._windowOpenShimTabs = new Set(); // 已注入 window.open 垫片的 tabId
     // tabId -> 请求来的弹窗矩形（视图坐标系，已经夹进可用区）。
     // 有这条 = 这一页是**浮层**（站点写了 width/height），布局、几何审计、白屏自检
     // 都要按它自己的矩形判，不能拿整号内容区当"应该占满的地方"—— 那是"弹窗被纠正成
@@ -349,12 +341,6 @@ class PageManager {
     // 正是 activeTab（已经排除）；剩下会留草稿的只有走 ui.act 的 agent，一条不漏。
     // 清理走 shared/tab_state.cjs 的 PER_TAB。
     this._tabHasDraft = new Map();
-    // tabId -> Promise<void>：该 tab 的垫片**注册完成**的信号（不是"注入成功"，
-    // 失败也 resolve —— 调用方要的是"可以往下走了"，不是"一切顺利"）。
-    // 存在的唯一理由：window.open("") 派生的 tab 里，ai:window_open_nav 必须等
-    // 垫片登记完再导航，否则真实文档先到、垫片只对"下一次文档"生效，那个 tab
-    // 就成了没有垫片的窗中窗（见 newTab 末尾长注释）。
-    this._windowOpenShimReady = new Map();
     // tabId -> 'pending' | 'loading' | 'ready' | 'blank'：这个 tab 现在处于导航的
     // 哪一步。存在的理由：新 tab 在占位页（原先是纯白 about:blank）停留时，
     // 光看 URL 分不清"正在加载"和"卡住了/开错了"。listTabs 把它报出去，
@@ -697,113 +683,6 @@ class PageManager {
       self._broadcast(payload.event, { ...(payload.data || {}), tab });
     });
 
-    // === window.open 垫片的主进程侧（见 preload/bridge.cjs 的注释）===
-    // 站点模式：window.open("", "_blank") 先开空窗口，再把 location 赋成
-    // 真实地址。setWindowOpenHandler 那条路给不了页面可用的 window 引用
-    // （deny 后 window.open 返回 null），所以页面侧改为走这两条 IPC：
-    // ai:window_open 建真实 tab（空 url → about:blank 占位），
-    // ai:window_open_nav 把 location 赋值翻译成对该 tab 的导航。
-    // 同 sender 的 IPC 保序，nav 到达时 tab 必已建好。
-    ipcMain.on('ai:window_open', (_event, payload) => {
-      const p = payload || {};
-      const token = p.token;
-      if (!token) return;
-      const sourceTabId = this._tabIdForContents(_event.sender);
-      const url = typeof p.url === 'string' ? p.url : '';
-      // Bug 1 修复：setWindowOpenHandler 那条路（v2.3.0 已补 group + show）之后，
-      // window.open 的真正生效路径是这条 IPC（垫片主 world -> bridge -> IPC），
-      // 这边此前漏掉 opts。现在两条路必须行为一致：
-      //   - group：派生 tab 跟 opening 者走（agent 后台页弹窗仍进 agent 组，而不是人组）
-      //   - show：opener 是后台页时不显示（登录/预览/下载弹窗不抢视野）
-      const parentGroup = sourceTabId !== null ? this.groupOfTab(sourceTabId) : tabGroup.HUMAN_GROUP;
-      const show = shouldShowChildTab({ openerIsVisible: sourceTabId !== null && sourceTabId === this.activeTab });
-      // 身份跟 opener 走，而且是从**发送者 webContents 的 session** 反查：
-      // 这条 IPC 的 sender 就是 opener，身份已经写在它的 session 里。比"传一个
-      // profile 字符串"可靠 —— tab id 丢失、组被回收都不影响反查。
-      const openerProfile = this.profileOfSession(_event.sender.session) || undefined;
-      // 弹窗把组撑满时不能拒绝（站点的脚本在等这个窗口），只能牺牲一页：
-      // 最久没用、不在人眼前、没有挂着对话框的那一页。
-      if (!this.canOpenInGroup(parentGroup).allowed) {
-        const victim = this.pickEvictableInGroup(parentGroup, sourceTabId);
-        if (victim !== null) {
-          const deadUrl = (this._getView(victim) || {}).webContents
-            ? this._getView(victim).webContents.getURL() : '';
-          this.evictions.push({ tab: victim, url: deadUrl, at: Date.now(), reason: 'group-full' });
-          if (this.evictions.length > 20) this.evictions.shift();
-          this.closeTab(victim);
-        }
-      }
-      // 弹窗特性（`window.open(url,name,'width=420,height=520')` 的第三参数）由垫片
-      // 原样送到 p.features。两条打开路径（这条 IPC 与 setWindowOpenHandler）必须
-      // 用同一套判据、同一个可用区，否则同一个站点脚本会因为走哪条路而得到两种几何。
-      let popupRect = null;
-      if (popupGeometry.wantsPopup(p.features)) {
-        try { popupRect = popupGeometry.popupRect(p.features, this._expectedBounds(null)); }
-        catch (_) { /* 拿不到内容区就按整号处理 —— 弹窗长成全页，好过开不出来 */ }
-      }
-      const childId = this.newTab(url && url !== 'about:blank' ? url : null, {
-        show,
-        group: parentGroup,
-        ...(openerProfile ? { profile: openerProfile } : {}),
-        ...(popupRect ? { popupRect } : {}),
-      });
-      this._windowOpenTokens.set(token, { tabId: childId, sourceTabId });
-      // 与 setWindowOpenHandler 路径共用 _openedTabs：executeAction 的
-      // auto-follow（点击后 Agent 视角跟到新 tab）对两种打开方式一致。
-      if (sourceTabId !== null) {
-        this._openedTabs.set(sourceTabId, { id: childId, at: Date.now(), url: url || 'about:blank' });
-      }
-    });
-
-    ipcMain.on('ai:window_open_nav', (_event, payload) => {
-      const p = payload || {};
-      const entry = this._windowOpenTokens.get(p.token);
-      const url = typeof p.url === 'string' ? p.url : '';
-      if (!entry || !url) return;
-      const nav = () => {
-        const view = this._getView(entry.tabId);
-        if (!view) {
-          // tab 已被用户/Agent 关掉：赋值静默丢弃（真实浏览器里关掉的
-          // 窗口被赋 location 也是无人接收）。
-          console.warn('[window_open] nav target tab gone:', entry.tabId, url);
-          return;
-        }
-        // loadURL 的 rejection 由页面自身处理（站点可能会立刻再导航一次），
-        // 这里只防 unhandled。
-        view.webContents.loadURL(url).catch(() => {});
-      };
-      // ⚠️ **必须等垫片登记完再导航**（2026-10-20 修，某教学平台"进入学习"第二层）。
-      //
-      // 原来这里直接 loadURL。看上去时序够用（站点 ajax 往返几十毫秒，
-      // 而 about:blank 的 did-finish-load 通常更早），但那是**赌**：
-      // 只要 nav 抢在 did-finish-load 之前到达，真实文档就先把 renderer 占住，
-      // 随后 addScriptToEvaluateOnNewDocument 只对"下一次文档"生效 ——
-      // 新 tab 里 window.open 是原生实现，站点再走一次
-      // `window.open("") + w.location = url` 就得到 null，静默不跳转。
-      // 实测（2026-10-20）：列表页的"进入学习"能开，新 tab 的 shim 是 false。
-      const ready = this._windowOpenShimReady.get(entry.tabId);
-      if (!ready) { nav(); return; }   // 老路径/测试桩：没有信号就直接走
-      let timer = null;
-      const cap = new Promise((resolve) => {
-        timer = setTimeout(resolve, WINDOW_OPEN_NAV_WAIT_MS);
-        if (timer.unref) timer.unref();
-      });
-      Promise.race([ready, cap]).then(() => {
-        if (timer) clearTimeout(timer);
-        nav();
-      }, () => {
-        if (timer) clearTimeout(timer);
-        nav();
-      });
-    });
-
-    ipcMain.on('ai:window_open_close', (_event, payload) => {
-      const token = (payload || {}).token;
-      const entry = this._windowOpenTokens.get(token);
-      if (!entry) return;
-      this._windowOpenTokens.delete(token);
-      if (this._getView(entry.tabId)) this.closeTab(entry.tabId);
-    });
   }
 
   // webContents -> tabId 反查。window.open 垫片需要知道是哪个 tab 发起的
@@ -1825,16 +1704,6 @@ class PageManager {
     // 打断当前这次 loadURL 的 Promise —— 如果不区分，agent 收到的就是
     // {ok:false, error:"ERR_ABORTED (-3) loading 'file://.../error_page.html'"}，
     // 它会以为自己的导航请求坏了，而实际上错误页已经接管、信息全在那儿。
-    // window.open 垫片按域安装：newTab 只按**建标签页时**那个 URL 判过一次，
-    // 之后导航到白名单里的老站（同一 tab 内跳转登录页很常见）要在这里补判。
-    // 必须等注册完成再发起导航 —— addScriptToEvaluateOnNewDocument 只对**之后**
-    // 的 document 生效，抢跑就等于这一页白名单命中却没有垫片。
-    // 不在白名单（默认）时这里是一个立即 resolve 的 false，不付任何延迟。
-    if (this._popupShimWanted(url) && !this._windowOpenShimTabs.has(tid)) {
-      try {
-        await withDeadline(this._ensureWindowOpenShim(tid, view, url), 2000, 'navigate_popup_shim');
-      } catch (_) { /* 注册慢/挂住：照常导航，代价是这一页没有垫片，而不是打不开 */ }
-    }
     const pending = wc.loadURL(url);
     // 导航状态机也在这里维护：此前只有 new_tab 的占位流程会写 _tabNavState，
     // 于是 ui.navigate 期间 list_tabs 一直报 'ready' —— agent 看到 ready 就去
@@ -5407,113 +5276,43 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       //
       // 两个条件缺一不可，任何一个漏了 window.open 都会返回 null：
       //
-      // 1) `action: 'allow'` —— 让内核**亲自**建那个 browsing context。
-      //    不能在 createWindow 里交一个我们自建的 webContents：WindowProxy 不认它，
-      //    页面赋值 location 之后窗口永远停在 about:blank（实测 href 采三次都是
-      //    about:blank，而内核自建的那个 3 秒后已经跳到目标页）。
+      // 1) `action: 'allow'` —— 让内核**亲自**建这个 browsing context。
+      //    我们试过两条"把它变成我们的标签页"的路，都不成立，记在这里免得再走：
+      //      · createWindow 交一个自建的 WebContentsView：WindowProxy 不认它，
+      //        页面赋值 location 后永远停在 about:blank（renderer 还卡死）。
+      //      · did-create-window 里收养 / 把壳窗口的 View 挪进主窗口：Electron
+      //        明确拒绝（"options.webContents is already attached to a window"），
+      //        而挪 View 只挪了个空壳 —— DOM/标题/CDP 截图都正常，窗口里是白的。
+      //    所以这一页以**独立窗口**呈现，这正是 window.open 的原生语义。
       // 2) `sandbox: false` —— 子窗口默认 sandbox:true，与我们的沙箱设置不同时
       //    Electron 会把它放进独立进程、与 opener **没有 opener 关系**。官方文档
       //    window-open 一节原文："In that case the child is created in a process of
       //    its own with no opener relationship: window.open() returns null in the
-      //    opener." 文档给的解法就是这一句。
-      //
-      // 建出来的窗口不给人看：show:false。它只是承载 browsing context 的壳，
-      // 真正的视图在 did-create-window 里被收养进我们的窗口，成为一页。
+      //    opener."
       return {
         action: 'allow',
-        // 独立标签不随 opener 关闭：浏览器里 opener 关掉，它开出来的页还在。
+        // 独立窗口不随 opener 关闭：浏览器里 opener 关掉，它开出来的窗口还在。
         outlivesOpener: true,
-        overrideBrowserWindowOptions: { show: false, webPreferences: { sandbox: false } },
+        overrideBrowserWindowOptions: {
+          // 先不显示：等 did-create-window 按站点请求的尺寸摆好再 showInactive，
+          // 否则会先在屏幕中间闪一个默认大小。
+          show: false,
+          webPreferences: {
+            sandbox: false,
+            preload: self._preloadPath,
+            contextIsolation: true,
+            nodeIntegration: false,
+          },
+        },
       };
     });
 
-    view.webContents.on('did-create-window', (child, details) => {
-      // 内核为 window.open 建好的那一页。它的 webContents 就是 WindowProxy 指向的
-      // browsing context —— 页面那句 `w.location = url` 会真的导航到这里。
-      // 把它收养进我们自己的 WebContentsView（Electron 的
-      // WebContentsView({webContents}) 支持"adopt 一个已有 webContents"），
-      // 再销毁那个只用来承载的空壳窗口。
-      let wc = null;
-      try {
-        wc = child.webContents;
-      } catch (e) {
-        return;
-      }
-      // 把内核建好的这一页变成我们的一页。两条路径：
-      //
-      // A) webContents 还没挂窗口时可以直接收养（WebContentsView({webContents})）。
-      // B) 已挂窗口时 Electron 明确拒绝收养（报错原文："options.webContents is
-      //    already attached to a window"），而且壳窗口的承载视图不在 children 里
-      //    （实测 root=View kids=0），没有任何 API 能把它摘下来。
-      //    那就换个对象：把**壳窗口承载这一页的那个 View** 整体挪进我们的窗口。
-      //    移的是 View 不是 webContents，不碰那条限制。
-      let wv = null;
-      try {
-        wv = createView({ webContents: wc });
-      } catch (_) {
-        wv = null;
-      }
-      if (!wv) {
-        try {
-          const cv = child.contentView;
-          // tab 系统按 view.webContents 取页面；View 本身没有这个字段，补上。
-          cv.webContents = wc;
-          // 关这一页时要连壳窗口一起销毁 —— 它已经空了，只是承载关系的证明。
-          cv.__popupShell = child;
-          self.window.contentView.addChildView(cv);
-          child.hide();
-          wv = cv;
-        } catch (e) {
-          let shape = 'unknown';
-          try {
-            const cv = child.contentView;
-            const kids = (cv && cv.children) || [];
-            shape = 'root=' + (cv && cv.constructor && cv.constructor.name)
-              + ' kids=' + kids.length
-              + ' kidHasWc=' + kids.map((v) => (v && v.webContents === wc) ? '1' : '0').join('');
-          } catch (_) { shape = 'probe-failed'; }
-          recordError('popup_adopt_failed', {
-            tab: tabId,
-            url: String((details && details.url) || '').slice(0, 200),
-            error: String((e && e.message) || e),
-            shape,
-          });
-          try { child.destroy(); } catch (_) { /* 已销毁 */ }
-          return;
-        }
-      }
-      // 归属跟 opener 走（agent 的页弹出来的还是 agent 的页）；几何沿用窗口特性串
-      // 里请求的尺寸，判据与原生入口共用 shared/popup_geometry.cjs。
-      const group = self.groupOfTab(tabId);
-      let popupRect = null;
-      const features = (details && details.features) || '';
-      if (popupGeometry.wantsPopup(features)) {
-        try { popupRect = popupGeometry.popupRect(features, self._expectedBounds(null)); }
-        catch (_) { /* 内容区拿不到（窗口正在销毁）就按整号标签页处理 */ }
-      }
-      let childId = null;
-      try {
-        childId = self.newTab((details && details.url) || null, {
-          show: shouldShowChildTab({ openerIsVisible: tabId === self.activeTab }),
-          group,
-          ...(popupRect ? { popupRect } : {}),
-          view: wv,
-          // 导航已经由内核发起（页面赋值 location 那一发），我们不能再 loadURL，
-          // 否则这一页会被导航两遍。
-          externalNav: true,
-        });
-      } catch (e) {
-        recordError('popup_tab_failed', { tab: tabId, error: String((e && e.message) || e) });
-      }
-      if (childId !== null) {
-        // Track which source tab opened a new tab so `executeAction` can report the
-        // resulting tab and auto-follow it. Generic (any target=_blank / window.open).
-        self._openedTabs.set(tabId, { id: childId, at: Date.now(), url: (details && details.url) || '' });
-      }
-      // A 路径的空壳窗口已经没用了；B 路径还要靠它养着那个 webContents，只隐藏。
-      if (!wv.__popupShell) {
-        try { child.destroy(); } catch (_) { /* 已销毁 */ }
-      }
+    view.webContents.on('did-create-window', (child) => {
+      // 这一页由内核自己建窗口承载 —— 这是唯一能正常渲染的形态（两条"变成标签页"
+      // 的路都不成立，见 handler 上方的注释）。位置/尺寸由内核按 features 摆好，
+      // 这里只做一件必须做的事：**不抢焦点**。agent 在后台页里弹登录框时，不能
+      // 把人正在用的窗口顶下去。
+      try { child.showInactive(); } catch (_) { try { child.show(); } catch (_) { /* 已销毁 */ } }
     });
 
     // 可见与否由调用方决定，但**所有**标签页都挂进窗口、用 z 序决定谁在上面。
@@ -5561,31 +5360,14 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const install = () => { this._ensureCanvasHook(tabId, view).catch(() => false); };
       view.webContents.once('did-finish-load', install);
     }
-    // window.open 垫片注入：CDP 命令在**未导航的空 webContents** 上会挂住
-    // （实测 Page.enable 都 1.5s 不 resolve —— renderer 没就绪，命令无人
-    // 处理）。所以先 load about:blank 把 renderer 垫起来，did-finish-load
-    // 后再发注入命令，最后才 loadURL 真实 URL —— 这样首屏 document 一定
-    // 带着垫片（addScriptToEvaluateOnNewDocument 注册后跨导航持久）。
-    // 占位 tab（window.open 的空窗口，url=null）就停在 about:blank 等
-    // location 赋值来导航；赋值到达时注入通常早已完成（源页面 ajax 往返
-    // 至少几十毫秒），基本不存在竞态。
     const wc0 = view.webContents;
     const targetUrl = url || null;
     if (wc0 && !wc0.isDestroyed()) {
-      // 垫片就绪信号先挂（ai:window_open_nav 可能在下一行就到），
-      // 但**不是每个新页都要等它**：白名单没命中时它是个立即 resolve 的空壳。
-      let signalReady = () => {};
-      const ready = new Promise((resolve) => { signalReady = resolve; });
-      this._windowOpenShimReady.set(tabId, ready);
-
       // "发起这一页的第一次真实导航"的唯一出口。
       // 有没有垫片等待都只走这里：loading / pending / settle 只在一处写，
       // 不存在"占位页那条路比 navigate() 少一个出口"的分叉。
-      const beginNav = (guardPlaceholder) => {
+      const beginNav = () => {
         if (!wc0 || wc0.isDestroyed()) return;
-        // 迟到的 proceed 绝不能覆盖已经发生的真实导航（2026-10-28 事故）。
-        // 判据按文件名，不按字符串相等（打包路径含空格时字符串相等恒 false）。
-        if (guardPlaceholder && !placeholder.isPlaceholderUrl(wc0.getURL())) return;
         if (!targetUrl) {
           // window.open("") 的占位 tab：停在 about:blank 等站点赋 location。
           this._tabNavState.set(tabId, 'blank');
@@ -5614,7 +5396,6 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         //
         // url 为空时是站点的老写法 `w = window.open(""); w.location = url`：
         // 内核先给 about:blank，真实导航由页面那次赋值触发 —— 状态等它。
-        signalReady();
         this._tabNavState.set(tabId, targetUrl ? 'loading' : 'blank');
         if (targetUrl) {
           this._pendingNavUrl.set(tabId, targetUrl);
@@ -5634,37 +5415,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
             if (this._tabNavState.get(tabId) === 'blank') this._tabNavState.set(tabId, 'ready');
           });
         }
-      } else if (!this._popupShimWanted(targetUrl)) {
-        // 默认路径：垫片本来就关着，没有任何理由先把页面换成 loading.html。
-        // 旧实现无条件走"占位页 → did-finish-load → 真实导航"：一次点击多出
-        // 两份文档、两次可感知的切换，地址栏先变成目标、画面还停在旧页，
-        // 用户看到的就是"打开一个网站，先跳到咱们的加载页，又跳回百度"
-        // （2026-12-05 用户报）。直接导航；活动页还没画出第一帧的那段空白
-        // 由不透明背板兜底（见 setBackdropView），绝不会露出别的标签页。
-        signalReady();
-        beginNav(false);
       } else {
-        // 只有确实要装垫片时才先垫一份文档：CDP 命令在未导航的空
-        // webContents 上会挂住（实测 Page.enable 1.5s 不回），必须先有 document。
-        this._tabNavState.set(tabId, 'pending');
-        const placeholderUrl = this._loadingPlaceholderUrl(targetUrl);
-        let proceeded = false;
-        const proceed = () => {
-          if (proceeded) return;
-          proceeded = true;
-          Promise.resolve(this._ensureWindowOpenShim(tabId, view, targetUrl))
-            .finally(() => {
-              // 失败也放行：宁可没有垫片，也不能把 tab 卡在占位页。
-              signalReady();
-              beginNav(true);
-            });
-        };
-        // 占位页的 did-finish-load 万一来不了也不能永久挂住：1.2s 后照常放行。
-        const guard = setTimeout(proceed, 1200);
-        if (guard.unref) guard.unref();
-        // loading.html 只做展示（目标地址 + 转圈），不发请求不跳转。
-        wc0.loadURL(placeholderUrl).catch(() => {});
-        wc0.once('did-finish-load', () => { clearTimeout(guard); proceed(); });
+        // 直接导航。旧实现无条件走"占位页 → did-finish-load → 真实导航"：一次
+        // 点击多出两份文档、两次可感知的切换，地址栏先变成目标、画面还停在旧页，
+        // 用户看到的就是"打开一个网站，先跳到咱们的加载页，又跳回百度"
+        // （2026-12-05 用户报）。活动页还没画出第一帧的那段空白由不透明背板兜底
+        // （见 setBackdropView），绝不会露出别的标签页。
+        beginNav();
       }
     }
 
@@ -6604,23 +6361,11 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         try { view.webContents.debugger.detach(); } catch(e) {}
         view.webContents.close();
       }
-      // window.open 收养来的页：那个隐藏的壳窗口只为承载这一页而存在（见
-      // did-create-window），页关掉它就没用了 —— 不销毁的话每开一个弹窗就留一个
-      // 看不见的窗口，越积越多。
-      try {
-        const shell = view.__popupShell;
-        if (shell && !shell.isDestroyed()) shell.destroy();
-      } catch (_) { /* 已经没了 */ }
     } finally {
       flightEnd(flight);
     }
     this.tabs.delete(tabId);
     this._forgetTab(tabId);
-    // window.open 垫片记账：这个 tab 若是某次 window.open 的目标，token 已
-    // 失去意义（nav 到达也只会在上面打一行 warn），清掉防止 Map 无限增长。
-    for (const [token, entry] of this._windowOpenTokens) {
-      if (entry.tabId === tabId) this._windowOpenTokens.delete(token);
-    }
     // per-tab 纯容器的清理由 shared/tab_state.cjs 的 PER_TAB 表统一执行
     // （唯一清单）。这里不再逐行 delete：两处清单一定会分叉 —— Bug 5 与
     // 2026-10-30 评估各漏一次，就是这么漏的。有副作用的步骤（detach 调试器、
@@ -7645,90 +7390,6 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         return p;
       }
     } catch (e) { /* mid-navigation / already-attached elsewhere; skip this tab */ }
-  }
-
-  // window.open 垫片注入（见 window_open_shim_source.js 顶部注释）。
-  // contextIsolation 下 preload 改不了页面可见的 window.open，只能经
-  // Page.addScriptToEvaluateOnNewDocument 注入主 world。
-  //
-  // ⚠️ 必须在 renderer 就绪后调用：未导航的空 webContents 上 CDP 命令无人
-  // 处理会挂住（实测 Page.enable 1.5s 不 resolve）。newTab 的做法是先
-  // load about:blank，did-finish-load 后再调这里。
-  // 幂等：每个 tab 只注册一次（_windowOpenShimTabs 记账）；跨导航自动保留
-  // 正是 addScriptToEvaluateOnNewDocument 的语义，不需要重复注册。
-  // 新 tab 的占位页 URL：有目标地址时用 loading.html（把白屏变成可诊断的
-  // "正在打开 <url>"），无目标地址时保持 about:blank（window.open("") 的
-  // 占位 tab 要停在这里等站点赋 location，不能显示成"正在打开"）。
-  _loadingPlaceholderUrl(targetUrl) {
-    // 用 pathToFileURL 而不是 'file://' + path：打包后的路径含空格
-    // （/Applications/AI Browser.app/...），手拼出来的 URL 与 Chromium 报回来的
-    // 一个是字面空格、一个是 %20，任何"字符串相等"的判据都会失效。详见
-    // shared/placeholder.cjs 顶部（v2.3.0 的事故）。
-    return placeholder.placeholderUrlFor(path.join(__dirname, '../renderer/loading.html'), targetUrl);
-  }
-
-  /**
-   * 这个 URL 的站点要不要 window.open 垫片（AI_BROWSER_POPUP_SHIM）。
-   *
-   * 默认**关**：垫片替换的是页面可见的原生 `window.open`，站点一次 toString
-   * 就看得见；而它服务的只是一个很窄的老站写法（`window.open("")` 之后
-   * 给返回的窗口赋 location）。把全站付的指纹代价换成按域开，值。
-   * 老站模式在原生路径下的表现回到垫片出现之前：window.open 返回 null。
-   */
-  _popupShimWanted(url) {
-    const policy = identityUtil.parseHostSwitch(process.env.AI_BROWSER_POPUP_SHIM);
-    if (policy.mode === 'all') return true;
-    if (policy.mode === 'off') return false;
-    let host = '';
-    try { host = new URL(url).hostname; } catch (_) { /* 空 url / 相对地址：按未命中 */ }
-    return identityUtil.hostMatches(host, policy.hosts);
-  }
-
-  _ensureWindowOpenShim(tabId, view, url) {
-    const targetUrl = url || (() => {
-      try { return view && view.webContents ? view.webContents.getURL() : ''; } catch (_) { return ''; }
-    })();
-    if (!this._popupShimWanted(targetUrl)) return Promise.resolve(false);
-    if (this._windowOpenShimTabs.has(tabId)) return Promise.resolve(true);
-    this._windowOpenShimTabs.add(tabId);
-    // async IIFE：注入要 await（Page.enable → addScript 有序），但函数本身
-    // 仍返回 Promise（调用方 .finally 等它）。
-    return (async () => {
-      try {
-        const wc = view.webContents;
-        if (!wc || typeof wc.debugger?.attach !== 'function') return false;
-        if (!this._cdpTabs.has(tabId)) {
-          wc.debugger.attach('1.3');
-          const entry = { wc, domains: new Set() };
-          this._cdpTabs.set(tabId, entry);
-          wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
-        }
-        // ⚠️ 必须先 Page.enable：Page 域 agent 未启用时，
-        // addScriptToEvaluateOnNewDocument 发出去会**挂住不回**（实测 1.5s
-        // 超时也不 resolve，首屏页面因此永远拿不到垫片）。enable 后再注入。
-        await withDeadline(
-          wc.debugger.sendCommand('Page.enable'),
-          1500,
-          'window_open_page_enable'
-        );
-        await withDeadline(
-          wc.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-            source: WINDOW_OPEN_SHIM_SOURCE,
-            runForSubFrames: true,
-          }),
-          1500,
-          'window_open_shim_inject'
-        );
-        return true;
-      } catch (e) {
-        // 失败时撤掉记账：留着就等于给这个 tab 判了"永久无垫片"。
-        // 撤掉后下一次 window.open 还有机会补上（CDP 偶发挂住是环境问题，
-        // 不是这个 tab 的固有属性）。
-        this._windowOpenShimTabs.delete(tabId);
-        console.error('[window_open] shim inject failed:', tabId, e && e.message);
-        return false;
-      }
-    })();
   }
 
   /**

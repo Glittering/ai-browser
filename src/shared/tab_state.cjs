@@ -35,8 +35,6 @@ const PER_TAB = [
   { field: '_tabUsedAt' },
   // ---- window.open 垫片记账 ----
   { field: '_openedTabs' },          // 键 = 发起 window.open 的那个 tab
-  { field: '_windowOpenShimTabs' },
-  { field: '_windowOpenShimReady' },
   { field: '_popupRects' },          // 这一页是浮层时它请求的矩形；漏清 = 新 tab 继承弹窗尺寸
   { field: '_mutedTabs' },           // Set：被我们按住声音的页；漏清 = 新 tab 生下来就"没声音"，而没人按住过它
   { field: '_tabHasDraft' },         // 这一页有没提交的输入（淘汰保护）；漏清 = 新 tab 永远挤不掉
@@ -87,7 +85,6 @@ const NOT_PER_TAB = {
   _hookedSessions: '键是 Electron Session（身份池），由 installSessionHooks 去重；一个池关掉所有 tab 也仍然存在',
   _keyToGroup: '键是 agent 的 groupKey（进程级身份），值是 groupId；由 _pruneKeyMap 清掉指向已删组的条目，与单个 tab 无关',
   _groupIdent: '键是 scope（agent 身份）或 groupId，值是编号/颜色；专为"组被回收后再次出现"保留，按条数上限淘汰，绝不能随 tab 关闭清',
-  _windowOpenTokens: '值是 {tabId}，closeTab 里手写遍历清（结构不是直接 tabId）',
   _snapshots: '值是 {tab, ...}，_cleanupTabResources 里手写遍历清（结构不是直接 tabId）',
   _networkRequestMap: '值是 {tabId, ...}，_cleanupTabResources 里手写遍历清',
   _cdpTabs: '值是 {wc}，清理前必须 debugger.detach()（有副作用，不能放进纯函数）',

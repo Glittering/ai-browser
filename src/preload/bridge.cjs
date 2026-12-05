@@ -8,7 +8,6 @@ const { contextBridge, ipcRenderer } = require("electron");
 const { extractTree, extractPageContext } = require("./extractor.cjs");
 const { executeAction } = require("./actions.cjs");
 const { startTracking } = require("./watcher.cjs");
-const identityUtil = require("../shared/browser_identity.cjs");
 
 // Watch event → push to main via IPC
 function sendEvent(event, data) {
@@ -27,19 +26,13 @@ function sendEvent(event, data) {
 // 我们的界面页需要它（下载结果页查进度、window.open 垫片发导航），
 // 站点页面不需要，就一律不给。
 //
-// file: 协议覆盖 loading / error / download 这些我们自己的页面；站点侧只有当
-// 这个 host 显式开了 window.open 垫片（AI_BROWSER_POPUP_SHIM）才给，因为垫片
-// 本体在主 world，只能经这个桥把消息送出来。
+// file: 协议覆盖 loading / error / download 这些我们自己的页面。站点页面一律不给：
+// 以前为了让 window.open 垫片把消息送出来，对白名单站点暴露过；垫片已经删掉
+// （window.open 改由 Electron 的 allow + did-create-window 接管），这条口子一起关。
 function shouldExposeBridge() {
   var href = '';
   try { href = window.location.href || ''; } catch (e) { return false; }
-  if (href.indexOf('file:') === 0) return true;
-  var host = '';
-  try { host = new URL(href).hostname; } catch (e) { return false; }
-  var policy = identityUtil.parseHostSwitch(process.env.AI_BROWSER_POPUP_SHIM);
-  if (policy.mode === 'all') return true;
-  if (policy.mode === 'hosts') return identityUtil.hostMatches(host, policy.hosts);
-  return false;
+  return href.indexOf('file:') === 0;
 }
 
 const BRIDGE_SURFACE = {
@@ -48,21 +41,6 @@ const BRIDGE_SURFACE = {
   // 撞上在途的 getTree，让 agent 读到一棵伪造的树（把"确认支付"换成"取消"这类）。
   // 生产代码里没有任何调用方 —— 我们自己回树走的是本文件内部的 `ipcRenderer.send`，
   // 页面不需要这个能力。2026-10-31 删除，并由 tests/test_bridge_surface.js 钉住白名单。
-  //
-  // window.open 垫片的桥（主 world 侧脚本见 main/window_open_shim_source.js）。
-  // contextIsolation 下 preload 改不了页面的 window.open（那是 isolated
-  // world 的 window），所以垫片本体由 CDP 注入进主 world，只把这一个
-  // 出口经 contextBridge 暴露给它。
-  // ⚠️ arity 必须固定为 5：contextBridge 两岸参数数量不一致时调用会抛错
-  // （实测：垫片少传一个参数 → 抛错被 catch 吞掉 → window.open 静默返回
-  // null，站点拿到的还是"弹窗被拦"的老症状）。垫片侧所有调用都传满 5 个。
-  // 第 5 个是站点写的窗口特性串（window.open 第三参数）—— 主进程据此判断
-  // 这一发是不是浮层（width/height）；丢掉它弹窗会长成整号标签页（2026-11-02）。
-  windowOpenBridge: function(op, token, url, name, features) {
-    if (op === 'open') ipcRenderer.send('ai:window_open', { token: token, url: url, name: name || '', features: features || '' });
-    else if (op === 'nav') ipcRenderer.send('ai:window_open_nav', { token: token, url: url });
-    else if (op === 'close') ipcRenderer.send('ai:window_open_close', { token: token });
-  },
   // 我们自己的界面页（renderer/download.html）用的最小通道：
   // 查这条下载的进度、打开文件、在 Finder 中显示。
   // 站点页面既拿不到这个桥（shouldExposeBridge），主进程侧也仍然校验 sender
