@@ -752,6 +752,25 @@ function createWindow() {
 
   // Init PageManager
   pageManager = PageManager.getInstance(mainWindow);
+  // 页面背板：一层不透明 View，z 序固定在后台标签页之上、活动页之下。
+  //
+  // 为什么是结构性的：所有标签页视图都挂在同一块 bounds 上，靠 z 序决定谁可见。
+  // 导航刚开始时活动视图可能一帧都不给，合成器就拿**紧下面那张视图**的像素来填 ——
+  // 用户看到的是"地址已经是 toutiao，画面还是点之前的百度"。
+  // 给活动页垫一张白板，"谁可见"就只有 activeTab 一个真相；不需要在每条导航
+  // 路径上补重绘/占位页（那些都只是让两份真相勉强对上）。
+  try {
+    // 必须是**会画帧**的视图：裸 View 的 setBackgroundColor 在 Electron 45 上
+    // 不产生合成帧（实测：背板在 z 序里、bounds 也对，加载期照样露出上一页）。
+    // 一张只画白的 data URL，一次加载、永不导航，代价约等于零。
+    const backdrop = createView({ webPreferences: { nodeIntegration: false, contextIsolation: true } });
+    backdrop.setBackgroundColor('#FFFFFF');
+    backdrop.webContents.loadURL('data:text/html,<html><body style="margin:0;background:%23fff"></body></html>').catch(() => {});
+    pageManager.setBackdropView(backdrop);
+  } catch (e) {
+    // 背板只是兜底画布：造不出来就退回旧行为，绝不能因此让窗口开不起来。
+    recordError('page_backdrop_failed', { error: String((e && e.message) || e) });
+  }
   // 渲染路径是"硬件合成"还是"软件合成"，直接决定绘制异常的面貌（见
   // disableHardwareAcceleration 一段）。让外部能查到这一位：ui.server_info 会带出来，
   // 否则"页面上这一帧的问题"和"这条路的问题"永远分不开。

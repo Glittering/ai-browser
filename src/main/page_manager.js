@@ -264,6 +264,12 @@ class PageManager {
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
+    // 挡在"后台标签页"和"活动标签页"之间的不透明背板（index.js 注入）。
+    // 为什么必须有：所有标签页视图都挂在同一块 bounds 上、靠 z 序决定谁可见。
+    // 导航刚开始时活动视图可能一帧都不给，合成器就拿**它下面那张视图**的像素
+    // 来填 —— 用户看到的是"地址已经是 toutiao，画面还是上一页百度"。
+    // 把一层白板固定在活动页紧下方，"谁可见"就只有一个真相：activeTab。
+    this._backdrop = null;
     // 人点「+」/关掉最后一页时补出来的那一页开在哪（index.js 注入 START_URL）。
     // 为什么放在这里而不是把 START_URL 传进 closeTab：closeTab 会被 agent、
     // 淘汰、窗口收尾很多条路调用，只有"补一页"这一个动作需要它。
@@ -1472,9 +1478,33 @@ class PageManager {
 
   _layoutAllViews(bounds) {
     const box = this._viewBounds(bounds);
+    // 背板按"整号内容区"摆，不按某个弹窗页的小矩形 —— 它是兜底画布，
+    // 不是任何一页的替代。几何仍只有 _viewBounds 一个公式（别在这里抄第二份）。
+    if (this._backdrop) {
+      try { this._backdrop.setBounds(box); } catch (_) { /* 窗口正在销毁 */ }
+    }
     for (const [id, view] of this.tabs) {
       view.setBounds(this._expectedBounds(id, box));
     }
+  }
+
+  /**
+   * 注入"页面背板"：一层不透明 View，z 序固定在后台标签页之上、活动页之下。
+   *
+   * 这是结构性修复，不是给某次导航补重绘：活动页一帧不给时，合成器露出的是
+   * 紧下面那张视图 —— 原来那就是用户上一个看的页面。现在那里永远是白板。
+   * 没注入（单测/老入口）时行为与以前完全一致，不会让调用方必须传它。
+   */
+  setBackdropView(view) {
+    this._backdrop = view || null;
+    if (!this._backdrop || !this.window) return false;
+    try {
+      if (typeof this._backdrop.setBackgroundColor === 'function') this._backdrop.setBackgroundColor('#FFFFFF');
+      this._backdrop.setBounds(this._contentBox());
+    } catch (_) { /* 老内核没有这个 API / 窗口正在销毁 */ }
+    attach(this.window, this._backdrop);
+    if (this.activeTab !== null) this._raiseView(this._getView(this.activeTab));
+    return true;
   }
 
   // === Tab management ===
@@ -5404,79 +5434,73 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const wc0 = view.webContents;
     const targetUrl = url || null;
     if (wc0 && !wc0.isDestroyed()) {
-      // 还没发起真实导航：停在占位页等垫片注入。
-      this._tabNavState.set(tabId, 'pending');
-      // 垫片就绪信号：先挂上去，再去加载 about:blank。顺序不能反 ——
-      // ai:window_open_nav 可能在这一行之后立刻到达（IPC 保序，但它不等我们）。
+      // 垫片就绪信号先挂（ai:window_open_nav 可能在下一行就到），
+      // 但**不是每个新页都要等它**：白名单没命中时它是个立即 resolve 的空壳。
       let signalReady = () => {};
       const ready = new Promise((resolve) => { signalReady = resolve; });
       this._windowOpenShimReady.set(tabId, ready);
-      // 占位页地址：proceed 要用它判断"这一页还在不在等我"。
-      const placeholderUrl = this._loadingPlaceholderUrl(targetUrl);
-      let proceeded = false;
-      const proceed = () => {
-        if (proceeded) return;
-        proceeded = true;
-        Promise.resolve(this._ensureWindowOpenShim(tabId, view, targetUrl))
-          .finally(() => {
-          // 失败也放行：宁可这个 tab 没有垫片，也不能把它卡在占位页。
-          signalReady();
-          if (targetUrl && wc0 && !wc0.isDestroyed()) {
-            // ⚠️ 延迟到达的 proceed **绝不能覆盖已经发生的真实导航**。
-            //
-            // 实测（2026-10-28，npm run background 在 v2.2.0 上同样复现）：
-            // 垫片安装偶尔会挂十几秒，这期间 agent 已经把这一页导航走了；
-            // 等它终于 resolve，下面这行 loadURL(启动页) 又把页面盖回去 ——
-            // 表现是"打开的是目标页，下一刻自己跳回首页"，读到的树也成了首页的。
-            // 判据只看一句：现在还在占位页上吗？不在就什么都不做。
-            // 注意判据在 shared/placeholder.cjs 里（按文件名，不按字符串相等）——
-            // 这里踩过两次：收紧成"必须等于占位页"会让新标签页永远卡住，
-            // 而字符串相等在打包路径含空格时恒为 false。
-            if (!placeholder.isPlaceholderUrl(wc0.getURL())) return;
-            // 让"正在加载"可被观测：白屏最贵的地方不是慢，是慢得无法和
-            // "开错了"区分（见 listTabs 的 state 字段）。
-            this._tabNavState.set(tabId, 'loading');
-            this._pendingNavUrl.set(tabId, targetUrl);
-            // 三个出口，和 navigate() 对称：did-finish-load / did-fail-load / 超时兜底。
-            // 只有第一个的话，这一发 loadURL 一旦失败（域名不存在、连接超时、被我们
-            // 的错误页接管），state 就永久停在 'loading' —— pendingNavUrl() 的闸门是
-            // "仍在 loading"，跟着一起失效，地址栏于是永远挂着一个不会 commit 的目标
-            // （2026-11-02 补，这是既有状态机的洞，pending_url 只是继承了它）。
-            // 每个出口先确认"这一发还是我的导航"：被别的导航盖掉时（did-fail-load 的
-            // -3 ERR_ABORTED 就是这么来的）不能替后来的那次把状态改掉。
-            const settle = () => {
-              if (this._pendingNavUrl.get(tabId) !== targetUrl) return;
-              this._pendingNavUrl.delete(tabId);
-              if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
-            };
-            wc0.once('did-finish-load', settle);
-            wc0.once('did-fail-load', settle);
-            const fallback = setTimeout(settle, 20000);
-            if (fallback.unref) fallback.unref();
-            wc0.loadURL(targetUrl).catch(() => {});
-          } else {
-            // 无目标 URL 的占位 tab（window.open("") 的老站模式）：它本来就
-            // 要停在这里等站点赋 location，不算"卡住"，但也不是就绪。
-            this._tabNavState.set(tabId, 'blank');
-          }
-        });
+
+      // "发起这一页的第一次真实导航"的唯一出口。
+      // 有没有垫片等待都只走这里：loading / pending / settle 只在一处写，
+      // 不存在"占位页那条路比 navigate() 少一个出口"的分叉。
+      const beginNav = (guardPlaceholder) => {
+        if (!wc0 || wc0.isDestroyed()) return;
+        // 迟到的 proceed 绝不能覆盖已经发生的真实导航（2026-10-28 事故）。
+        // 判据按文件名，不按字符串相等（打包路径含空格时字符串相等恒 false）。
+        if (guardPlaceholder && !placeholder.isPlaceholderUrl(wc0.getURL())) return;
+        if (!targetUrl) {
+          // window.open("") 的占位 tab：停在 about:blank 等站点赋 location。
+          this._tabNavState.set(tabId, 'blank');
+          return;
+        }
+        this._tabNavState.set(tabId, 'loading');
+        this._pendingNavUrl.set(tabId, targetUrl);
+        // 三个出口，和 navigate() 对称：did-finish-load / did-fail-load / 超时兜底。
+        // 每个出口先确认"这一发还是我的导航"：被后来的导航盖掉时不能替它改状态。
+        const settle = () => {
+          if (this._pendingNavUrl.get(tabId) !== targetUrl) return;
+          this._pendingNavUrl.delete(tabId);
+          if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
+        };
+        wc0.once('did-finish-load', settle);
+        wc0.once('did-fail-load', settle);
+        const fallback = setTimeout(settle, 20000);
+        if (fallback.unref) fallback.unref();
+        wc0.loadURL(targetUrl).catch(() => {});
       };
-      // 兜底：占位页的 did-finish-load 万一来不了（renderer 异常、
-      // 视图尚未 attach 等），也不能把真实导航永久挂住——1.2s 后照常放行，
-      // 最坏退化成"首屏没有垫片"（与修复前一致），而不是打不开页面。
-      const guard = setTimeout(proceed, 1200);
-      if (guard.unref) guard.unref();
-      // ⚠️ 占位页用 loading.html 而不是 about:blank（2026-10-24 修）。
-      //
-      // 这段等待原本是纯白的 about:blank。快站约 4s，慢站实测 70s（GitHub
-      // OAuth 直到 ERR_CONNECTION_TIMED_OUT 才切到错误页）—— 用户和 agent
-      // 看到的都是"弹出来一个空白页面"，和"垫片没把导航发出去"那个老 bug
-      // （某教学平台"进入学习"）在现象上完全一样，无法区分。
-      // loading.html 只做展示（目标地址 + 转圈），不发请求不跳转，真实导航
-      // 仍由上面的 proceed 发起。无目标 URL 的占位 tab（window.open("") 的
-      // 老站模式）保持 about:blank：它本来就要停在这里等 location 赋值。
-      wc0.loadURL(placeholderUrl).catch(() => {});
-      wc0.once('did-finish-load', () => { clearTimeout(guard); proceed(); });
+
+      if (!this._popupShimWanted(targetUrl)) {
+        // 默认路径：垫片本来就关着，没有任何理由先把页面换成 loading.html。
+        // 旧实现无条件走"占位页 → did-finish-load → 真实导航"：一次点击多出
+        // 两份文档、两次可感知的切换，地址栏先变成目标、画面还停在旧页，
+        // 用户看到的就是"打开一个网站，先跳到咱们的加载页，又跳回百度"
+        // （2026-12-05 用户报）。直接导航；活动页还没画出第一帧的那段空白
+        // 由不透明背板兜底（见 setBackdropView），绝不会露出别的标签页。
+        signalReady();
+        beginNav(false);
+      } else {
+        // 只有确实要装垫片时才先垫一份文档：CDP 命令在未导航的空
+        // webContents 上会挂住（实测 Page.enable 1.5s 不回），必须先有 document。
+        this._tabNavState.set(tabId, 'pending');
+        const placeholderUrl = this._loadingPlaceholderUrl(targetUrl);
+        let proceeded = false;
+        const proceed = () => {
+          if (proceeded) return;
+          proceeded = true;
+          Promise.resolve(this._ensureWindowOpenShim(tabId, view, targetUrl))
+            .finally(() => {
+              // 失败也放行：宁可没有垫片，也不能把 tab 卡在占位页。
+              signalReady();
+              beginNav(true);
+            });
+        };
+        // 占位页的 did-finish-load 万一来不了也不能永久挂住：1.2s 后照常放行。
+        const guard = setTimeout(proceed, 1200);
+        if (guard.unref) guard.unref();
+        // loading.html 只做展示（目标地址 + 转圈），不发请求不跳转。
+        wc0.loadURL(placeholderUrl).catch(() => {});
+        wc0.once('did-finish-load', () => { clearTimeout(guard); proceed(); });
+      }
     }
 
     // ⚠️ 导航事件**不挂任何重绘**（2026-10-25 修）。
@@ -6611,6 +6635,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    */
   _raiseView(view) {
     if (!view || !this.window) return;
+    // 先摆背板，再摆活动页 = 两层一起当"可见性"的唯一入口。
+    // 顺序不能反：背板一上来就把所有后台视图压在下面，活动页再盖住背板。
+    // 导航中活动页没有帧时，露出来的是那张永不导航的白页，不是另一个标签页
+    // （背板必须是会画帧的 WebContentsView，裸 View 的 background 不画帧）。
+    if (this._backdrop) {
+      try { raise(this.window, this._backdrop); } catch (_) { /* 已销毁 */ }
+    }
     try { raise(this.window, view); } catch (_) { /* 已销毁 */ }
   }
 
@@ -6859,6 +6890,18 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         try { views[id] = view.getBounds(); } catch (_) { /* 视图已销毁 */ }
       }
       out.views = views;
+      // 背板诊断：z 序错一层，页面加载期就会露出别人的标签页；没有这个字段，
+      // "背板没生效"和"背板没画"在截图上长得一模一样。
+      try {
+        const kids = this.window.contentView && this.window.contentView.children || [];
+        out.backdrop = {
+          present: !!this._backdrop,
+          attached: !!this._backdrop && kids.indexOf(this._backdrop) >= 0,
+          index: this._backdrop ? kids.indexOf(this._backdrop) : -1,
+          children: kids.length,
+          bounds: this._backdrop ? this._backdrop.getBounds() : null,
+        };
+      } catch (_) { /* 窗口已销毁 */ }
       return out;
     };
     if (!next || typeof next !== 'object') return snapshot();

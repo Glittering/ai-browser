@@ -550,16 +550,15 @@ describe('加载窗口期的目标地址（_pendingNavUrl / pendingNavUrl）', (
   });
 });
 
-describe('占位页那一发导航的状态机出口（newTab 的 proceed）', () => {
-  // newTab 先加载占位页、等垫片就绪，才发真实导航。这一次的 loading / pending
-  // 由 proceed 自己写、自己清 —— 它比 navigate() 少一个出口，失败一次就永久卡住
+describe('首次真实导航的状态机出口（newTab → beginNav）', () => {
+  // 默认路径不再经过占位页：newTab 直接发真实导航。loading / pending 由
+  // beginNav 写、由三个出口清 —— 只有一处状态机，失败一次不能永久卡住
   // （2026-11-02：状态机停在 'loading'，pendingNavUrl 的闸门跟着失效）。
   const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-  it('PM-19 占位页导航失败：不留在 loading，pending 地址跟着消失', async () => {
+  it('PM-19 首次导航失败：不留在 loading，pending 地址跟着消失', async () => {
     const tid = pm.newTab('https://target.example/');
     const wc = pm.tabs.get(tid).webContents;
-    wc.emit('did-finish-load');   // 占位页加载完成 → proceed 发出真实导航
     await flush();
 
     expect(pm._tabNavState.get(tid)).toBe('loading');
@@ -577,7 +576,6 @@ describe('占位页那一发导航的状态机出口（newTab 的 proceed）', (
   it('PM-20 这一发失败不替接管它的导航改状态（settle 的"还是我的吗"判据）', async () => {
     const tid = pm.newTab('https://target.example/');
     const wc = pm.tabs.get(tid).webContents;
-    wc.emit('did-finish-load');
     await flush();
 
     // 另一次导航接管：pending 换成新目标，state 仍是 loading。
@@ -587,6 +585,69 @@ describe('占位页那一发导航的状态机出口（newTab 的 proceed）', (
 
     expect(pm.pendingNavUrl(tid), '清了别人的 loading，地址栏就退回旧页').toBe('https://other.example/');
     expect(pm._tabNavState.get(tid)).toBe('loading');
+  });
+
+  it('PM-66 默认路径：第一发就是目标 URL，不再先加载咱们的 loading.html', () => {
+    const tid = pm.newTab('https://target.example/');
+    const wc = pm.tabs.get(tid).webContents;
+    expect(wc.url, '新标签页不许先跳一版占位页再跳目标（一次点击两份文档）')
+      .toBe('https://target.example/');
+    expect(pm._tabNavState.get(tid)).toBe('loading');
+    expect(pm.pendingNavUrl(tid)).toBe('https://target.example/');
+  });
+
+  it('PM-67 只有真要装垫片时才保留占位页（AI_BROWSER_POPUP_SHIM=all）', async () => {
+    const old = process.env.AI_BROWSER_POPUP_SHIM;
+    process.env.AI_BROWSER_POPUP_SHIM = 'all';
+    try {
+      const tid = pm.newTab('https://legacy.example/');
+      const wc = pm.tabs.get(tid).webContents;
+      expect(wc.url).toContain('/renderer/loading.html?');
+      wc.emit('did-finish-load');
+      await flush();
+      await flush();
+      expect(wc.url).toBe('https://legacy.example/');
+    } finally {
+      if (old === undefined) delete process.env.AI_BROWSER_POPUP_SHIM;
+      else process.env.AI_BROWSER_POPUP_SHIM = old;
+    }
+  });
+});
+
+describe('页面背板：z 序里活动页紧上方永远是白板，不是另一个标签页', () => {
+  function withBackdrop() {
+    const backdrop = { setBackgroundColor: () => {}, setBounds: () => {} };
+    pm.setBackdropView(backdrop);
+    return backdrop;
+  }
+
+  it('PM-68 新标签页：contentView 末尾两层 = [背板, 活动页]', () => {
+    const backdrop = withBackdrop();
+    const a = pm.newTab('https://a.example/');
+    const b = pm.newTab('https://b.example/');
+    const children = pm.window.contentView.children;
+    expect(children[children.length - 2], '活动页底下必须是背板（否则导航无帧时透出上一页）').toBe(backdrop);
+    expect(children[children.length - 1]).toBe(pm.tabs.get(b));
+    expect(pm.tabs.has(a)).toBe(true);
+  });
+
+  it('PM-69 切标签页也重新压住后台页：背板不会留在某一页上面', () => {
+    const backdrop = withBackdrop();
+    const a = pm.newTab('https://a.example/');
+    pm.newTab('https://b.example/');
+    pm.setActive(a);
+    const children = pm.window.contentView.children;
+    expect(children[children.length - 2]).toBe(backdrop);
+    expect(children[children.length - 1]).toBe(pm.tabs.get(a));
+  });
+
+  it('PM-70 背板按内容区摆，不跟某个弹窗页缩小（它是兜底画布）', () => {
+    const backdrop = { setBackgroundColor: () => {}, setBounds: (b) => { backdrop.bounds = b; } };
+    pm.setBackdropView(backdrop);
+    pm.newTab('https://popup.example/', { popupRect: { x: 10, y: 84, width: 300, height: 200 } });
+    pm._layoutAllViews(pm.window.getContentBounds());
+    expect(backdrop.bounds.width).toBe(1280);
+    expect(backdrop.bounds.height).toBe(800 - config.tabBarHeight);
   });
 });
 
