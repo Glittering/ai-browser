@@ -2614,7 +2614,19 @@ class PageManager {
     const url = String(guest.getURL() || intent.plannedUrl || '');
     let view = null;
     try {
-      view = createView({ webContents: guest });
+      // The WebContentsView must receive the same preload/security preferences as the
+      // guest was created with. Passing only { webContents } silently drops preload on
+      // subsequent document navigations after adoption (reproduced on Electron 45.5.0).
+      // Keep this aligned with overrideBrowserWindowOptions.webPreferences below.
+      view = createView({
+        webContents: guest,
+        webPreferences: {
+          preload: this._preloadPath,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: false,
+        },
+      });
     } catch (e) {
       // 收不成一页（后台窗口正在销毁等）：关掉那个孤儿，别留一个看不见的页面。
       recordError('popup_adopt_failed', {

@@ -56,6 +56,8 @@ if (window.opener) { try { window.opener.postMessage('ARRIVED:${title}', '*'); }
 </script>
 </body></html>`;
 
+let crossOriginRedirect = null;
+
 const FIXTURES = {
   '/a.html': LAYER('第一层', '/l1.html', 'FIRST-LAYER'),
   '/l1.html': LAYER('第二层', '/l2.html', 'SECOND-LAYER'),
@@ -76,6 +78,11 @@ const FIXTURES = {
 </body></html>`,
   '/small.html': `<!doctype html><html><head><meta charset="utf-8"><title>small</title></head><body>
 <h1>POPUP-TARGET</h1></body></html>`,
+  '/after-same.html': `<!doctype html><html><head><meta charset="utf-8"><title>AFTER-SAME</title></head><body>
+<h1>AFTER-SAME-ORIGIN-NAVIGATION</h1><button>same-origin marker</button>
+<a href="/login-redirect.html" id="login-continue">继续登录（跨站重定向）</a></body></html>`,
+  '/after-cross.html': `<!doctype html><html><head><meta charset="utf-8"><title>AFTER-CROSS</title></head><body>
+<h1>AFTER-CROSS-ORIGIN-NAVIGATION</h1><button>cross-origin marker</button></body></html>`,
   // 同一手势里连开两次：这是"点一下开两个一样的标签"的最小复现
   // （百度热搜那条：`<li onclick>` 里 window.open，里面还有 `<a target=_blank>`）。
   // 内核里首个 window.open 消费掉这次 transient activation，第二个因"没有用户手势"
@@ -111,6 +118,10 @@ function startServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const url = (req.url || '/').split('?')[0];
+      if (url === '/login-redirect.html' && crossOriginRedirect) {
+        res.writeHead(302, { Location: crossOriginRedirect, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
       const body = FIXTURES[url];
       if (body === undefined) { res.writeHead(404); return res.end('nf'); }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -259,9 +270,14 @@ async function clickGo(b, tabId, text = '进入学习') {
 
 // ---------------------------------------------------------------- main
 async function main() {
+  // Two loopback-only listeners provide two distinct origins without exposing the
+  // fixture server on the LAN (different ports are different origins).
+  const crossServer = await startServer();
   const server = await startServer();
   const HOST = `http://127.0.0.1:${server.address().port}`;
-  console.log(`fixture @ ${HOST}`);
+  const CROSS_HOST = `http://127.0.0.1:${crossServer.address().port}`;
+  crossOriginRedirect = `${CROSS_HOST}/after-cross.html`;
+  console.log(`fixture @ ${HOST} (cross-origin @ ${CROSS_HOST})`);
 
   if (!(await harness.waitPortFree(WS_PORT, 15000))) {
     console.error('!! port ' + WS_PORT + ' 一直被占用 —— 换一个 AI_BROWSER_PORT，或先杀掉占用它的进程');
@@ -332,6 +348,45 @@ async function main() {
       try { paint = unwrap(await b.call('ui.paint_check', { tab: child.id, heal: false })); } catch (_) { paint = null; }
       const hasFrame = !!(paint && paint.blank === false);
       check('L1 ★ 这一页有自己的帧（不是白背板）', hasFrame, JSON.stringify(paint || {}).slice(0, 140));
+
+      // The adopted guest must retain its preload over every new document.
+      // This covers agent-driven navigation, a page-initiated login redirect,
+      // cross-origin destination, and a subsequent reload on the same guest.
+      console.log('\n[PRELOAD-NAV] 收编后的同一 guest 连续导航/reload');
+      const sameUrl = `${HOST}/after-same.html`;
+      const sameNav = unwrap(await b.call('ui.navigate', { tab: child.id, url: sameUrl, wait_until: 'load' }));
+      const sameSeen = await waitUrl(b, child.id, /after-same\.html/);
+      check('PRELOAD-NAV same-origin 导航完成', !!sameNav && sameNav.ok !== false && /after-same\.html/.test(String(sameSeen)),
+        JSON.stringify({nav: sameNav, url: sameSeen}));
+      let sameTree = null;
+      try { sameTree = unwrap(await b.call('ui.get_tree', { tab: child.id, subset: 'interactive' }, 9000)); } catch (_) {}
+      check('PRELOAD-NAV same-origin 导航后 ai:tree 仍工作',
+        !!(sameTree && sameTree.tree), JSON.stringify(sameTree && sameTree.error || 'no tree'));
+
+      // A real link click in the adopted page hits an HTTP 302 and lands on another
+      // loopback origin (different port). This models sign-in/SSO redirects.
+      const continueId = findClickable(sameTree && sameTree.tree, '继续登录');
+      check('PRELOAD-NAV 登录重定向链接存在', !!continueId, String(continueId));
+      const redirectClick = continueId
+        ? unwrap(await b.call('ui.act', { tab: child.id, action: 'click', target: continueId }))
+        : null;
+      const crossSeen = await waitUrl(b, child.id, /after-cross\.html/);
+      check('PRELOAD-NAV 点击登录链接后跨源重定向完成',
+        !!redirectClick && redirectClick.success !== false && /after-cross\.html/.test(String(crossSeen)),
+        JSON.stringify({click: redirectClick, url: crossSeen}));
+      let crossTree = null;
+      try { crossTree = unwrap(await b.call('ui.get_tree', { tab: child.id, subset: 'interactive' }, 9000)); } catch (_) {}
+      check('PRELOAD-NAV 跨源重定向后 ai:tree 仍工作',
+        !!(crossTree && crossTree.tree), JSON.stringify(crossTree && crossTree.error || 'no tree'));
+
+      const crossUrl = `${CROSS_HOST}/after-cross.html`;
+      const reloadNav = unwrap(await b.call('ui.navigate', { tab: child.id, url: crossUrl, wait_until: 'load' }));
+      await sleep(500);
+      let reloadTree = null;
+      try { reloadTree = unwrap(await b.call('ui.get_tree', { tab: child.id, subset: 'interactive' }, 9000)); } catch (_) {}
+      check('PRELOAD-NAV 跨源页面再次加载后 ai:tree 仍工作',
+        !!reloadNav && reloadNav.ok !== false && !!(reloadTree && reloadTree.tree),
+        JSON.stringify({nav: reloadNav, tree: !!(reloadTree && reloadTree.tree)}));
 
       for (const t of [grand, child]) if (t) await b.call('ui.close_tab', { tab: t.id });
     }
@@ -442,6 +497,7 @@ async function main() {
   }
   b.close();
   server.close();
+  crossServer.close();
   guard.killChild(child);
   await sleep(300);
   process.exit(FAIL > 0 ? 1 : 0);

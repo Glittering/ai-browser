@@ -638,6 +638,12 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const fresh = tabs[tabs.length - 1];
     const view = pm.tabs.get(fresh.id);
     expect(view.webContents, '★ 收编的是内核建的那个 webContents（不是新建一个）').toBe(guest);
+    expect(view.opts.webPreferences, '接管现有 guest 时必须显式保留后续导航所需的 preload 与安全设置').toEqual({
+      preload: pm._preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    });
     expect(view.bounds, '挂进窗口才有合成表面').toBeTruthy();
     expect(fresh.group, '归属跟打开它的那一页走').toBe(pm.groupOfTab(opener));
     const opened = pm._openedTabs.get(opener);
