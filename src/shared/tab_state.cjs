@@ -41,6 +41,7 @@ const PER_TAB = [
   // ---- 导航状态机 ----
   { field: '_tabNavState' },
   { field: '_pendingNavUrl' },       // 键 = tab，值 = 正在打开（还没 commit）的地址
+  { field: '_initialNavigationTabs' }, // 首次主文档尚未提交；下载接管资格随 tab 清理
   { field: '_lastMainUrl' },         // 键 = tab，值 = 上一次主框架导航的 URL（记验证码墙现场用）；漏清 = 新 tab 的"上一页"是上一任的
   { field: '_failedNav' },           // 键 = tab，值 = 刚失败过的地址集合（返回时跳过）；漏清 = 新 tab 会莫名跳过某个网址
   { field: '_httpFallbackTried' },    // 键 = tab，值 = 已降级过的 https 地址；漏清 = 新 tab 对同一地址不再尝试 http

@@ -1,19 +1,15 @@
 // shared/input_routing.cjs — "这一页现在收不收得到 CDP 受信输入"的唯一判据。
 //
 // 为什么需要这一层（2026-11-03 逐杠杆实测）：
-//   窗口**从未显示过**时，页面自报 document.visibilityState:'visible' 的**唯一条件**是
-//   那一页拿到过 CDP 的 `Emulation.setFocusEmulationEnabled{enabled:true}`；没拿到的页
-//   一律 'hidden'。而 Chromium 对 hidden 文档**丢弃** CDP 受信输入 —— 事件发出去不报错、
+//   Chromium 对 document.visibilityState='hidden' 的文档会丢弃 CDP 受信输入 —— 事件发出去不报错、
 //   不排队、也不改投给别人（实测：hidden 页收不到时，另一页的计数器一次都没涨，所以
 //   不存在跨标签页串台），就是没了。
 //   后果是最坏的那一种：ui.act click 依旧回 `{success:true, clicked_via:'cdp-click'}`
 //   —— 回执在说谎。agent 以为点过了，页面什么都没发生，只能重试或放弃。
-//   产品平时把那一招用在每个活动页上（AI_BROWSER_FOCUS=auto 的本体：只伪造页面内焦点态，
-//   不抢真实窗口焦点），所以"顶上去过的那一页"能收输入，其余不能 —— 这就是
-//   "多 agent 后台跑，第二个 agent 点不动"的真面目。
-//   ⚠️ 同一条实测顺手证伪了 _focusWindow 注释里那句"窗口隐藏时 CDP 输入照样生效"：
-//   AI_BROWSER_FOCUS=never 时**连活动页都是 hidden**，模拟输入一样被丢 —— 那种组合下
-//   ui.act 结构性地做不到，只能如实失败，不能假装成功。
+//   AI_BROWSER_FOCUS=auto 会给目标页补页面内焦点态；但窗口 hidden 与 renderer hidden
+//   不是同一件事。当前启动参数关闭后台降频后，窗口隐藏时 renderer 仍可能报告 visible，
+//   此时输入可以正常送达。AI_BROWSER_FOCUS=never 只禁止焦点伪造；只有页面实际报告
+//   hidden 时，受信输入才应被拒绝，不能把窗口状态猜成页面状态。
 //
 // 修法：动作之前先问页面一句"你现在 visible 吗"（一发极短的 CDP 读），收不到就给那一页
 // 补上产品已经在用的那招，再问一次；还是收不到就**不发事件**、如实报错。
@@ -71,8 +67,8 @@ function focusEnabled(env) {
  * 这一页现在收不收得到受信输入。
  *
  * visibility 用**页面自己报的**那份，不用"是不是活动页""窗口可见与否"这类主进程侧的
- * 推断 —— "活动页一定 visible"这一条就是这么被证伪的：AI_BROWSER_FOCUS=never 下
- * 活动页同样 hidden，输入同样被丢。平台行为哪天变了，这里跟着事实走。
+ * 推断。隐藏窗口不一定意味着 renderer hidden：禁用后台降频后页面可能仍报 visible，
+ * 这时应允许输入；只有真实读到 hidden 才拒绝。平台行为变化时，这里跟着事实走。
  *
  * 'prerender' / 'unloaded' 都不算能收输入 —— 只有 'visible' 放行。
  * null（没量到 / 量不到）放行：观测能力不足不能反过来让动作失败，也不能拦住原本能成的

@@ -67,6 +67,19 @@ const TAB_OWN_METHODS = new Set([
   'ui.groups_debug', 'ui.panel_debug', 'ui.profile_list', 'ui.profile_delete',
 ]);
 
+export function attachWorkspaceNote(payload, workspaceNote) {
+  if (!workspaceNote || !payload || typeof payload !== 'object') return payload;
+  if (payload.result && typeof payload.result === 'object' && !Array.isArray(payload.result)) {
+    if (!payload.result.workspace) payload.result.workspace = workspaceNote;
+  } else if (payload.error && typeof payload.error === 'object') {
+    const data = payload.error.data;
+    payload.error.data = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...data, workspace: data.workspace || workspaceNote }
+      : { workspace: workspaceNote };
+  }
+  return payload;
+}
+
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
   // ⚠️ 页面 → 控制面：**握手带 Origin 一律拒**（2026-10-31 实测的攻击链）。
   //
@@ -300,10 +313,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // 本次回复要附带的一次性提示（只在本连接刚拿到工作区时出现一次）。
       let workspaceNote = null;
       const send = (payload) => {
-        if (workspaceNote && payload && payload.result &&
-            typeof payload.result === 'object' && !Array.isArray(payload.result)) {
-          if (!payload.result.workspace) payload.result.workspace = workspaceNote;
-        }
+        attachWorkspaceNote(payload, workspaceNote);
         if (ws.readyState === 1) ws.send(JSON.stringify(payload));
       };
       // 会话标签页没了 → 必须在这一层拦住（否则会退回到别人的页面继续执行）。

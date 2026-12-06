@@ -42,6 +42,15 @@ describe('tab_state — 清理一个 tab 的状态（行为）', () => {
     expect(o._tabNavState.get(4), '别的 tab 不许被牵连').toBe('loading');
   });
 
+  it('TS-1b: 首次主文档下载资格随 tab 关闭清理', () => {
+    const o = fakeOwner();
+    o._initialNavigationTabs.set(3, 'https://example.test/file.zip');
+    o._initialNavigationTabs.set(4, 'https://example.test/other.zip');
+    clearPerTab(o, 3);
+    expect(o._initialNavigationTabs.has(3)).toBe(false);
+    expect(o._initialNavigationTabs.get(4)).toBe('https://example.test/other.zip');
+  });
+
   it('TS-2: Set 成员是 tabId 的条目被删掉（delete 不是 clear）', () => {
     const o = fakeOwner();
     o._dialogWatched.add(3);

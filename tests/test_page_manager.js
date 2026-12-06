@@ -50,6 +50,7 @@ vi.mock('electron', async () => {
       this.id = ++seq;
       this.sent = [];          // [channel, payload]
       this.url = 'about:blank';
+      this.loadCalls = [];
       this.title = '';
       this.destroyed = false;
       this.userAgent = '';
@@ -111,6 +112,7 @@ vi.mock('electron', async () => {
     getUserAgent() { return this.userAgent; }
     setUserAgent(ua) { this.userAgent = ua; }
     loadURL(url, opts) {
+      this.loadCalls.push({ url, opts });
       this.url = url;
       // 第二次参数决定"错误页是顶掉失败条目还是追加一条"（2026-11-29 的修复）。
       // 语义也照着真 Electron 做：replace 只换当前条目，不增长历史。
@@ -248,6 +250,13 @@ describe('PageManager 真的能构造起来（闸门）', () => {
   it('PM-1 构造后状态表为空', () => {
     expect(pm.tabs.size).toBe(0);
     expect(pm.activeTab).toBe(null);
+  });
+
+  it('PM-2a 普通空白新标签必须提交 about:blank，建立 renderer 文档', () => {
+    const tid = pm.newTab(null, { show: false });
+    const wc = pm.tabs.get(tid).webContents;
+    expect(wc.loadCalls.map((x) => x.url)).toEqual(['about:blank']);
+    expect(pm._tabNavState.get(tid)).toBe('blank');
   });
 
   it('PM-2 newTab 登记视图、设 activeTab、preload 指向真实文件', () => {
@@ -551,6 +560,27 @@ describe('加载窗口期的目标地址（_pendingNavUrl / pendingNavUrl）', (
     expect(pm.pendingNavUrl(tid)).toBe('https://b.example/');
     pm.closeTab(tid);
     expect(pm._pendingNavUrl.has(tid)).toBe(false);
+  });
+});
+
+describe('初始下载接管（不依赖 loading.html）', () => {
+  it('PM-DL-INIT-1 首次主文档导航直接变成下载时，接管结果页', async () => {
+    const url = 'https://example.test/report.pdf';
+    const tid = pm.newTab(url, { show: false });
+    const show = vi.spyOn(pm, 'showDownloadResult').mockReturnValue(true);
+    pm._onDownloadStarted({ id: 'd1', url, filename: 'report.pdf' }, tid);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(show).toHaveBeenCalledWith(tid, expect.objectContaining({ filename: 'report.pdf' }));
+  });
+
+  it('PM-DL-INIT-2 页面已提交后发起的站内下载不得替换当前页面', async () => {
+    const url = 'https://example.test/report.pdf';
+    const tid = pm.newTab(url, { show: false });
+    pm.tabs.get(tid).webContents.emit('did-navigate', {}, url);
+    const show = vi.spyOn(pm, 'showDownloadResult').mockReturnValue(true);
+    pm._onDownloadStarted({ id: 'd2', url, filename: 'export.csv' }, tid);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(show).not.toHaveBeenCalled();
   });
 });
 
@@ -1580,6 +1610,38 @@ describe('标签组的归属与回收（一个 agent 一组，不是一次连接
 
 // 2026-11-29 阿里巴巴商品发布页：agent 改完标题点保存，提交上去的还是旧标题。
 // 两个根因都在"输入"这一层，各留一条闸门。
+describe('键入字符映射（ASCII 标点和 Unicode）', () => {
+  it('PM-INPUT-CHAR-1 每个 ASCII 标点使用真实 US 键盘物理键与修饰键', async () => {
+    const expected = {
+      '#': ['Digit3', 51, 8], '$': ['Digit4', 52, 8], '%': ['Digit5', 53, 8],
+      '&': ['Digit7', 55, 8], "'": ['Quote', 222, 0], '(': ['Digit9', 57, 8],
+      '.': ['Period', 190, 0],
+    };
+    const events = [];
+    await pm._typeChars(async (method, params) => events.push({ method, params }), Object.keys(expected).join(''));
+    Object.entries(expected).forEach(([ch, [code, vk, modifiers]], i) => {
+      const event = events[i * 3];
+      expect(event.method).toBe('Input.dispatchKeyEvent');
+      expect(event.params.type).toBe('rawKeyDown');
+      expect([event.params.code, event.params.windowsVirtualKeyCode, event.params.modifiers]).toEqual([code, vk, modifiers]);
+    });
+  });
+
+  it('PM-INPUT-CHAR-1b 全部 95 个可打印 ASCII 字符都有物理键映射', async () => {
+    const printable = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
+    const events = [];
+    await pm._typeChars(async (method, params) => events.push({ method, params }), printable);
+    expect(events).toHaveLength(95 * 3);
+    expect(events.every((e) => e.method === 'Input.dispatchKeyEvent' && e.params.code)).toBe(true);
+  });
+
+  it('PM-INPUT-CHAR-2 无法由当前物理键盘表示的 Unicode 走 insertText，不伪造键码', async () => {
+    const events = [];
+    await pm._typeChars(async (method, params) => events.push({ method, params }), '中');
+    expect(events).toEqual([{ method: 'Input.insertText', params: { text: '中' } }]);
+  });
+});
+
 describe('输入链路的两个真实站点闸门（2026-11-29）', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'page_manager.js'), 'utf8');
 

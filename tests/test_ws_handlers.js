@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import WebSocket from 'ws';
 import vm from 'node:vm';
-import { startWSServer } from '../src/main/ws_server.js';
+import { startWSServer, attachWorkspaceNote } from '../src/main/ws_server.js';
 
 let server;
 let client;
@@ -84,6 +84,22 @@ beforeAll(async () => {
 afterAll(async () => {
   client.close();
   server.close();
+});
+
+describe('自动工作区提示传播', () => {
+  const note = { tab: 7, created: true, hint: 'read human page explicitly' };
+
+  it('WS-WORKSPACE-1 成功回包保留 result.workspace', () => {
+    const payload = { jsonrpc: '2.0', id: 1, result: { tree: {} } };
+    expect(attachWorkspaceNote(payload, note).result.workspace).toEqual(note);
+  });
+
+  it('WS-WORKSPACE-2 首次读树失败也保留 error.data.workspace', () => {
+    const payload = { jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'getTree timeout' } };
+    const out = attachWorkspaceNote(payload, note);
+    expect(out.error.data.workspace).toEqual(note);
+    expect(out.error.message).toBe('getTree timeout');
+  });
 });
 
 describe('ws_server transport security', () => {

@@ -198,6 +198,10 @@ const NAMED_KEYS = {
   '3': { key: '3', code: 'Digit3', vk: 51 },
   '4': { key: '4', code: 'Digit4', vk: 52 },
   '5': { key: '5', code: 'Digit5', vk: 53 },
+  '6': { key: '6', code: 'Digit6', vk: 54 },
+  '7': { key: '7', code: 'Digit7', vk: 55 },
+  '8': { key: '8', code: 'Digit8', vk: 56 },
+  '9': { key: '9', code: 'Digit9', vk: 57 },
 };
 
 // 修饰键 → CDP modifiers 位掩码（Alt=1, Ctrl=2, Meta=4, Shift=8）。
@@ -216,8 +220,22 @@ function modifierMask(modifiers) {
 /**
  * 解析一个按键名到 _cdpKey 需要的参数。支持具名键、单字符（字母/数字/符号）、
  * 以及 'Shift+Delete' / 'Meta+a' / 'Control+ArrowRight' 这类组合写法。
- * 返回 null 表示无法识别 —— 调用方报错，不静默发一个错误按键。
+ * 返回 null 表示没有可靠的物理键表示；文本输入层改走 CDP insertText。
  */
+const US_SYMBOL_KEYS = Object.freeze({
+  ' ': ['Space', 32, 0], '!': ['Digit1', 49, 8], '@': ['Digit2', 50, 8], '#': ['Digit3', 51, 8],
+  '$': ['Digit4', 52, 8], '%': ['Digit5', 53, 8], '^': ['Digit6', 54, 8],
+  '&': ['Digit7', 55, 8], '*': ['Digit8', 56, 8], '(': ['Digit9', 57, 8],
+  ')': ['Digit0', 48, 8], '_': ['Minus', 189, 8], '+': ['Equal', 187, 8],
+  '{': ['BracketLeft', 219, 8], '}': ['BracketRight', 221, 8], '|': ['Backslash', 220, 8],
+  ':': ['Semicolon', 186, 8], '\"': ['Quote', 222, 8], '<': ['Comma', 188, 8],
+  '>': ['Period', 190, 8], '?': ['Slash', 191, 8], '~': ['Backquote', 192, 8],
+  '`': ['Backquote', 192, 0], '[': ['BracketLeft', 219, 0], ']': ['BracketRight', 221, 0],
+  '\\': ['Backslash', 220, 0], ';': ['Semicolon', 186, 0], ',': ['Comma', 188, 0],
+  '/': ['Slash', 191, 0], '.': ['Period', 190, 0], '-': ['Minus', 189, 0],
+  '=': ['Equal', 187, 0], "'": ['Quote', 222, 0],
+});
+
 function keySpec(name, extraModifiers) {
   const raw = String(name == null ? '' : name);
   const parts = raw.split('+').map((p) => p.trim()).filter(Boolean);
@@ -234,8 +252,10 @@ function keySpec(name, extraModifiers) {
     spec = { key: baseName, code: 'Key' + up, vk: up.charCodeAt(0) };
     if (baseName === up) mod |= 8; // 大写字母本身意味着 Shift 按下
   }
-  if (!spec && baseName.length === 1) {
-    spec = { key: baseName, code: '', vk: baseName.toUpperCase().charCodeAt(0), text: baseName };
+  if (!spec && Object.prototype.hasOwnProperty.call(US_SYMBOL_KEYS, baseName)) {
+    const [code, vk, symbolModifiers] = US_SYMBOL_KEYS[baseName];
+    spec = { key: baseName, code, vk };
+    mod |= symbolModifiers;
   }
   if (!spec) return null;
   // 真实浏览器在 Shift 按下时，字母键报的是大写 key。对齐它，否则页面里的
@@ -302,6 +322,10 @@ class PageManager {
     // tabId -> 正在发起的导航 URL。地址栏在加载窗口期应显示 pending URL，
     // 而不是 wc.getURL() 返回的旧 URL（2026-11-01 修"输入 github.com 跳回 baidu"）。
     this._pendingNavUrl = new Map();
+    // tabId -> URL whose first main-document navigation has not committed yet.
+    // Electron reports a direct attachment download through will-download instead
+    // of committing that document; this marker lets us replace only that new tab.
+    this._initialNavigationTabs = new Map();
     // ---- 标签页归属（人的一组，每个 agent 一组）----
     //
     // 为什么需要它：会话级目标解决了"动作落在哪一页"，但标签条上仍然是一锅粥 ——
@@ -1216,6 +1240,7 @@ class PageManager {
     this._tabGroup.delete(tabId);
     this._tabUsedAt.delete(tabId);
     this._pendingNavUrl.delete(tabId);
+    this._initialNavigationTabs.delete(tabId);
     this._lastMainUrl.delete(tabId);
     this._failedNav.delete(tabId);
     if (!gid || gid === tabGroup.HUMAN_GROUP) return;
@@ -1603,13 +1628,16 @@ class PageManager {
       if (tabId === undefined || tabId === null || !rec) return;
       const view = this.tabs.get(tabId);
       if (!isAlive(view)) return;
-      const cur = view.webContents.getURL() || '';
-      if (!mediaDoc.isPlaceholderUrl(cur)) return;
+      // 只接管标签页的首次主文档导航：页面尚未提交时 Electron 可能直接
+      // 触发 will-download（Content-Disposition: attachment），根本不会有
+      // loading.html，也不会有 did-navigate。页面一旦提交，监听器就清除此标记，
+      // 所以网页内部导出 CSV/PDF 不会覆盖当前页面。
+      if (!this._initialNavigationTabs.has(tabId)) return;
+      this._initialNavigationTabs.delete(tabId);
       // 让这条 will-download 先走完，再切页面：避免和刚刚被取消的导航抢加载。
       setImmediate(() => {
         try {
           if (!isAlive(view)) return;
-          if (!mediaDoc.isPlaceholderUrl(view.webContents.getURL() || '')) return;
           this.showDownloadResult(tabId, rec);
         } catch (_) { /* 结果页只是"有回执"，失败不该影响下载本身 */ }
       });
@@ -3162,8 +3190,8 @@ class PageManager {
    * 产品对每个活动页每天都在用。这里把它给到"要操作但收不到输入"的那一页 ——
    * **不动 z 序、不动窗口、不动 activeTab、不动静音与会话归属**。
    *
-   * 活动页也问（曾以为它一定 visible：AI_BROWSER_FOCUS=never 下它就是 hidden，
-   * 而且照样谎报成功）。观测失败（量不到）一律放行：探针能力不足不能反过来让一个
+   * 活动页也问；但 AI_BROWSER_FOCUS=never 只禁止焦点伪造，不强制 visibilityState
+   * 变成 hidden。只有页面真实报告 hidden 才拒绝。观测失败（量不到）一律放行：探针能力不足不能反过来让一个
    * 本来能成的动作失败。
    *
    * @returns {Promise<object|null>} null = 放行；否则就是应当直接回给调用方的失败回执
@@ -5218,15 +5246,19 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       //   keyup，全 isTrusted）与真人一致，唯一差别就是 code='' 和 keyCode=0。
       // 用 keySpec 补齐后与真实键盘同形：KeyA/65、Digit1/49、Space/32…
       const spec = keySpec(ch);
-      const base = spec
-        ? {
-            key: spec.key,
-            code: spec.code || '',
-            windowsVirtualKeyCode: spec.vk || 0,
-            nativeVirtualKeyCode: spec.vk || 0,
-            modifiers: spec.mod || 0,
-          }
-        : { key: ch, code: '', windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0, modifiers: 0 };
+      if (!spec) {
+        // Unicode / 当前物理键盘无法表达的字符没有可靠的 key/code/vk 三元组。
+        // 不伪造 ASCII/Unicode 码点当虚拟键码；CDP insertText 走 Chromium 文本输入路径。
+        await send('Input.insertText', { text: ch });
+        continue;
+      }
+      const base = {
+        key: spec.key,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.vk,
+        nativeVirtualKeyCode: spec.vk,
+        modifiers: spec.mod,
+      };
       await send('Input.dispatchKeyEvent', { ...base, type: 'rawKeyDown' });
       await send('Input.dispatchKeyEvent', { ...base, type: 'char', text: ch, unmodifiedText: ch });
       await send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
@@ -5365,6 +5397,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 只认这一条，不认页内导航：SPA 发私信、发评论走的是 pushState，那时候草稿
     // 还在（或者刚变成"提交出去的内容"），跟着清等于保护从来没生效过。
     view.webContents.on('did-navigate', (_e, navUrl) => {
+      this._initialNavigationTabs.delete(tabId);
       this._setDraft(tabId, false);
       // 这一页现在真的打开了 → 从"失败名单"里划掉，下次返回可以落在它上面
       // （比如站点恢复了、用户点重试成功了）。
@@ -5372,6 +5405,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         const failed = this._failedNav.get(tabId);
         if (failed && navUrl) failed.delete(String(navUrl));
       } catch (_) { /* 记账失败不许影响导航 */ }
+    });
+    view.webContents.on('did-fail-load', (_e, _code, _description, _url, isMainFrame) => {
+      if (isMainFrame !== false) this._initialNavigationTabs.delete(tabId);
     });
     // 风控墙的导航侧记录 + "上一页"追踪（判据要拿这一发对差，见 _recordCaptchaWall）。
     // 用 did-frame-navigate 而不是只挂 did-navigate：百度的验证经常藏在**子帧**里，
@@ -5581,17 +5617,22 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const beginNav = () => {
         if (!wc0 || wc0.isDestroyed()) return;
         if (!targetUrl) {
-          // window.open("") 的占位 tab：停在 about:blank 等站点赋 location。
+          // 普通空白标签也必须提交 about:blank：仅仅把 URL/state 留在初始值，
+          // 不会启动 renderer 主线程，preload/CDP evaluate/getTree 都无从运行。
+          // window.open("") 的 externalNav 分支不经过 beginNav，继续由 opener 赋 location。
           this._tabNavState.set(tabId, 'blank');
+          wc0.loadURL('about:blank').catch(() => {});
           return;
         }
         this._tabNavState.set(tabId, 'loading');
         this._pendingNavUrl.set(tabId, targetUrl);
+        this._initialNavigationTabs.set(tabId, targetUrl);
         // 三个出口，和 navigate() 对称：did-finish-load / did-fail-load / 超时兜底。
         // 每个出口先确认"这一发还是我的导航"：被后来的导航盖掉时不能替它改状态。
         const settle = () => {
           if (this._pendingNavUrl.get(tabId) !== targetUrl) return;
           this._pendingNavUrl.delete(tabId);
+          if (this._initialNavigationTabs.get(tabId) === targetUrl) this._initialNavigationTabs.delete(tabId);
           if (this._tabNavState.get(tabId) === 'loading') this._tabNavState.set(tabId, 'ready');
         };
         wc0.once('did-finish-load', settle);
@@ -6879,10 +6920,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       if (!view || !view.webContents || view.webContents.isDestroyed()) return;
       if (policy === 'never') return;
       if (policy === 'always') {
-        // 必须与 _focusWindow 的 always 分支做同样的事：只调 webContents.focus()
-        // **不会**把窗口带到前台（实测 focus 套件的 G2 对照组里 new_tab /
-        // set_active_tab 因此不抢，而 act type/click 抢 —— 同一个 always 策略
-        // 两套行为）。always 的契约就是"每次操作都把窗口带到前台"，这里补齐。
+        // always 的契约是每次操作都把窗口和页面带到前台；只调 webContents.focus()
+        // 不足以激活 BrowserWindow，因此这里与 _focusWindow 一样显式 show/moveTop/focus。
         try {
           if (this.window.show) this.window.show();
           if (this.window.moveTop) this.window.moveTop();
@@ -7295,10 +7334,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *                  "下一次操作就弹回来"。
    *   always        旧行为：每次都 show + moveTop + focus（需要抢焦点时用）。
    *   never         窗口照旧完全不碰（这一条与 auto 相同，保留名字是为兼容老配置）。
-   *                 但页面侧那一招**一并关掉**，代价有实测那么实在：隐藏窗口里
-   *                 每一页都自报 hidden，于是 ui.act 的受信输入结构性地送不进去 ——
-   *                 那种组合下 _inputGate 一律如实失败（e2e/input_routing_ws.cjs 的
-   *                 [B] 阶段钉的就是这个），而不是假装成功。
+   *                 但页面侧那一招**一并关掉**。这不强制 renderer 报 hidden：
+   *                 如果页面实际仍是 visible，输入照常可用；如果它实际报告 hidden，
+   *                 _inputGate 会如实拒绝（e2e/input_routing_ws.cjs 的 [B] 阶段钉住）。
    *
    * ⚠️ 2026-10-28 之前 auto 会"窗口被最小化/隐藏就 restore + showInactive"，
    * 依据是当时的产品不变量"窗口必须真实可见"。多 agent 并用之后这条不变量反过来

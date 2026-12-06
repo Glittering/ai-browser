@@ -1267,8 +1267,17 @@ function showInitialWindow() {
   const doShow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     try {
-      if (shouldActivate) mainWindow.show();
-      else mainWindow.showInactive();
+      if (shouldActivate) {
+        // macOS 上 BrowserWindow.show() 只保证窗口可见，不保证把整个 app 从
+        // 另一个前台应用手中激活。Electron 明确提供 app.focus({steal:true})
+        // 表达这个意图；仅用于人工启动或显式 AI_BROWSER_FOCUS=always，
+        // agent 默认 auto 仍走 showInactive，不能打断用户。
+        if (process.platform === 'darwin') app.focus({ steal: true });
+        mainWindow.show();
+        mainWindow.focus();
+      } else {
+        mainWindow.showInactive();
+      }
     } catch (e) {
       try { mainWindow.show(); } catch (e2) { /* 窗口已销毁 */ }
     }
