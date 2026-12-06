@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Glittering/ai-browser",
-  "description": "Visible Electron browser driven by a semantic accessibility tree: 17 MCP tools, no screenshots.",
+  "description": "Persistent, visible browser for local AI agents. Semantic-first MCP control, with human sign-in and verification in the same session.",
   "repository": {
     "url": "https://github.com/Glittering/ai-browser",
     "source": "github"
