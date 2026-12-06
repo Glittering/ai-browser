@@ -624,7 +624,19 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const base = pm.listTabs().length;
     const guest = new (wc.constructor)();
     guest.url = 'about:blank';
-    wc.windowOpenHandler({ url: 'https://login.example/x', features: '' }).createWindow({ webContents: guest });
+    const resolvedWebPreferences = {
+      preload: pm._preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    };
+    wc.windowOpenHandler({ url: 'https://login.example/x', features: '' }).createWindow({
+      webContents: guest,
+      webPreferences: resolvedWebPreferences,
+    });
 
     // 初始空文档的"导航"不算文档
     guest.emit('did-navigate', {}, 'about:blank');
@@ -638,12 +650,8 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const fresh = tabs[tabs.length - 1];
     const view = pm.tabs.get(fresh.id);
     expect(view.webContents, '★ 收编的是内核建的那个 webContents（不是新建一个）').toBe(guest);
-    expect(view.opts.webPreferences, '接管现有 guest 时必须显式保留后续导航所需的 preload 与安全设置').toEqual({
-      preload: pm._preloadPath,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    });
+    expect(view.opts.webPreferences, '接管现有 guest 时必须原样保留 Electron 最终合并的全部 WebPreferences')
+      .toBe(resolvedWebPreferences);
     expect(view.bounds, '挂进窗口才有合成表面').toBeTruthy();
     expect(fresh.group, '归属跟打开它的那一页走').toBe(pm.groupOfTab(opener));
     const opened = pm._openedTabs.get(opener);
@@ -655,7 +663,13 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const wc = pm.tabs.get(opener).webContents;
     const base = pm.listTabs().length;
     const guest = new (wc.constructor)();
-    wc.windowOpenHandler({ url: 'https://down.example/', features: '' }).createWindow({ webContents: guest });
+    const webPreferences = {
+      preload: pm._preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: false,
+      webSecurity: true, allowRunningInsecureContent: false,
+    };
+    wc.windowOpenHandler({ url: 'https://down.example/', features: '' }).createWindow({
+      webContents: guest, webPreferences,
+    });
     guest.emit('did-fail-load', {}, -105, 'NAME_NOT_RESOLVED', 'https://down.example/', true);
     expect(pm.listTabs().length, '失败也是一次"有目标了"').toBe(base + 1);
   });
@@ -665,7 +679,11 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const wc = pm.tabs.get(opener).webContents;
     const base = pm.listTabs().length;
     const guest = new (wc.constructor)();
-    wc.windowOpenHandler({ url: '', features: '' }).createWindow({ webContents: guest });
+    const webPreferences = {
+      preload: pm._preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: false,
+      webSecurity: true, allowRunningInsecureContent: false,
+    };
+    wc.windowOpenHandler({ url: '', features: '' }).createWindow({ webContents: guest, webPreferences });
     // 只发 about:blank 的导航、以及空文档载入完成
     guest.emit('did-navigate', {}, 'about:blank');
     guest.emit('did-finish-load');
@@ -696,7 +714,13 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     const guest = new (wc.constructor)();
     guest.url = 'https://login.example/z';
     guest.loading = true;
-    wc.windowOpenHandler({ url: 'https://login.example/z', features: '' }).createWindow({ webContents: guest });
+    const webPreferences = {
+      preload: pm._preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: false,
+      webSecurity: true, allowRunningInsecureContent: false,
+    };
+    wc.windowOpenHandler({ url: 'https://login.example/z', features: '' }).createWindow({
+      webContents: guest, webPreferences,
+    });
     guest.emit('did-navigate', {}, 'https://login.example/z');
     const tabs = pm.listTabs();
     const fresh = tabs[tabs.length - 1];

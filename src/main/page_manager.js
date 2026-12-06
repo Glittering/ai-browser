@@ -2614,18 +2614,20 @@ class PageManager {
     const url = String(guest.getURL() || intent.plannedUrl || '');
     let view = null;
     try {
-      // The WebContentsView must receive the same preload/security preferences as the
-      // guest was created with. Passing only { webContents } silently drops preload on
-      // subsequent document navigations after adoption (reproduced on Electron 45.5.0).
-      // Keep this aligned with overrideBrowserWindowOptions.webPreferences below.
+      // Reapply the exact, Electron-merged preferences that created this guest.
+      // WebContentsView adopts an existing WebContents by calling
+      // WebContentsPreferences::SetFromDictionary(); that method clears the current
+      // preference set before applying the dictionary. Reconstructing only a subset
+      // (e.g. preload + sandbox) can silently reset other window.open preferences.
+      // Keep the original options.webPreferences from setWindowOpenHandler/createWindow
+      // so subsequent renderer processes use the same configuration as the first one.
+      const webPreferences = intent.webPreferences;
+      if (!webPreferences || typeof webPreferences !== 'object') {
+        throw new Error('popup guest is missing its resolved webPreferences');
+      }
       view = createView({
         webContents: guest,
-        webPreferences: {
-          preload: this._preloadPath,
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: false,
-        },
+        webPreferences,
       });
     } catch (e) {
       // 收不成一页（后台窗口正在销毁等）：关掉那个孤儿，别留一个看不见的页面。
@@ -5513,6 +5515,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
           self._adoptPopupWhenDocumented({
             openerTabId: tabId,
             guest,
+            // options.webPreferences is the final Electron-merged config:
+            // parsed window.open features + inherited security prefs + main override.
+            webPreferences: options.webPreferences,
             plannedUrl: urlToOpen,
             group: parentGroup,
             popupRect,
