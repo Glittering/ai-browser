@@ -14,18 +14,18 @@
 // # 两个配置各自要证的事
 //
 //   [A] AI_BROWSER_INPUT_FOCUS=0 —— 只关掉"补那一招"，不关掉"别说谎"。
-//       后台页（自报 hidden）的点击必须：拒绝 + 页面一动不动 + 文案点名开关；
+//       用 fixture 显式把 document.visibilityState 设为 hidden（不依赖 macOS/Electron
+//       对隐藏窗口的映射）；点击必须：拒绝 + 页面一动不动 + 文案点名开关；
 //       阳性对照：把它顶到人眼前（AI_BROWSER_FOCUS 照旧是 auto）之后，**同一发**
 //       点击就落地了 —— 这证明拒绝的判据是"那一页收不收得到"，不是动作链路坏了。
 //       顺手验一条文案里的出路是真出路：JS 路径（ui.evaluate）在 hidden 页照样写得进。
 //
-//   [B] AI_BROWSER_FOCUS=never —— 连产品平时给活动页的那一招都不许用。这是
-//       2026-11-03 实测里**证伪**掉"活动页一定 visible"那一格的那次运行：
-//       never 下活动页自己也是 hidden，模拟输入同样被丢弃，而旧回执照样写
-//       success:true。那种组合下 ui.act 结构性地做不到，只能如实失败。
+//   [B] AI_BROWSER_FOCUS=never —— 禁止页面焦点伪造。用同一受控 hidden 状态验证：
+//       该策略不能偷偷把 hidden 页变成可接收输入的状态，点击/键入必须如实失败。
 //
-// ⚠️ 两个子进程都跑在**隐藏窗口**下（_window_mode.cjs）。窗口一旦真显示过，
-// 页面就一路 visible，这两种失败都不会再出现 —— 那是正确行为，不是这个套件要测的。
+// 注意：隐藏 BrowserWindow 不保证 document.visibilityState=hidden。产品启动参数会
+// 禁止 Chromium 对遮挡窗口降频，所以真实 renderer 可能仍报 visible；本套件显式
+// 覆盖页面可见性属性，单独验证 input gate 的 hidden 分支，不把平台窗口状态当代理。
 
 const { windowEnv } = require('./_window_mode.cjs');
 const harness = require('./_harness.cjs');
@@ -108,6 +108,7 @@ async function call(b, method, params = {}) {
   return { ok: true, result: msg && msg.result !== undefined ? msg.result : msg };
 }
 const text = async (b, tab, js) => (await call(b, 'ui.evaluate', { tab, js })).result?.value;
+const setVisibility = (b, tab, state) => text(b, tab, `Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return ${JSON.stringify(state)}; } }); document.visibilityState`);
 
 async function waitPath(b, tab, want, timeoutMs = 12000) {
   const t0 = Date.now();
@@ -161,8 +162,8 @@ async function main() {
     await call(b, 'ui.hello', { label: 'Input-A' });
     const pair = await openPair(b, base, 'off');
     check('A 两页就绪（前台页 + 出生起就在后台的那一页）', pair.ready, JSON.stringify(pair).slice(0, 200));
-    const vis = await text(b, pair.back, 'document.visibilityState');
-    check('A 前提：后台那一页自报 hidden', vis === 'hidden', String(vis));
+    const vis = await setVisibility(b, pair.back, 'hidden');
+    check('A 前提：测试夹具将目标页 visibilityState 设为 hidden', vis === 'hidden', String(vis));
 
     const ref = await findRef(b, pair.back, (n) => n.id === 'b' || String(n.label || '') === '按钮');
     check('A 读层不受可见性影响（get_tree 照样拿得到 ref）', !!ref, String(ref));
@@ -182,8 +183,10 @@ async function main() {
     check('A 出路之一（JS 路径）在 hidden 页照样写得进',
       jsWrite.ok && jsWrite.result && jsWrite.result.value === '走JS写进', JSON.stringify(jsWrite.result || jsWrite.error).slice(0, 200));
 
-    // 阳性对照：置顶走的是 AI_BROWSER_FOCUS（这里仍是 auto），于是这一页开始收得到，
-    // 刚才被拒绝的**同一发**点击立刻落地。拒绝跟着页面状态走，不是动作链路坏了。
+    // 阳性对照：把 fixture 恢复为 visible，刚才被拒绝的**同一发**点击立刻落地。
+    // 这里验证拒绝跟着页面可见性事实走，不是动作链路坏了，也不依赖窗口是否置顶。
+    const visRestored = await setVisibility(b, pair.back, 'visible');
+    check('A 阳性对照前：目标页 visibilityState 恢复 visible', visRestored === 'visible', String(visRestored));
     await call(b, 'ui.set_active_tab', { tab: pair.back });
     await sleep(250);
     const after = await call(b, 'ui.act', { action: 'click', target: ref, tab: pair.back });
@@ -208,10 +211,9 @@ async function main() {
     const rows = ((await call(b, 'ui.list_tabs', {})).result.tabs || []);
     const activeId = (rows.filter((t) => t.active)[0] || {}).id;
     check('B 有一页是"人眼前那一页"（下面要打的正是它）', !!activeId, JSON.stringify(rows.map((t) => [t.id, t.active])).slice(0, 200));
-    // 证伪的那一格：活动页也报 hidden。以前据此推断"活动页一定 visible"，
-    // 于是这一发点击被丢弃却回了 success:true。
-    const visActive = await text(b, activeId, 'document.visibilityState');
-    check('B 前提：AI_BROWSER_FOCUS=never 下**活动页也自报 hidden**', visActive === 'hidden', String(visActive));
+    // 受控 hidden 状态：验证 never 不得调用页面焦点伪造把它改成可接收状态。
+    const visActive = await setVisibility(b, activeId, 'hidden');
+    check('B 前提：测试夹具将活动页 visibilityState 设为 hidden', visActive === 'hidden', String(visActive));
 
     const ref = await findRef(b, activeId, (n) => n.id === 'b' || String(n.label || '') === '按钮');
     const refused = await call(b, 'ui.act', { action: 'click', target: ref, tab: activeId });

@@ -65,18 +65,27 @@ const CAN_DETECT = (() => {
   }
 })();
 
-function frontApp() {
+function frontAppInfo() {
   try {
-    const out = execSync("lsappinfo info -only name $(lsappinfo front)", { encoding: "utf8" });
-    const m = /"([^"]*)"/.exec(out);
-    return m ? m[1] : "";
+    const asn = execSync("lsappinfo front", { encoding: "utf8" }).trim();
+    if (!asn) return { name: "", bundleId: "", pid: null };
+    const out = execSync(`lsappinfo info -only name,bundleID,pid ${asn}`, { encoding: "utf8" });
+    const name = /"([^"]*)"/.exec(out);
+    const bundle = /bundleID="([^"]*)"/.exec(out);
+    const pid = /\bpid\s*=\s*(\d+)/.exec(out);
+    return { name: name ? name[1] : "", bundleId: bundle ? bundle[1] : "", pid: pid ? Number(pid[1]) : null };
   } catch {
-    return "";
+    return { name: "", bundleId: "", pid: null };
   }
 }
 
-// Electron 应用的进程名就是 "Electron"（未打包时）。
-const isBrowserApp = (name) => /electron|ai-browser/i.test(name || "");
+function frontApp() { return frontAppInfo().name; }
+
+// 不能只按 bundleID 判断 Browser：用户自己的已安装 Tabbit 与本次 E2E 子进程
+// 可以拥有相同 bundleID。full e2e 里实测前台 Tabbit PID=30724，而被测 Electron
+// 是另一个 PID；把所有同 bundleID 进程算成被测实例会制造假失败。
+const isTestBrowserProcess = (info, childPid) => !!info && Number(info.pid) === Number(childPid);
+const isTargetApp = (info) => !!info && info.bundleId === TARGET_APP_BUNDLE_ID;
 
 // 锁屏 / 屏保时前台进程是 `loginwindow` —— 那种状态下"谁都不可能抢到焦点"，
 // G1/G3 会**假通过**、G2 对照组会**假失败**（实测：解锁前 focus 30/2、解锁后
@@ -106,12 +115,46 @@ function measurementUnavailable() {
   return !f || /^loginwindow$/i.test(f) || /screensaver/i.test(f);
 }
 
-// 用"计算器"当靶子：它是个普通 GUI app，切到前台后如果被 ai-browser 抢走，
-// 前台名字就会从「计算器」变成 Electron —— 这正是我们要断言的。
+// 用 macOS Calculator 当靶子。必须用 bundle id 识别：显示名会随系统语言变化，
+// 被测 Electron app 的显示名也可能被 app.setName 改成「Tabbit浏览器」。
 const TARGET_APP = "Calculator";
+const TARGET_APP_BUNDLE_ID = "com.apple.calculator";
 
-function focusTarget() {
-  try { execSync(`open -a ${TARGET_APP}`, { stdio: "ignore" }); } catch { /* 没有就算了 */ }
+async function focusTarget() {
+  try { execSync(`open -b ${TARGET_APP_BUNDLE_ID}`, { stdio: "ignore" }); }
+  catch (e) { return { ok: false, last: frontAppInfo(), why: 'open-failed: ' + String(e.message).slice(0, 60) }; }
+  // 不只发出 open 请求：必须确认系统真的把 Calculator 稳定切到了前台。
+  // 失败时把**最后观测到的前台**一起交出去 —— 否则"前提丢了"这句话没有线索。
+  let stable = 0;
+  let last = null;
+  for (let i = 0; i < 50; i++) {
+    last = frontAppInfo();
+    if (last.bundleId === TARGET_APP_BUNDLE_ID) {
+      if (++stable >= 3) return { ok: true, last };
+    } else stable = 0;
+    await sleep(100);
+  }
+  return { ok: false, last };
+}
+
+// 不能只在动作结束时采一次 lsappinfo：另一个应用可能稍后抢回前台，
+// 终态读数会掩盖 Browser 曾经短暂激活的事实。对动作/启动窗口做时间窗采样。
+async function sampleFrontApps(durationMs, intervalMs = 75) {
+  const until = Date.now() + durationMs;
+  const samples = [];
+  do {
+    samples.push(frontAppInfo());
+    if (Date.now() < until) await sleep(intervalMs);
+  } while (Date.now() < until);
+  return samples;
+}
+function frontSummary(samples) {
+  const seen = [];
+  for (const x of samples) {
+    const key = `${x.name}[${x.bundleId}]`;
+    if (key && !seen.includes(key)) seen.push(key);
+  }
+  return seen.join(' -> ');
 }
 
 function isTargetRunning() {
@@ -171,9 +214,13 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
   console.log(`\n[${label}]`);
 
   // 先把前台切给靶子 app，这样"启动窗口"这一步是否抢焦点也能被观测到。
-  focusTarget();
-  await sleep(1500);
-  const bootBefore = frontApp();
+  const bootTarget = await focusTarget();
+  if (!bootTarget.ok) {
+    throw new Error(`focus fixture precondition failed: ${TARGET_APP_BUNDLE_ID} did not become frontmost`
+      + ` (last front: ${JSON.stringify(bootTarget.last)}${bootTarget.why ? ' ' + bootTarget.why : ''})`);
+  }
+  const bootBeforeInfo = frontAppInfo();
+  if (!isTargetApp(bootBeforeInfo)) throw new Error(`focus fixture drifted before launch: ${JSON.stringify(bootBeforeInfo)}`);
 
   const childEnv = { ...process.env, ...windowEnv('focus'), AI_BROWSER_PORT: String(port), ...(extraEnv || {}) };
   // ELECTRON_RUN_AS_NODE 会让 Electron 以纯 Node 模式启动（不起窗口、不监听 WS）。
@@ -182,20 +229,19 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
   delete childEnv.AI_BROWSER_USER_DATA;
   childEnv.AI_BROWSER_USER_DATA = require('node:path').join(require('node:os').tmpdir(), `ai-browser-e2e-${port}`);
 
+  const bootObservation = sampleFrontApps(8000);
   const child = spawn(require("electron"), ["."], {
     cwd: ROOT, env: childEnv, detached: true, stdio: "ignore",
   });
   guard.track(child);
 
   await waitForPort(port, 30000);
-  await sleep(1800);
-
-  const bootAfter = frontApp();
-  const bootStole = isBrowserApp(bootAfter) && !isBrowserApp(bootBefore);
+  const bootSamples = await bootObservation;
+  const bootStole = bootSamples.some((info) => isTestBrowserProcess(info, child.pid));
   check(
     `${label} 启动时${expectStealOnBoot ? "会" : "不"}抢焦点`,
     bootStole === expectStealOnBoot,
-    `前台 ${bootBefore} -> ${bootAfter}`
+    `前台采样 ${frontSummary(bootSamples)}（基线 ${bootBeforeInfo.name}[${bootBeforeInfo.bundleId}]）`
   );
 
   const b = new Browser(port);
@@ -211,22 +257,26 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
     // stealOverride：个别操作的行为与所在组的默认期望不同 —— 最典型的是只读操作
     // （get_tree），它在**任何**策略下都不碰窗口，所以即使在对照组里也不该抢。
     const want = stealOverride === undefined ? expectStealOnAction : stealOverride;
-    focusTarget();
-    await sleep(1500);
-    const before = frontApp();
+    const target = await focusTarget();
+    if (!target.ok) {
+      throw new Error(`focus fixture lost frontmost precondition before ${name}`
+        + ` (last front: ${JSON.stringify(target.last)}${target.why ? ' ' + target.why : ''})`);
+    }
+    const beforeInfo = frontAppInfo();
+    if (!isTargetApp(beforeInfo)) throw new Error(`focus fixture drifted before ${name}: ${JSON.stringify(beforeInfo)}`);
     let err = null;
+    const observation = sampleFrontApps(1600);
     try {
       await fn();
     } catch (e) {
       err = e;
     }
-    await sleep(1300);
-    const after = frontApp();
-    const stole = isBrowserApp(after) && !isBrowserApp(before);
+    const samples = await observation;
+    const stole = samples.some((info) => isTestBrowserProcess(info, child.pid));
     check(
       `${label} ${name} ${want ? "会" : "不"}抢焦点`,
       stole === want,
-      `前台 ${before} -> ${after}${err ? " (调用报错: " + String(err.message).slice(0, 60) + ")" : ""}`
+      `前台采样 ${frontSummary(samples)}（基线 ${beforeInfo.name}[${beforeInfo.bundleId}]）${err ? " (调用报错: " + String(err.message).slice(0, 60) + ")" : ""}`
     );
   };
 
@@ -252,9 +302,13 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
   // 下面把前台让给别的 app，然后跑一遍代表性操作，每一顶都落到真实结果上。
   if (backgroundCheck) {
     console.log(`\n[${label} 后台功能完整性 —— 窗口在后台时是否照常可用]`);
-    focusTarget();
-    await sleep(1500);
-    const bgFront = frontApp();
+    const bgTarget = await focusTarget();
+    if (!bgTarget.ok) {
+      throw new Error('focus fixture lost frontmost precondition before background checks'
+        + ` (last front: ${JSON.stringify(bgTarget.last)}${bgTarget.why ? ' ' + bgTarget.why : ''})`);
+    }
+    const bgFront = frontAppInfo();
+    if (!isTargetApp(bgFront)) throw new Error(`focus fixture drifted before background checks: ${JSON.stringify(bgFront)}`);
 
     const ev = async (js, t) => {
       const r = await b.call("ui.evaluate", { js, tab: t });
@@ -265,7 +319,10 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
     // Emulation.setFocusEmulationEnabled(true)（见 page_manager._focusWebContents），
     // 它让页面认为自己有焦点，所以 hasFocus() 在前台/后台都会返回 true。
     // 这也正是本套件从**外部**（lsappinfo）观测的原因。
-    check(`${label} 后台确认 · 窗口确实不在前台`, !isBrowserApp(frontApp()), `前台=${frontApp()}`);
+    const bgFrontBefore = frontAppInfo();
+    if (!isTargetApp(bgFrontBefore)) throw new Error(`focus measurement interrupted during background checks: ${JSON.stringify(bgFrontBefore)}`);
+    check(`${label} 后台确认 · 窗口确实不在前台`, !isTestBrowserProcess(bgFrontBefore, child.pid),
+      `前台=${bgFrontBefore.name}[${bgFrontBefore.bundleId}]`);
     // 反过来，这条是**正面**断言：页面在后台仍认为自己活着，依赖焦点的懒加载/
     // 动画不会被卡住（这正是 emulation 存在的理由）。
     const hf = await ev("document.hasFocus()", tab);
@@ -278,7 +335,9 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
 
     // 在后台停留一会儿：如果 Chromium 会因失焦而节流，停留越久越容易暴露。
     await sleep(10000);
-    check(`${label} 后台停留 10s 后仍未把窗口拉到前台`, !isBrowserApp(frontApp()), `前台=${frontApp()}`);
+    const bgFrontAfterWait = frontAppInfo();
+    check(`${label} 后台停留 10s 后仍未把本次测试窗口拉到前台`, !isTestBrowserProcess(bgFrontAfterWait, child.pid),
+      `前台=${bgFrontAfterWait.name}[${bgFrontAfterWait.bundleId}]`);
 
     await b.call("ui.act", { action: "setContent", target: "txt", params: { text: "后台输入-OK" }, tab });
     await sleep(400);
@@ -319,8 +378,9 @@ async function runGroup({ label, port, extraEnv, expectStealOnBoot, expectStealO
     const navPath = await ev("location.pathname", tab);
     check(`${label} 后台导航完成`, navPath === "/focus2", JSON.stringify(navPath));
 
-    const bgAfter = frontApp();
-    check(`${label} 上述后台操作全程没有抢焦点`, !isBrowserApp(bgAfter), `前台 ${bgFront} -> ${bgAfter}`);
+    const bgAfter = frontAppInfo();
+    check(`${label} 上述后台操作全程没有把本次测试窗口拉到前台`, !isTestBrowserProcess(bgAfter, child.pid),
+      `前台 ${bgFront.name}[${bgFront.bundleId}] -> ${bgAfter.name}[${bgAfter.bundleId}]`);
   }
 
   try { b.close(); } catch { /* ignore */ }
@@ -366,7 +426,8 @@ async function main() {
     process.exit(3);
   }
 
-  note("观测手段：macOS lsappinfo 查当前前台应用；靶子 app 是「计算器」");
+  note("观测手段：macOS lsappinfo 查前台应用 PID；只把本次 spawn 的 Electron PID 算作被测 Browser，避免和已安装 Tabbit 同 bundleID 串台");
+  note("靶子 app：com.apple.calculator（显示名随系统语言变化）");
   note("测试期间会反复把「计算器」切到前台，这是测量本身需要，不是被测程序的行为");
 
   // G1：agent 通过 MCP 拉起 + 默认策略 → 从启动到操作都不该打扰人

@@ -396,7 +396,9 @@ async function main() {
     const humanBefore = (await rpc(A, 'ui.list_tabs', {})).result.tabs.filter((t) => t.active).map((t) => t.id);
     const first = await rpc(C, 'ui.get_tree', {});
     const ws = first.result && first.result.workspace;
-    check('M7 第一次调用自动开了工作页并给一次性提示', !!ws && ws.created === true, JSON.stringify(ws).slice(0, 220));
+    // JSON.stringify(undefined) 返回 undefined（不是字符串），直接 .slice 会把
+    // "没有 workspace" 这个真实结果变成套件崩溃 + 无摘要 —— 观测手段不许吞掉结论。
+    check('M7 第一次调用自动开了工作页并给一次性提示', !!ws && ws.created === true, String(JSON.stringify(ws)).slice(0, 220));
     check('M7 提示说明了怎么读用户的页面', !!ws && /group .?human/i.test(ws.hint || ''), ws && ws.hint);
     const url = first.result && first.result.context && first.result.context.url;
     check('M7 工作页是空白页（不是人正在看的那一页）', url === 'about:blank', String(url));
@@ -633,10 +635,11 @@ async function main() {
 
   // ---- M11 没顶到人眼前的那一页也收得到受信输入 ----
   //
-  // 这一条是上面所有阶段的地基，也是 2026-11-03 逐杠杆实测换来的结论：窗口从未显示过
-  // 时，页面自报 document.visibilityState:'visible' 的**唯一条件**是它拿到过 CDP 的
-  // Emulation.setFocusEmulationEnabled（产品平时只给活动页）；没拿到的页一律 hidden，
-  // 而 Chromium 对 hidden 文档**丢弃**模拟输入 —— 不报错、不排队、也不改投给别人。
+  // 这一条是上面所有阶段的地基。当前启动参数显式关闭 Chromium 的后台降频，
+  // 因此 BrowserWindow 可以保持 hidden、tab 也可以 inactive，但 renderer 的
+  // document.visibilityState 仍为 visible；这不是窗口被显示，也不是焦点被偷走。
+  // 只有页面真实报告 hidden 时，Chromium 才会丢弃受信输入；不能再把"后台"直接
+  // 等同于"visibilityState=hidden"。
   // 旧形态最坏的地方不是丢，是丢完还回 `{success:true, clicked_via:'cdp-click'}`。
   //
   // 所以这一段要的四件事按顺序是：前提成立（那一页自己报 hidden）→ 动作真的落进
@@ -661,11 +664,11 @@ async function main() {
       !!back && rBack.result.shown === false && await waitPath(G, back, '/back-page'),
       JSON.stringify(rBack).slice(0, 160));
 
-    // 前提必须是**页面自己报的** hidden，而不是测试假设的"它在后台"。这一句红了
-    // 说明环境变了（比如窗口被谁显示出来了），后面所有断言都失去意义。
+    // 明确区分窗口/tab 的后台状态与 renderer 的可见性状态：窗口仍 hidden、tab 仍
+    // inactive，但反后台降频开关让 renderer 保持 visible，从而可以持续接收受信输入。
     const visBefore = await text(G, back, 'document.visibilityState');
-    check('M11 前提：后台那一页自报 hidden（旧形态下它的输入会被整条丢弃）',
-      visBefore === 'hidden', String(visBefore));
+    check('M11 前提：后台 renderer 保持 visible（不因窗口 hidden 被 Chromium 降频）',
+      visBefore === 'visible', String(visBefore));
 
     const tabs0 = (await rpc(G, 'ui.list_tabs', {})).result.tabs || [];
     const active0 = tabs0.filter((t) => t.active).map((t) => t.id);

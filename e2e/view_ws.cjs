@@ -243,7 +243,10 @@ async function main() {
     const flatParams = unwrap(await b.call("ui.act", {
       action: "type", target: textbox.id, text: "flat params", tab,
     }));
-    const typedOk = await ev("(function(){var e=document.activeElement;return (e&&(e.value||e.innerText||''))||'';})()", tab);
+    // ui.act type 对原生 input 在验证成功后会主动 blur（提交/触发受控组件更新）。
+    // 因此 activeElement 此时应是 body；回读必须按稳定目标身份读取输入框本身，
+    // 不能把焦点当前位置误当作动作目标。
+    const typedOk = await ev("document.getElementById('in1').value", tab);
     check("D-01 顶层平铺的 text 不再被静默丢弃：真的打进去了，且回执说明被提升",
       flatParams.success === true && String(typedOk).indexOf("flat params") >= 0 &&
       JSON.stringify(flatParams.params_hoisted || []).indexOf("text") >= 0,

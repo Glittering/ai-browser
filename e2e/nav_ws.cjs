@@ -218,9 +218,9 @@ async function main() {
     //
     // （`waited_for_dom` 曾经恒为 true，两种路径混成一种，这个区分根本做不出来。）
     const waitedForDom = !!(shown && shown.waited_for_dom !== false);
-    // 显示时还挂在**我们自己的占位页**上（loading.html）：这一条路径上"1.5s 内有内容"
-    // 不是承诺 —— 目标文档根本还没开始下载。判据降级到 NV-A4（最终会加载出内容），
-    // 并新增 NV-A5 明确断言"这种时刻必须记成 placeholder"。
+    // 当前启动链直接导航到目标 URL，不再先加载 loading.html。
+    // waited_for_dom=true 表示目标文档自身已触发 dom-ready；慢响应期间窗口继续等待，
+    // 不应把已退休的占位页行为当作产品契约。
     const onPlaceholder = !!(shown && shown.show_reason === 'placeholder');
     if (waitedForDom) {
       check("NV-A3 窗口显示后极短时间内页面已有内容（不是白屏）",
@@ -263,13 +263,11 @@ async function main() {
       `body=${startDom && startDom.body} title=${JSON.stringify(startDom && startDom.title)}`);
 
     // =====================================================================
-    console.log("\n[NV-A5 显示时还停在占位页 —— 必须如实记 placeholder]");
+    console.log("\n[NV-A5 慢启动页直接导航 —— 显示记录必须对应目标文档]");
     // =====================================================================
-    // 这是上一条判据的**阳性对照**：把起始页换成一个 2s 才响应的地址，窗口一定
-    // 在占位页（loading.html）阶段就显示了。此时记录必须写 placeholder +
-    // waited_for_dom:false —— 修复前这里报的是 dom-ready/true，因为占位页**自己**
-    // 会发 dom-ready。区别不在显示时机（那是 2026-10-24 的 UX 决定），只在这条
-    // 记录会不会把"我们自己的空壳"说成"等到了页面"。
+    // /slow 延迟 2s 才返回响应头。新设计直接请求目标文档，因此窗口应等到
+    // 目标文档自己的 dom-ready，再显示；记录 URL 应是 /slow，而不是 loading.html。
+    // 这条测试同时守住两件事：没有回退到旧占位页链，window_shown 仍准确描述事实。
     const slowPort = WS_PORT + 1;
     if (await harness.waitPortFree(slowPort, 10000)) {
       const slowChild = await spawnElectron(slowPort, { AI_BROWSER_START_URL: HOST + "/slow" });
@@ -283,14 +281,14 @@ async function main() {
           const r = await b2.call("ui.window_shown", {});
           slowShown = (r.result || {}).shown || null;
         }
-        check("NV-A5 起始页未就绪就显示 → show_reason=placeholder 且 waited_for_dom:false",
-          !!slowShown && slowShown.show_reason === "placeholder" && slowShown.waited_for_dom === false,
+        check("NV-A5 慢启动目标文档就绪后显示 → dom-ready 且 waited_for_dom:true",
+          !!slowShown && slowShown.show_reason === "dom-ready" && slowShown.waited_for_dom === true,
           JSON.stringify(slowShown && { r: slowShown.show_reason, w: slowShown.waited_for_dom }));
-        check("NV-A5b 记录里带上当时那一页的地址（能看出是占位页、目标是谁）",
-          !!slowShown && /loading\.html/.test(String(slowShown.show_url || ""))
-          && /slow/.test(String(slowShown.show_url || "")),
+        check("NV-A5b 显示记录指向真实目标 URL，不再经过 loading.html",
+          !!slowShown && /\/slow(?:$|[?#])/.test(String(slowShown.show_url || ""))
+          && !/loading\.html/.test(String(slowShown.show_url || "")),
           String(slowShown && slowShown.show_url).slice(0, 120));
-        // 记账变严不能换来"页面进不去"：占位页之后真实导航必须照常完成。
+        // 记录语义变化不能影响导航：真实目标文档必须照常加载。
         // 慢页本身很小（body 只有一行 <h1>），判据用标题而不是 body 长度 ——
         // 拿 200 字符卡它等于在测夹具大小，不是测"导航有没有走完"。
         const slowTab = ((await b2.call("ui.list_tabs", {})).result.tabs || [])[0].id;
@@ -300,7 +298,7 @@ async function main() {
           slowDom = await readDom(b2, slowTab);
           if (slowDom && /慢页/.test(String(slowDom.title || ""))) break;
         }
-        check("NV-A5c 占位页之后真实页面照常加载（记账变严不影响导航）",
+        check("NV-A5c 慢启动目标页面照常加载（观测调整不影响导航）",
           !!(slowDom && /慢页/.test(String(slowDom.title || ""))),
           `title=${JSON.stringify(slowDom && slowDom.title)} href=${String(slowDom && slowDom.href).slice(0, 80)}`);
       } finally {

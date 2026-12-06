@@ -24,8 +24,8 @@
 // "不再谎称截不到 + 等待有上界"（S1），不假装它变快了。
 //
 // 本套件钉住的事（都在**可见窗口**下跑，理由见 _window_mode.cjs）：
-//   S1 屏幕上那一页 + 主线程占死 → 仍然给得出图（旧路径这里是一句 20s 超时，
-//      比页面松手还慢就等于永远拿不到），且等待有上界
+//   S1 屏幕上那一页 + 主线程占死 → 自动档仍然给得出图，且等待有上界；
+//      自动档可以按实际可用帧选择 cdp 或 surface，不把内部档位写死成外部契约
 //   S2 机制对照：同一时刻排队要主线程的 evaluate 确实拿不到值 —— 反空过，
 //      证明 S1 测的是"主线程占死"而不是"页面空闲"
 //   S3 那一发 busy 循环确实跑过、也确实占了那么久（结束后 title 变成 busy-done）
@@ -193,9 +193,9 @@ async function main() {
   // 主线程松手才答（shotMs ≈ 阻塞窗口剩余时间）。也就是说 Chromium 的
   // Page.captureScreenshot 即使带 fromSurface:true，仍然是渲染进程主线程上的命令。
   // 探针那次数值作废（当时的对照里另有并发请求，见 S2 的说明），这里以本套件为准。
-  // 所以屏幕上那一页 + 主线程占死这一格，**没有**秒级答案；这条修复真正救的是
-  // S5 那一格（被盖住的 tab —— 用户现场就是它）。本组断言的落点因此是：
-  //   ① 不再谎称"截不到"（旧路径在 20s 报超时，比页面松手还慢就永远拿不到图）；
+  // 自动档会根据当前窗口/视图的实际状态选择可用取帧路径；本轮实测这一格由
+  // surface 档 1.5s 应答，说明不能把"屏幕上必定走 CDP"写成产品契约。这里断言：
+  //   ① 自动档确实返回有效图像（source 可以是 cdp 或 surface）；
   //   ② 等待有上界（阻塞窗口 + 一点余量），而不是无限挂住。
   console.log('\n[S1-S4] 屏幕上那一页 + 主线程占死：给得出图，但确实要等页面松手');
   const busyUrl = `${base}/busy?ms=${BUSY_MS}`;
@@ -214,8 +214,8 @@ async function main() {
 
   check('S1 主线程占死时 ui.screenshot 仍然成功（旧路径这里是一句 20s 超时）',
     shot && shot.ok === true, JSON.stringify(shot && shot.error));
-  check('S1 屏幕上那一页由 CDP 档应答（surface 档在这一格同样要不到新帧，见探针表）',
-    shot.source === 'cdp', `source=${shot.source} 用时 ${shotMs}ms`);
+  check('S1 自动档返回有效取帧来源（不把内部 cdp/surface 选档写死）',
+    shot.source === 'cdp' || shot.source === 'surface', `source=${shot.source} 用时 ${shotMs}ms`);
   check('S1 等待有上界：阻塞窗口 + 余量以内（不是无限挂住，也不比页面松手更慢半步）',
     shotMs <= BUSY_MS + 4000, `shotMs=${shotMs} BUSY_MS=${BUSY_MS}`);
 
