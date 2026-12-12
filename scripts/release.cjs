@@ -36,6 +36,11 @@ const notesFile = notesPath && fs.existsSync(notesPath) ? notesPath : null;
 // 全量测试 4 分钟起，发版时默认只跑"会拦住错误发版"的那几个：
 // 版本一致性、导入完整性、schema 预算。其余靠 CI / 平时。
 const fullTests = args.includes('--full-test');
+// --resume：版本号已经 bump 过、commit/tag/push 都做完了，只是后面的打包/上传/
+// 发布没走完（例如交叉打包校验失败）。重跑时不能再 bump 一次（3.0.0 → 4.0.0），
+// 所以这一步必须显式声明，并核对"当前版本号确实已经有对应的 tag"。
+// 没有它，脚本中断后的补救指引（"修好后重跑"）就是错的。
+const resume = args.includes('--resume');
 // --platforms=darwin-arm64,darwin-x64,win32-x64,linux-x64
 // 不传就是"当前平台当前架构"（历史行为）。多平台发版必须**指名**要哪几份：
 // 交叉打包出来的 Windows / Linux 产物在本机无法运行验证，这件事应该是
@@ -132,10 +137,21 @@ const verPath = path.join(ROOT, 'src', 'shared', 'version.js');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 const from = pkg.version;
 const [maj, min, pat] = from.split('.').map(Number);
-const to = bumpKind === 'major' ? `${maj + 1}.0.0`
+const bumped = bumpKind === 'major' ? `${maj + 1}.0.0`
   : bumpKind === 'minor' ? `${maj}.${min + 1}.0`
   : `${maj}.${min}.${pat + 1}`;
-console.log(`    ${from} → ${to} (${bumpKind})`);
+const to = resume ? from : bumped;
+if (resume) {
+  // tag 不在就意味着上一轮其实没走到"提交并打 tag"，这时候 --resume 是误用。
+  const hasTag = spawnSync('git', ['rev-parse', '-q', '--verify', `refs/tags/v${to}`], { cwd: ROOT }).status === 0;
+  if (!hasTag) {
+    fail(`--resume 要求 v${to} 的 tag 已存在（当前没有），请直接重跑（不带 --resume）`);
+    process.exit(2);
+  }
+  console.log(`    --resume：沿用已提交的 v${to}，不再 bump 版本号`);
+} else {
+  console.log(`    ${from} → ${to} (${bumpKind})`);
+}
 
 if (dry) {
   warn('--dry：只打印，不写文件、不提交、不发布');
@@ -149,6 +165,7 @@ function rewrite(file, fn) {
   if (after === before) throw new Error(`${file} 没发生替换 —— 版本号格式变了？请人工确认`);
   fs.writeFileSync(p, after);
 }
+if (!resume) {
 rewrite('package.json', (s) => s.replace(`"version": "${from}"`, `"version": "${to}"`));
 // server.json 里有两处（顶层 + packages[0]），必须都改：只改顶层会让
 // registry 认为"清单说 2.1.3、实际包是 2.1.2"，校验直接不通过。
@@ -174,6 +191,10 @@ try {
 }
 ok('5 处版本号已同步（package.json / package-lock×2 / server.json×2 / version.js）');
 mark('版本号');
+} else {
+  ok(`版本号已是 v${to}，跳过改写`);
+  mark('版本号');
+}
 
 // ---- 2. 测试 --------------------------------------------------------------
 step(fullTests ? '全量测试' : '发版闸门测试');
@@ -201,6 +222,7 @@ step('提交并打 tag');
 const notes = notesFile
   ? fs.readFileSync(notesFile, 'utf8').trim()
   : `v${to}`;
+if (!resume) {
 git('add', 'package.json', 'package-lock.json', 'server.json', 'src/shared/version.js');
 git('commit', '-m', `chore(release): v${to}`);
 ok(`commit chore(release): v${to}`);
@@ -219,10 +241,20 @@ if (branch === 'dev') {
 git('tag', '-a', `v${to}`, '-m', notes);
 ok(`tag v${to}`);
 mark('tag');
+} else {
+  ok(`--resume：commit 与 tag v${to} 已存在，跳过`);
+  mark('commit');
+  mark('tag');
+}
 
 // ---- 4. push --------------------------------------------------------------
 step('推送到 GitHub');
-try {
+if (resume) {
+  // 已经推过才可能走到 --resume（tag 在远端可查）。不重复推，避免把
+  // 后来那些"修工具链"的提交顺手推上去却没人知道。
+  ok(`--resume：v${to} 已推送，跳过`);
+  mark('git push');
+} else try {
   git('push', 'origin', 'main');
   // 本地没有 dev 分支时不推：`git push origin dev` 会因 refspec 不存在直接失败，
   // 并把紧随其后的 tag 推送一起带进 catch —— 表现为"tag 明明在本地，远端却没有"。

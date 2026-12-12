@@ -89,7 +89,11 @@ if (!fs.existsSync(asarPath)) {
   const label = platform === 'darwin' ? '主可执行文件' : '可执行文件';
   const bin = platform === 'darwin'
     ? path.join(appPath, 'Contents', 'MacOS', 'AI Browser')
-    : path.join(distDir, fs.readdirSync(distDir).find((n) => n.endsWith(`-${platform}-${arch}`)), 'AI Browser');
+    : path.join(
+      distDir,
+      fs.readdirSync(distDir).find((n) => n.endsWith(`-${platform}-${arch}`)),
+      platform === 'win32' ? 'AI Browser.exe' : 'AI Browser',
+    );
   if (!fs.existsSync(bin)) {
     problems.push(`${label}不存在：${path.relative(ROOT, bin)}`);
     fail(`找不到${label}`);
