@@ -366,6 +366,11 @@ const releaseAssets = [];
       console.log(`    ${path.basename(src)}  ${(fs.statSync(dst).size / 1024 / 1024).toFixed(1)} MB`);
     }
   }
+  // 产物在暂存目录里齐了之后，再统一放回 dist/ —— 用户和后续步骤都从 dist/
+  // 找产物，不该让人去翻 /tmp。放到最后拷是因为 dist 每次构建都会被重写。
+  for (const f of releaseAssets) {
+    try { fs.copyFileSync(f, path.join(ROOT, 'dist', path.basename(f))); } catch (_) { /* dist 可能刚被挪走 */ }
+  }
   mark('打包');
   mark('打包校验');
 }
