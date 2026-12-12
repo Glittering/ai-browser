@@ -1,0 +1,63 @@
+name: Publish to MCP Registry
+
+# 为什么在这里发（2026-12-12）：
+# registry.modelcontextprotocol.io 只认两种"我确实是这个命名空间的主人"的证据 ——
+# GitHub OIDC（在 Actions 里跑）或 DNS/HTTP 文件。它明确不收个人 OAuth token
+# （`gh auth token` 那种 gho_ 开头的不行），人工方式只有一次性的设备码授权，
+# 而设备码必须在**已登录 GitHub 的浏览器**里点。
+#
+# 于是这条路：让 Actions 自己用 OIDC 证明身份。仓库已经是 public、Actions 已启用，
+# 不需要任何人的浏览器会话，也不需要把 PAT 存在本机。
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只校验 server.json，不真的发布'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write   # mcp-publisher login github-oidc 靠这个换 registry 凭据
+
+jobs:
+  publish:
+    name: mcp-publisher publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mcp-publisher
+        run: |
+          set -euo pipefail
+          VER=$(curl -sSfL https://api.github.com/repos/modelcontextprotocol/registry/releases/latest \
+            | grep -m1 '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+          echo "mcp-publisher v$VER"
+          curl -sSfL -o /tmp/mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v$VER/mcp-publisher_linux_amd64.tar.gz"
+          tar -xzf /tmp/mcp-publisher.tar.gz -C /tmp mcp-publisher
+          sudo install -m 0755 /tmp/mcp-publisher /usr/local/bin/mcp-publisher
+          mcp-publisher --help | head -3
+
+      - name: Validate server.json
+        run: mcp-publisher validate
+
+      - name: Login (GitHub OIDC)
+        # 只在真的要发布时登录：dry_run 下不消耗 OIDC 也避免误发。
+        if: ${{ inputs.dry_run == false }}
+        run: mcp-publisher login github-oidc
+
+      - name: Publish
+        if: ${{ inputs.dry_run == false }}
+        run: mcp-publisher publish
+
+      - name: Echo published version
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          NAME=$(python3 -c "import json;print(json.load(open('server.json'))['name'])")
+          VER=$(python3 -c "import json;print(json.load(open('server.json'))['version'])")
+          echo "server: $NAME@$VER"
+          curl -sS "https://registry.modelcontextprotocol.io/v0/servers?search=$NAME" \
+            | python3 -m json.tool | head -40 || true
