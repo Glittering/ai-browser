@@ -31,8 +31,13 @@ jobs:
       - name: Install mcp-publisher
         run: |
           set -euo pipefail
-          VER=$(curl -sSfL https://api.github.com/repos/modelcontextprotocol/registry/releases/latest \
-            | grep -m1 '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+          # 不要把 curl 直接管进 `grep -m1`：grep 命中就退出，curl 收到 SIGPIPE
+          # 报 "Failure writing output to destination"（exit 23），整个 job 变红。
+          # 先落盘再解析。
+          curl -sSfL -o /tmp/latest.json \
+            https://api.github.com/repos/modelcontextprotocol/registry/releases/latest
+          VER=$(sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' /tmp/latest.json | head -1)
+          [ -n "$VER" ] || { echo "无法解析最新版本号"; cat /tmp/latest.json | head -20; exit 1; }
           echo "mcp-publisher v$VER"
           curl -sSfL -o /tmp/mcp-publisher.tar.gz \
             "https://github.com/modelcontextprotocol/registry/releases/download/v$VER/mcp-publisher_linux_amd64.tar.gz"
