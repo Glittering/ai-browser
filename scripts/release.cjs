@@ -558,7 +558,15 @@ if (npm.status === 0) {
     console.log('      npm login                      # 浏览器登录');
     console.log('      或：把新的 granular access token 写进 ~/.npmrc 的 //registry.npmjs.org/:_authToken');
   } else if (/EPUBLISHCONFLICT|cannot publish over/i.test(out)) {
-    fail(`npm 上已存在 ${to}，版本号需要再往上走一格`);
+    // 版本已存在不一定是错：--resume / 手工补发时很可能就是"已经发过了"。
+    // 判据是 registry 里到底有没有这个版本，而不是 npm 的退出码。
+    const w = waitForNpmVersion(PKG_NAME, to, 60000);
+    if (w.ok) {
+      ok(`npm 上 ${PKG_NAME}@${to} 已存在（registry 可见），视为已发布`);
+      mark('npm publish');
+    } else {
+      fail(`npm 上已存在 ${to}，版本号需要再往上走一格（registry 60s 内未见索引）`);
+    }
   } else {
     fail('npm publish 失败：' + out.split('\n').filter(Boolean).slice(-4).join(' | '));
   }
