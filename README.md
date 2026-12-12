@@ -278,6 +278,53 @@ small surface, since every tool schema is injected into your agent's context on 
 | `browse_errors` | Recent errors the browser recorded (crashes, failed navigations, RPC failures) with hints. Ask here when behaviour doesn't match the docs. |
 | `browse_quit` | Shut the whole browser down and release the process. |
 
+### Reading receipts honestly: sources, wait, auth, coverage
+
+Four contracts that keep "read failed" from masquerading as "the page is empty" (and the
+reverse):
+
+**`context.sources` is the only provenance authority.** Every successful `ui.get_tree` carries
+`context.sources` with one entry per source — `tree` (which reader produced the tree: `dom` or
+`ax`), `dom_context`, `ax_context` — each with an exact `status`
+(`not_requested | complete | failed | timed_out`) and a bounded `reason_code`
+(`bridge_read_error | ipc_error | deadline_exceeded`). `fields` / `stats_fields` list what that
+source observed when complete (empty otherwise); `merged_fields` / `merged_stats_fields` list
+only the keys actually copied from DOM into AX. A failed DOM context collector never destroys an
+already-acquired tree: the tree survives, `read_ok` drops to `false` with `read_error` fixed to
+`tree-read-failed` or `context-read-failed`, and no exception text ever reaches the receipt. If
+a bridge read fails outright, the fallback tree is labelled exactly
+`[error: tree extraction failed]`.
+
+**`modal_appeared` is DOM-only, and a failed poll is unknown, never false.** `ui.wait` with
+`condition: 'modal_appeared'` looks only at the DOM context's modal candidates — AX dialog
+evidence does not satisfy it. The result separates "confirmed absence" from "could not
+observe": with at least one complete DOM observation it returns `satisfied: true|false` with
+`observation_status: "complete"`; if no complete observation ever happened it returns
+`satisfied: null`, `observation_status: "unavailable"`, and a closed `last_error`
+(`bridge_read_error | ipc_error | deadline_exceeded`) — never `satisfied: false`. Intermittent
+failed polls are counted in `read_errors`.
+
+**`browse_auth_state` never converts a read failure into "not logged in".** On failure it
+returns exactly `{ok:false, tab, logged_in:null, read_status, reason_code,
+error:"Authentication state unavailable"}` — `read_status` is `"failed"` for
+`bridge_read_error`/`ipc_error` and `"timed_out"` for `deadline_exceeded`; no
+url/auth_wall/evidence/verdict fields. `logged_in: null` means unknown; only real login-wall /
+session evidence produces `logged_in: false`.
+
+**`page_coverage` reports null, not 0, when it cannot measure.** With a usable tree, a complete
+DOM denominator, all four numeric inputs (`text_chars`, `same_origin_chars`, `shadow_chars`,
+`canvases`) and a known frame contribution, it reports the measured ratio. Otherwise it returns
+`{ratio:null, percent:null, unmeasurable, hint}` where `unmeasurable` is exactly
+`tree_unavailable`, `dom_context_unavailable`, or `coverage_stats_missing` (plus the existing
+canvas case). `null` is unknown — never a zero-percentage band, and `ui.capabilities` passes it
+through as n/a.
+
+`context.modals` is source-specific: DOM entries come from DOM extraction (their `header` is
+optional — only explicit `aria-label`/`aria-labelledby`), AX entries only from accessibility
+dialogs with the node's accessible name as `header` (visible semantic dialogs are kept even
+with zero labelled buttons, as `{header, buttons:[]}`). The two lists are never unioned or
+paired.
+
 ### What every act result already tells you: `effect_state`
 
 `browse_act` no longer leaves you guessing whether your input reached the page. Every result

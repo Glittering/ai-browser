@@ -132,6 +132,41 @@ function extractTree() {
     return e;
   }
 
+  // Screen-reader-only text is still accessible page content. Keep this
+  // classifier deliberately narrow: exact class tokens or a strong offscreen
+  // positioning signal, plus a meaningful accessible name. It must never
+  // override isHidden(), especially aria-hidden/display:none.
+  var SCREEN_READER_ONLY_CLASSES = {
+    'sr-only': 1, 'sronly': 1, 'screen-reader-only': 1, 'screenreader-only': 1,
+    'visually-hidden': 1, 'visuallyhidden': 1, 'a11y-only': 1, 'accessible-only': 1
+  };
+  function isScreenReaderOnly(el) {
+    if (!isHtmlElement(el) || isHidden(el)) return false;
+    var text = '';
+    try { text = String(el.innerText || el.textContent || '').trim(); } catch (e) { text = ''; }
+    if (!text) {
+      try { text = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim(); } catch (e) {}
+    }
+    if (!text) return false;
+    var classes = '';
+    try { classes = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || ''); } catch (e) {}
+    var tokens = String(classes).toLowerCase().split(/\s+/);
+    for (var i = 0; i < tokens.length; i++) {
+      if (SCREEN_READER_ONLY_CLASSES[tokens[i]]) return true;
+    }
+    // Classless utility: only accept a strong absolute/fixed offscreen offset;
+    // ordinary 1px controls, clipped widgets and generic layout are not enough.
+    try {
+      var style = winOf(el).getComputedStyle(el);
+      if (style.position === 'absolute' || style.position === 'fixed') {
+        var left = parseFloat(style.left);
+        var top = parseFloat(style.top);
+        if ((Number.isFinite(left) && left <= -1000) || (Number.isFinite(top) && top <= -1000)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function isHidden(el) {    if (!isHtmlElement(el)) return true;
     var tag = el.tagName.toLowerCase();
     if (tag === "dialog") return false;
@@ -141,11 +176,15 @@ function extractTree() {
     if (el.hasAttribute("aria-hidden") && el.getAttribute("aria-hidden") === "true") return true;
     if (el.hidden === true) return true;
     var p = el.parentElement;
-    while (p && p !== document.body) {
+    // Visibility and accessibility exclusion inherit through ancestors. Include
+    // body/html as well; stopping before body lets aria-hidden or visibility:hidden
+    // on the page root leak descendant text into the semantic tree.
+    while (p) {
       if (p.hidden === true) return true;
       if (p.hasAttribute("aria-hidden") && p.getAttribute("aria-hidden") === "true") return true;
       var ps = winOf(p).getComputedStyle(p);
-      if (ps.display === "none") return true;
+      if (ps.display === "none" || ps.visibility === "hidden") return true;
+      if (p === document.documentElement) break;
       p = p.parentElement;
     }
     return false;
@@ -423,6 +462,9 @@ function extractTree() {
     if (!isHtmlElement(el)) return false;
     if (el === document.body || el === document.documentElement) return true;
     if (isHidden(el)) return false;
+    // Must precede pure-layout filtering: a screen-reader-only bare span is
+    // semantically meaningful despite having no role or interaction handler.
+    if (isScreenReaderOnly(el)) return true;
     var tag = el.tagName.toLowerCase();
     if (INTERACTIVE_TAGS.indexOf(tag) >= 0) return true;
     if (el.hasAttribute("role")) return true;
@@ -672,11 +714,36 @@ function extractTree() {
   //
   // 但要留 textContent 兜底：`<option>`、`<title>` 这类元素 innerText 可能为空，
   // 而它们的文字是有效的可访问名。宁可多读，不可让按钮变无声。
+  function renderedTextFallback(el) {
+    var parts = [];
+    function walk(node, isRoot) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        var value = String(node.nodeValue || '');
+        if (value) parts.push(value);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (!isRoot) {
+        // jsdom and restricted documents may not implement innerText. Its
+        // textContent fallback must still respect the accessibility boundary:
+        // hidden descendants are excluded, and sr-only descendants are emitted
+        // by their own semantic node rather than duplicated in ancestor labels.
+        if (isHidden(node) || isScreenReaderOnly(node)) return;
+        var tag = String(node.tagName || '').toLowerCase();
+        if (tag === 'script' || tag === 'style' || tag === 'noscript') return;
+      }
+      var children = node.childNodes || [];
+      for (var i = 0; i < children.length; i++) walk(children[i], false);
+    }
+    try { walk(el, true); } catch (e) { return ''; }
+    return parts.join('');
+  }
   function renderedText(el) {
     var t = "";
     try { t = el.innerText; } catch (e) { t = ""; }
     if (t && t.trim()) return t;
-    try { return el.textContent || ""; } catch (e) { return ""; }
+    return renderedTextFallback(el);
   }
 
   function extractBounds(el) {
@@ -808,6 +875,7 @@ function extractTree() {
       return null;
     }
 
+    var screenReaderOnly = isScreenReaderOnly(el);
     var labelMeta = {};
     var label = extractLabel(el, labelMeta);
     var role = inferRole(el);
@@ -887,7 +955,8 @@ function extractTree() {
     if (isRequiredField(el)) states.push("required");
     if (isInvalidField(el)) states.push("invalid");
     if (el === deepActive()) states.push("focused");
-    if (!isHidden(el)) states.push("visible");
+    if (screenReaderOnly) states.push("screen_reader_only");
+    if (!screenReaderOnly && !isHidden(el)) states.push("visible");
 
     var node = {
       id: aiId,
@@ -1035,18 +1104,25 @@ function extractTree() {
       // 放在独立渲染进程，contentDocument 恒 null。**此前这里只产出一个不带
       // 任何标记的空壳节点**，看起来像"这里有个 iframe 且里面是空的"，
       // 而真相是"这里有一整块内容，默认通路完全读不到"。标 opaque + 收集。
-      if (!seenOpaque.has(ifr)) {
-        seenOpaque.add(ifr);
-        try {
-          var oRect = ifr.getBoundingClientRect ? ifr.getBoundingClientRect() : { width: 0, height: 0 };
-          opaqueFrames.push({
-            id: ifr.id || null,
-            src: (ifr.src || '').trim() || ifr.getAttribute("src") || null,
-            width: Math.round(oRect.width || 0),
-            height: Math.round(oRect.height || 0)
-          });
-        } catch (e3) { /* 尺寸拿不到也留下存在性线索 */ }
-      }
+      //
+      // 去重闸门（ER-011）：process() 的 iframe 分支已经把这个元素收进
+      // seenOpaque，并返回了 iframe-* 的 opaque 占位。同一个 iframe 若再由这里
+      // 补一个 iframe-empty-*，树里就会出现两个 src 相同的节点，而
+      // cross_process_iframes 只有一条 —— 调用方会读成"这里有两块读不到的内容"。
+      // seenOpaque 是元素身份集合，process() 与兜底共用它作为唯一去重权威：
+      // 已被 process() 表示过的直接跳过；只有 process() 完全没碰过的 iframe
+      // （真正被漏掉的）才继续往下走，补 summary + 占位节点。
+      if (seenOpaque.has(ifr)) continue;
+      seenOpaque.add(ifr);
+      try {
+        var oRect = ifr.getBoundingClientRect ? ifr.getBoundingClientRect() : { width: 0, height: 0 };
+        opaqueFrames.push({
+          id: ifr.id || null,
+          src: (ifr.src || '').trim() || ifr.getAttribute("src") || null,
+          width: Math.round(oRect.width || 0),
+          height: Math.round(oRect.height || 0)
+        });
+      } catch (e3) { /* 尺寸拿不到也留下存在性线索 */ }
       extraIframes.push({ id: "iframe-empty-" + counter++, role: "iframe", label: ifr.title || ifr.name || "iframe", opaque: true, src: (ifr.src || '').trim() || ifr.getAttribute("src") || null });
     }
   }
@@ -1192,6 +1268,27 @@ function extractPageContext() {
   }
 
   var modals = [];
+  // ER-008：modals[].header 是**可选**的兼容字段，只认权威来源 —— 元素自己的
+  // aria-label，或 aria-labelledby 解析出来的非空可访问名。不去猜后代散文
+  // （弹窗里第一句话未必是标题，猜出来的对应关系比没有更糟）。两处都没有
+  // 就给 null，调用方必须自带兜底。
+  function modalHeader(el) {
+    try {
+      var al = el.getAttribute("aria-label");
+      if (al && al.trim()) return al.trim().slice(0, 80);
+      var ids = (el.getAttribute("aria-labelledby") || "").split(/\s+/);
+      var parts = [];
+      for (var hi = 0; hi < ids.length; hi++) {
+        if (!ids[hi]) continue;
+        var ref = null;
+        try { ref = document.getElementById(ids[hi]); } catch (e) { ref = null; }
+        var t = ref ? (ref.textContent || "").trim() : "";
+        if (t) parts.push(t);
+      }
+      var joined = parts.join(" ").trim();
+      return joined ? joined.slice(0, 80) : null;
+    } catch (e) { return null; }
+  }
   for (var si = 0; si < modalSelectors.length; si++) {
     var els = document.querySelectorAll(modalSelectors[si]);
     for (var ei = 0; ei < els.length; ei++) {
@@ -1242,6 +1339,7 @@ function extractPageContext() {
       // 整文档 + 顶层，必填扫描只是漏迁；现在统一扫整份文档、落顶层
       // context.required_hints（见本函数下方的 scanRequiredHints）。
       modals.push({
+        header: modalHeader(m),
         buttons: btnList,
         fields: fieldList,
         errors: errors.length ? errors : null

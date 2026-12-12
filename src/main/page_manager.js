@@ -12,6 +12,9 @@ import acceptCh from '../shared/accept_ch.cjs';
 // 身份池：partition 由名字纯函数推导（见 shared/profile.cjs 顶部）。
 import profileUtil from '../shared/profile.cjs';
 import axExtractor from './axExtractor.js';
+// 纯树变换：合并帧门、AX Map diff。唯一 source of truth 在 shared 模块；
+// 此文件直接 import，不再经由 axExtractor 转发。
+import { mergeFrameTrees, diffLite, pruneInteractiveTree } from '../shared/tree_observation_ops.js';
 import { NetworkMonitor, MAX_POST_DATA_SIZE } from './network_monitor.js';
 import { CanvasMonitor, isCanvasHookEnabled } from './canvas_monitor.js';
 import { buildCanvasHookSource } from './canvas_hook_source.js';
@@ -44,6 +47,11 @@ import blankPage from '../shared/blank_page.cjs';
 // .cjs 用默认导入（全项目约定，且 tests/test_imports.js 的静态分析只认 ESM export）。
 import viewLiveness from '../shared/view_liveness.cjs';
 import ipcGuard from '../shared/ipc_guard.cjs';
+// ER-013 测试故障注入闸门：三重 env 门（NODE_ENV=test + 总闸 + 具体故障名），
+// 判定逻辑只在 shared/test_faults.cjs 一处。生产/日常运行恒为关闭。
+import testFaults from '../shared/test_faults.cjs';
+// ER-008/P3：context.sources 三处 schema 的唯一构造器（纯函数，只 build 不 assign）。
+import contextSources from '../shared/context_sources.cjs';
 import treeFocus from '../shared/tree_focus.cjs';
 import uploadGuard from '../shared/upload_guard.cjs';
 import evalRoute from '../shared/eval_route.cjs';
@@ -88,7 +96,9 @@ import inputRouting from '../shared/input_routing.cjs';
 import frameProbe from '../shared/frame_probe.cjs';
 // 子帧内容读取器（在帧内执行）。选择器/上限/覆盖率口径全在那个文件里，
 // 这里只负责把它喂进去 —— 采集规则不该散落在 page_manager 的字符串里。
-import { buildFrameReadSource } from '../shared/frame_read_source.js';
+// classifyFrameDto（纯函数）：executeJavaScript 回值的分类器，ER-007 冻结契约
+// —— 每种回值落到唯一结局，映射精确、没有"或"。
+import { buildFrameReadSource, classifyFrameDto } from '../shared/frame_read_source.js';
 // 文字覆盖率（纯函数）：树里的正文字数 / 页面上看得见的字数。"读到了"必须
 // 是能算出来的结论，见 shared/doc_coverage.js 顶部的事故说明。
 import docCoverage from '../shared/doc_coverage.js';
@@ -124,11 +134,63 @@ const { hitTestExpr, hitInfoExpr, deepHitExpr } = hitPointUtil;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// ER-007：整个帧阶段（DOM 与 AX 两条读法）共享的**唯一**顺序预算。
+// _readOopifFrames 是它唯一的持有者 —— 每个帧的 content/context 调用各自
+// withDeadline(剩余预算)，整个循环不再有外层整体超时（外层超时会丢掉已
+// 完成的帧结果，见 _autoMergeOpaqueFrames 顶注）。无 per-frame 上限是冻结
+// 的取舍：第一个挂死的帧可能吃光 15s，后续帧如实报 not_attempted。
+const FRAME_STAGE_BUDGET_MS = 15000;
+
+// ===========================================================================
+// ER-008 — context provenance / failure / modal semantics（冻结契约）
+// ===========================================================================
+//
+// PageManager 是公开 context.sources 的**唯一**拥有者和写入者。preload 桥只
+// 产出一个内部 IPC-only 的 __read_observation DTO（tree/dom_context 两个采集
+// 结局），PageManager 消费它、在回给调用方之前剥掉 DTO、材料化唯一的公开
+// sources 对象。任何其它层都不许写 sources。
+//
+// 来源字段集是**精确**的（观察集，不是合并贡献集）：
+//   - fields / stats_fields 描述"这个来源成功观察到了哪些字段"，complete 时
+//     全列（包括成功观察到 null/[] 的字段），失败/超时/未请求时为空。
+//   - merged_fields / merged_stats_fields 只列**实际拷贝**进 AX 上下文的
+//     八个 fill 键 / 九个数值统计，DOM-only、context-only、补全未完成时为空。
+// 来源字段集 / 合并填充键的唯一来源是 shared/context_sources.cjs —— schema
+// 构造器与这些列表必须同源，否则"造对象"和"声明观察集"两处会各自漂移。
+// 只有 PageManager 自己真正要遍历的两张表在这里取；其余字段集由构造器独占。
+const DOM_STATS_FIELDS = contextSources.DOM_STATS_FIELDS;
+const MERGE_FILL_KEYS = contextSources.MERGE_FILL_KEYS;
+// 覆盖率分母只认这四个数值输入；缺一个就是输入未观察到，绝不补 0。
+const COVERAGE_INPUT_KEYS = ['text_chars', 'same_origin_chars', 'shadow_chars', 'canvases'];
+// ER-008-CORRECTION-01 P2-2：严格「观察到的有限数字」判定。Number(null)、
+// Number('')、Number([]) 都折算成 0 —— 那是把"没量到"伪装成"量到了零"。
+// 真实数字 0 永远有效；null/字符串/数组/布尔/NaN/Infinity 一律是未知。
+const isFiniteNumber = (v) => typeof v === 'number' && Number.isFinite(v);
+// 三个新 unmeasurable 原因只允许这三条**固定**字面量 hint（不许拼页面文本/
+// 异常消息；既有 canvas hint 不受影响，仍由 doc_coverage 产出）。
+const UNMEASURABLE_HINTS = {
+  tree_unavailable: 'Tree observation is unavailable; page coverage cannot be measured.',
+  dom_context_unavailable: 'DOM context observation is unavailable; page coverage cannot be measured.',
+  coverage_stats_missing: 'One or more required coverage inputs were not observed.',
+};
+const AX_SOURCE_STATUSES = { COMPLETE: 'complete', FAILED: 'failed', TIMED_OUT: 'timed_out', NOT_REQUESTED: 'not_requested' };
+
 // 穿透影子根的 ref 查找（返回自包含 JS 表达式，可原地替换 document.querySelector）。
 // 实现与理由见 src/shared/find_ref.cjs —— 那里的注释解释了为什么查询必须穿 shadow
 // boundary，以及为什么返回"表达式字符串"而不是"运行时函数"。
 const findRefExpr = findRefUtil.findRefExpr;
 const findDescExpr = findRefUtil.findDescExpr;
+// ER-010B Phase A：目标感知快路径的共享探针（提案 §4；与 findRefExpr 同一套解析器，
+// 参数契约一致 —— 传 JSON.stringify(id) 表达式，页内恰好执行一次，返回纯 DTO）。
+const probeRefExpr = findRefUtil.probeRefExpr;
+
+// ER-010B §3A.2：唯一允许写 `entry.acked` 的托管域集合。第一片只有 'Page' ——
+// 它的 enable 回执是 Ready 判定的一部分；legacy 域（Network/Runtime/Accessibility/DOM）
+// 的成败记账保持旧语义，从不进 acked。
+const ACK_MANAGED_DOMAINS = new Set(['Page']);
+// ER-010B §3：第一片有资格进快路径的动作（upload 明确排除；get_value / focus /
+// drag / wheel / press / URL-click 各回各的既有路径）。
+const FAST_PATH_ACTIONS = new Set(['click', 'hover', 'type', 'setContent', 'clear', 'paste']);
 
 
 // canvas 绘制调用记录：**默认关闭**（它替换页面可见的原生 getContext）。
@@ -381,12 +443,24 @@ class PageManager {
     this._lastDialog = new Map();
     // 已经**确认装上**对话框盯梢（Page.enable 有回执）的 tab —— 见 _armDialogWatch：
     // 发出去 ≠ 装上了，只有回执成功才记账，否则这条 tab 永远没有第二次机会。
-    this._dialogWatched = new Set();
+    // ER-010B §3A.4(d)：从 Set(tabId) 升级为 Map(tabId -> {wc, wcId, entry, hooked}) ——
+    // 盯梢记录按 webContents 对象绑定，旧 wc 的记录绝不能授权新 wc（tab_state.cjs 的
+    // clearPerTab 只调 .delete(tabId)，Map 语义兼容，登记表无需改动）。
+    this._dialogWatched = new Map();
     // 正在补装 Page.enable 的 tab（同一时刻一条 tab 只发一次，避免导航连发时排队一堆）
-    this._dialogWatchArming = new Set();
+    // ER-010B §3A.4(c)：从 Set(tabId) 升级为 Map(tabId -> arming record)；record 里带
+    // {wc, wcId, entry, promise, resolve}，让并发调用共享同一份 promise 与同一条预算。
+    this._dialogWatchArming = new Map();
     // tabId -> 当前**仍然打开**的对话框（manual 策略下会长期存在）
     this._openDialogs = new Map();
     this._axDiffCache = new Map();  // tabId -> lite interactive snapshot (get_tree {mode:'diff'})
+    // ER-008：frame_coverage 私有 sidecar。按 **_readOopifFrames 返回的那个确切
+    // result 对象**（引用相等）登记 {known, text_chars} 聚合 —— 冻结契约不许改
+    // result 的形状（frames/ledger/enumeration_status/frames_enumerated 四键不变），
+    // 也不许把聚合写进 ledger 或公开的 context.frame_hints，所以只能挂在对象
+    // 身份上。没登记过的 result（注入的 mock、逃逸的致命异常）一律查不到 →
+    // 按未知处理，绝不把 frames=[] 当成"零帧"。
+    this._frameCoverageByResult = new WeakMap();
     // 重绘计数：soft = 只 invalidate；hard = 额外 1px 微调（会重排两次，肉眼可见）。
     // 默认档：窗口 show/restore/focus 走 soft，导航完成/切 tab 干脆不重绘；
     // 只有 AI_BROWSER_HOT_REPAINT=hard 才把后两者变成 hard（判据见 _hotRepaintHard）。
@@ -1909,17 +1983,45 @@ class PageManager {
     const view = this._getView(tid);
     if (!view) return { tree: null, context: null };
 
-    const res = await new Promise((resolve, reject) => {
-      const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
-      view.webContents.send('ai:extract', { focusedOnly, id });
-      setTimeout(() => {
-        if (this._pendingRequests.has(id)) {
-          this._pendingRequests.delete(id);
-          reject(new Error('getTree timeout'));
-        }
-      }, 5000);
-    });
+    let res;
+    try {
+      res = await new Promise((resolve, reject) => {
+        const id = ++this._requestId;
+        this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
+        view.webContents.send('ai:extract', { focusedOnly, id });
+        setTimeout(() => {
+          if (this._pendingRequests.has(id)) {
+            this._pendingRequests.delete(id);
+            // ER-008：请求级超时带**稳定理由码**。此时没有任何桥回执 —— 不存在
+            // 可挂 context.sources 的响应对象，公开 wait/auth 调用方按各自的
+            // 不可用形状翻译这个错误（closed reason code，不是异常原文）。
+            const err = new Error('getTree timeout');
+            err.reason_code = 'deadline_exceeded';
+            reject(err);
+          }
+        }, 5000);
+      });
+    } catch (e) {
+      // 非截止的拒绝 = IPC 层失败 → 统一映射 ipc_error（封闭词表；异常原文
+      // 不进公开载荷，只随错误对象留在调用栈里）。
+      if (!(e && e.reason_code)) e.reason_code = 'ipc_error';
+      throw e;
+    }
+    // ER-008：剥掉桥的内部 read_observation DTO。PageManager 是公开
+    // context.sources 的唯一写入者 —— DTO 里的采集结局在此换算成 sources，
+    // 绝不原样透给调用方。缺 DTO 的载荷（测试/mock 注入的旧形状）按载荷形状
+    // 兼容推导：有 tree/context 就算对应来源 complete。
+    const obs = (res && res.__read_observation) || null;
+    if (res) delete res.__read_observation;
+    const treeOutcome = obs ? obs.tree : {
+      status: (res && res.tree) ? AX_SOURCE_STATUSES.COMPLETE : AX_SOURCE_STATUSES.FAILED,
+      reason_code: (res && res.tree) ? null : 'bridge_read_error',
+    };
+    const domContextOutcome = obs ? obs.dom_context : {
+      status: (res && res.context) ? AX_SOURCE_STATUSES.COMPLETE : AX_SOURCE_STATUSES.FAILED,
+      reason_code: (res && res.context) ? null : 'bridge_read_error',
+    };
+    if (res && res.context) this._materializeDomSources(res.context, treeOutcome, domContextOutcome);
     // 截断的 node.value 带内部字段 value_fetch_ref —— 展开成含实际 tab 的
     // value_fetch（mcp/ws 两种可直接执行的调用提示），再删掉内部字段。
     if (res && res.tree) expandValueFetchTree(res.tree, tid);
@@ -1927,11 +2029,13 @@ class PageManager {
     // 此前这条通路只在 ax:true 下存在，而**没有任何地方告诉调用方 ax:true
     // 的存在** —— B站图文编辑器（正文在 OOPIF 里）因此隐形了两小时，agent
     // 得出"编辑器没加载"的错误结论。现在默认读法自己补上这一步。
-    const frames = await this._autoMergeOpaqueFrames(res, tid);
+    // ER-008：返回值是私有 wrapper {frames, frame_coverage} —— 帧分母聚合
+    // 与合并记录分开携带，绝不进公开回执。
+    const frameStage = await this._autoMergeOpaqueFrames(res, tid);
     // 「这棵树读到了多少页面文字」—— 与 frame_hints 的 text_coverage（只看帧）
     // 互补：那个回答"帧读够了吗"，这个回答"整页读够了吗"。
     // 事故里 27 个节点、正文 0 字的页面，两个数字都会报警，而此前一个都没有。
-    this._annotateCoverage(res, frames);
+    this._annotateCoverage(res, frameStage.frames, { frameCoverage: frameStage.frame_coverage });
     // 记下"这一版树里有哪些 ref"。之后 act 报 target_not_found 时，靠它区分
     // 「ref 过期了」（页面变过，重读树即可）和「ref 从来没对过」（改传参）。
     // 见 shared/ref_epoch.js 顶部注释。
@@ -1943,11 +2047,11 @@ class PageManager {
       const idx = await this._editorsIndex(tid, res.tree);
       if (idx) res.tree.editors = idx;
     }
-    // subset:'interactive' —— 默认读法此前完全不看这个参数（只有 ax:true 分支
-    // 在 getTreeViaAx 里剪枝）。判据复用同一个 filterInteractive，保证两条读法
-    // 剪出来的形状一致；'full' / 缺省 = 不剪。
+    // subset:'interactive' —— 用 shared pruneInteractiveTree 做中性剪枝（不带
+    // AX row-label policy）；保留 || res.tree fallback：剪完为 null 时还原原树。
+    // AX 路径在 _finishAxTree 继续走 axExtractor.filterInteractive（AX wrapper）。
     if (res && res.tree && opts && opts.subset === 'interactive') {
-      res.tree = axExtractor.filterInteractive(res.tree) || res.tree;
+      res.tree = pruneInteractiveTree(res.tree) || res.tree;
     }
     // focused_only —— 真正的裁剪在这里（抽取器不认这个参数，见 shared/tree_focus.cjs）
     if (focusedOnly && res) {
@@ -2009,39 +2113,118 @@ class PageManager {
   // merged / no-new-content / failed+reason。调用方必须能区分"已尽力"和
   // "还有一条没走过的路"。
   async _autoMergeOpaqueFrames(res, tid) {
+    // ER-008：返回私有 wrapper { frames, frame_coverage } —— 只喂给 getTree /
+    // _annotateCoverage，绝不出现在公开回执里。frame_coverage 来自
+    // _frameCoverageByResult 这个 WeakMap sidecar（键 = _readOopifFrames 的
+    // 确切返回对象）。任何 stage 旁路（树缺失/已合并/摘要无效/视图消失/致命
+    // 异常）一律未知 —— 唯一的已知零例外：**完整**摘要 visible_count===0。
+    const UNKNOWN = () => ({ known: false, text_chars: null });
     try {
-      if (!res || !res.tree || !res.context) return [];
-      if (res.tree.__oopif_merged) return []; // 幂等：合并过的树不重复做
+      if (!res || !res.tree || !res.context) return { frames: [], frame_coverage: UNKNOWN() };
+      if (res.tree.__oopif_merged) return { frames: [], frame_coverage: UNKNOWN() }; // 幂等：合并过的树不重复做；无同源采集的聚合不可信
       const summary = res.context.cross_process_frames;
-      if (!frameProbe.shouldAutoAx(summary)) return [];
-      const view = this._getView(tid);
-      if (!view) return [];
-      const frames = await withDeadline(this._readOopifFrames(view, tid), 15000, 'get_tree(auto-oopif)');
-      if (frames && frames.length) {
-        res.tree = axExtractor.mergeFrameTrees(res.tree, frames);
-        res.tree.__oopif_merged = true;
-        // 子帧里的必填提示 / 校验错误也一并合进 context（否则最该有这些字段的
-        // 页面恰好是空的，见 frame_probe.mergeFrameContext 顶部注释）。
-        const mergedCtx = frameProbe.mergeFrameContext(res.context, frames);
-        if (mergedCtx) Object.assign(res.context, mergedCtx);
+      if (!frameProbe.shouldAutoAx(summary)) {
+        // ER-008：完整 DOM 摘要说 visible_count===0 → 帧树成功枚举且零帧 → 已知零。
+        // 摘要缺失/形状坏 ≠ 零帧的证据 → 未知。
+        const knownZero = !!(summary && typeof summary === 'object'
+          && typeof summary.visible_count === 'number' && summary.visible_count === 0);
+        return { frames: [], frame_coverage: knownZero ? { known: true, text_chars: 0 } : UNKNOWN() };
       }
-      res.context.frame_hints = frameProbe.describeAutoAx({
-        merged: !!(frames && frames.length),
-        framesRead: (frames || []).length,
-        // 测量值：光说 merged 等于只说"我试过了"。见 frame_probe.summarizeFrameRead。
-        summary: frameProbe.summarizeFrameRead(frames),
-      });
-      // 返回帧记录：文字覆盖率要用它们的 text_chars 当分母的一部分。
-      return frames || [];
+      const view = this._getView(tid);
+      if (!view) return { frames: [], frame_coverage: UNKNOWN() };
+      // ER-007：这里不再套外层 withDeadline。_readOopifFrames 是共享 15s
+      // 预算的唯一持有者（per-call content/context deadline）；外层整体超时
+      // 有两个真实害处：把已经完成的帧结果整个丢掉、把临近截止的 context
+      // 调用拒第二次。普通 per-frame 超时/失败在 ledger 里如实入账，
+      // 不会走到下面的 catch —— auto_ax='failed' 只留给意外致命异常。
+      const result = await this._readOopifFrames(view, tid);
+      // 与 AX 路径共用唯一 record/ledger 归一化入口。树合并、上下文合并、
+      // frame_hints 与 coverage 全部只消费这份 canonical result；不再把 raw
+      // result.frames 直接喂给 mergeFrameTrees。
+      const normalized = frameProbe.normalizeFrameStageRecords(result);
+      const stageResult = normalized.result;
+      let frames = normalized.frames;
+      let frameCoverage = normalized.coherent
+        ? (this._frameCoverageByResult.get(result) || UNKNOWN())
+        : UNKNOWN();
+      let treeMergeFailed = false;
+      let contextMergeFailed = false;
+      if (frames.length) {
+        let candidate = null;
+        try { candidate = mergeFrameTrees(res.tree, frames); }
+        catch (_) { treeMergeFailed = true; }
+        if (!treeMergeFailed) {
+          res.tree = candidate;
+          res.tree.__oopif_merged = true;
+          try {
+            // 子帧里的必填提示 / 校验错误也一并合进 context；它失败不能回滚树合并。
+            const mergedCtx = frameProbe.mergeFrameContext(res.context, frames);
+            if (mergedCtx) Object.assign(res.context, mergedCtx);
+          } catch (_) { contextMergeFailed = true; }
+        }
+      }
+      if (treeMergeFailed) {
+        frames = [];
+        frameCoverage = UNKNOWN();
+      }
+      // 即使没有任何 record 被合并，归一化 ledger 仍会在 frame_hints 明确显示
+      // invalid_result / failed / empty 等原因；auto_ax 只描述树合并是否完成。
+      let hints;
+      try { hints = this._frameHints(stageResult, frames); }
+      catch (_) { hints = { auto_ax: 'failed', reason: 'frame-hints-assembly-failed', frame_stage: 'failed' }; }
+      if (treeMergeFailed) hints = { ...hints, auto_ax: 'failed', reason: 'frame-tree-merge-failed', tree_merge: 'failed' };
+      if (contextMergeFailed) hints = { ...hints, frame_context_merge: 'failed' };
+      res.context.frame_hints = hints;
+      // 返回帧记录：文字覆盖率只数真正合并进返回树的 records。
+      return { frames, frame_coverage: frameCoverage };
     } catch (e) {
       // 自动合并失败绝不拖垮主读法：默认树照常返回，只在 hints 里说明原因。
-      // 调用方看到 failed 可以手动切 ax:true 重试。
+      // 这一层现在只接"逃出私有结果路径"的意外致命异常（ER-007）。
+      // ER-008：致命异常没有 typed result → 无 sidecar → 帧贡献未知。
       if (res && res.context) {
         res.context.frame_hints = frameProbe.describeAutoAx({
-          error: (e && e.__deadline ? e.message + ' — the page main thread is likely blocked' : e && e.message) || String(e),
+          error: (e && e.message) || String(e),
         });
       }
-      return [];
+      return { frames: [], frame_coverage: UNKNOWN() };
+    }
+  }
+
+  /**
+   * frame_hints 的组装：legacy auto_ax 投影 + ER-007 增量聚合字段。
+   *
+   * 两把尺各管各的：describeAutoAx 只回答 legacy 的三值问题（merged /
+   * no-new-content / failed），aggregateFrameStage 从 ledger 回答"每个帧到底
+   * 怎么样了"。read_status 永远不从 auto_ax 反推 —— 两条口径混在一把尺上，
+   * 调用方就没法核对。
+   */
+  _frameHints(result, frames) {
+    const legacy = frameProbe.describeAutoAx({
+      merged: !!(frames && frames.length),
+      framesRead: (frames || []).length,
+      // 测量值：光说 merged 等于只说"我试过了"。见 frame_probe.summarizeFrameRead。
+      summary: frameProbe.summarizeFrameRead(frames || []),
+    });
+    return { ...legacy, ...frameProbe.aggregateFrameStage(result) };
+  }
+
+  /**
+   * ER-008：把桥的内部采集结局换算成唯一的公开 context.sources（DOM 读法）。
+   *
+   * fields/stats_fields 是**来源观察集**：complete 时精确列出全部 12 字段/9
+   * 统计（包括成功观察到 null/[] 的字段），失败/超时/未请求时空。merged_*
+   * 只属于 AX 补全，DOM 读法恒为空数组。read_ok/read_error 是 legacy DOM-only
+   * 兼容投影：true 仅当树与 DOM 上下文都 complete；桥声明的失败投影成有界的
+   * 固定字符串（'tree-read-failed' 优先于 'context-read-failed'），异常原文
+   * 一个字都不进公开载荷。请求级超时/IPC 错误没有响应对象，走不到这里。
+   */
+  _materializeDomSources(ctx, treeOutcome, domContextOutcome) {
+    const domSources = contextSources.materializeDomTreeSources(treeOutcome, domContextOutcome);
+    ctx.sources = domSources.sources;
+    ctx.read_ok = domSources.read_ok;
+    if (!ctx.read_ok) {
+      // 桥声明的 DOM 失败 → 有界固定字符串；两个采集器都失败时 tree 优先。
+      ctx.read_error = domSources.read_error;
     }
   }
 
@@ -2054,25 +2237,71 @@ class PageManager {
    * 为什么必须分成"主文档 + 帧"两半：innerText 不跨 iframe，把两者混在一个
    * 数里，任何一侧读漏都会被另一侧的平均值盖住 —— 某教学平台那次就是这样，
    * 主文档读得很好（外壳 100%），正文一个字没有，而没有任何数字表达这件事。
+   *
+   * ER-008：不再用"读失败就静默缺席"的旧策略。只要存在 context 对象，就必须
+   * 给出明确的 page_coverage —— 度量不了的（树不可用 / DOM 分母不可用 / 输入
+   * 缺失或帧贡献未知）写 ratio:null、percent:null 加封闭的 unmeasurable 原因
+   * 与固定字面量 hint。唯一 no-op：根本没有 context 对象（AX diff 包络）。
+   * 优先级：树不可用 > DOM 上下文不可用 > 输入缺失。
    */
   _annotateCoverage(res, frames, opts) {
-    if (!res || !res.tree || !res.context) return;
-    // 读失败时不算覆盖率：这一版树是 bridge 的兜底占位（只有一个装着异常文本的
-    // 节点），拿它当分子只会得出一个看似正常的小数字，把"没读成"包装成
-    // "页面内容少"。宁可让 page_coverage 缺席，让 read_ok/read_error 说话。
-    if (res.context.read_ok === false) return;
+    if (!res || !res.context) return;
     try {
+      const sources = res.context.sources || null;
+      const treeStatus = sources && sources.tree ? sources.tree.status
+        : (res.tree ? AX_SOURCE_STATUSES.COMPLETE : AX_SOURCE_STATUSES.FAILED);
+      // 树不可用：来源失败，或返回的树为 null（包括"成功的空 AX 观察" ——
+      // 来源 complete 但没有分子，同样量不了；它不是 failed 来源）。
+      if (!res.tree || treeStatus !== AX_SOURCE_STATUSES.COMPLETE) {
+        res.context.page_coverage = {
+          ratio: null, percent: null,
+          unmeasurable: 'tree_unavailable',
+          hint: UNMEASURABLE_HINTS.tree_unavailable,
+        };
+        return;
+      }
+      // DOM 分母不可用：DOM 上下文来源 failed/timed_out（AX 读法上补全失败
+      // 不丢树，但覆盖率没有分母）。有可用树时才轮到这条。
+      const domStatus = sources && sources.dom_context
+        ? sources.dom_context.status
+        : (res.context.read_ok === false ? AX_SOURCE_STATUSES.FAILED : AX_SOURCE_STATUSES.COMPLETE);
+      if (domStatus !== AX_SOURCE_STATUSES.COMPLETE) {
+        res.context.page_coverage = {
+          ratio: null, percent: null,
+          unmeasurable: 'dom_context_unavailable',
+          hint: UNMEASURABLE_HINTS.dom_context_unavailable,
+        };
+        return;
+      }
       const stats = res.context.stats || {};
-      const frameChars = (frames || []).reduce(
-        (s, f) => s + Number((f && f.stats && f.stats.text_chars) || 0), 0);
+      const missing = [];
+      for (const k of COVERAGE_INPUT_KEYS) {
+        // P2-2：严格数值判定 —— Number(null)/Number('')/Number([]) 都是 0，
+        // 不能把未观察到的输入当成"观察到零"。
+        if (!isFiniteNumber(stats[k])) missing.push(k);
+      }
+      // 帧贡献：只认显式带来的聚合（opts.frameCoverage）。不从合并记录数组或
+      // 公开 frame_hints 反推 —— frames=[] 本身不是"零帧"的证据。
+      const fc = opts && opts.frameCoverage;
+      if (!fc || fc.known !== true || !isFiniteNumber(fc.text_chars)) missing.push('frame_chars');
+      if (missing.length) {
+        res.context.page_coverage = {
+          ratio: null, percent: null,
+          unmeasurable: 'coverage_stats_missing',
+          missing_fields: missing,
+          hint: UNMEASURABLE_HINTS.coverage_stats_missing,
+        };
+        return;
+      }
+      const frameChars = fc.text_chars;
       const summed = docCoverage.sumLabelChars(res.tree);
       res.context.page_coverage = docCoverage.pageCoverage({
         treeChars: summed.chars,
-        mainChars: Number(stats.text_chars) || 0,
-        sameOriginChars: Number(stats.same_origin_chars) || 0,
-        shadowChars: Number(stats.shadow_chars) || 0,
+        mainChars: Number(stats.text_chars),
+        sameOriginChars: Number(stats.same_origin_chars),
+        shadowChars: Number(stats.shadow_chars),
         frameChars,
-        canvases: Number(stats.canvases) || 0,
+        canvases: Number(stats.canvases),
         // AX 树算的是**可访问名**，天生比 innerText 多（aria-label / alt / title）。
         ax: !!(opts && opts.ax),
       });
@@ -2093,46 +2322,104 @@ class PageManager {
     // 归属 tab 由 view 反查（本方法只收 view）。回执要认领 pending，就必须知道
     // 这条请求属于哪个 tab —— 见 shared/ipc_guard.cjs。
     const tid = this._tabIdForContents(view && view.webContents);
-    const res = await new Promise((resolve, reject) => {
-      const id = ++this._requestId;
-      this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
-      view.webContents.send('ai:context', { id });
-      setTimeout(() => {
-        if (this._pendingRequests.has(id)) {
-          this._pendingRequests.delete(id);
-          reject(new Error('context read timeout'));
-        }
-      }, 5000);
-    });
-    return (res && res.context) || {};
+    let res;
+    try {
+      res = await new Promise((resolve, reject) => {
+        const id = ++this._requestId;
+        this._pendingRequests.set(id, { resolve, reject, tabId: tid, kind: 'tree' });
+        view.webContents.send('ai:context', { id });
+        setTimeout(() => {
+          if (this._pendingRequests.has(id)) {
+            this._pendingRequests.delete(id);
+            // ER-008：请求级超时带稳定理由码 deadline_exceeded。调用方（authState
+            // / AX 补全）把它翻译成各自的不可用形状 —— 没有响应载荷，不撒谎说
+            // "读到了空上下文"。
+            const err = new Error('context read timeout');
+            err.reason_code = 'deadline_exceeded';
+            reject(err);
+          }
+        }, 5000);
+      });
+    } catch (e) {
+      // 非截止的拒绝 = IPC 层失败 → 统一映射 ipc_error。异常原文不上公开载荷，
+      // 只以理由码走封闭词表。
+      if (!(e && e.reason_code)) e.reason_code = 'ipc_error';
+      throw e;
+    }
+    // ER-008：剥内部 DTO，按采集结局给出状态。缺 DTO 的旧形状载荷按"有
+    // context 即 complete"兼容推导。
+    const obs = (res && res.__read_observation) || null;
+    const dc = obs ? obs.dom_context : {
+      status: (res && res.context) ? AX_SOURCE_STATUSES.COMPLETE : AX_SOURCE_STATUSES.FAILED,
+      reason_code: (res && res.context) ? null : 'bridge_read_error',
+    };
+    const context = (res && res.context) || {};
+    // legacy 兼容投影：context-only 读法的 read_ok 只看 DOM 上下文结局。
+    context.read_ok = dc.status === AX_SOURCE_STATUSES.COMPLETE;
+    if (!context.read_ok && dc.reason_code === 'bridge_read_error') {
+      context.read_error = 'context-read-failed';
+    }
+    // ER-008-CORRECTION-01 P2-1：context-only 读法也材料化冻结的公开
+    // context.sources —— PageManager 仍是唯一写入者；形状由 shared 构造器统一。
+    context.sources = contextSources.materializeDomContextOnlySources(dc);
+    return {
+      context,
+      status: dc.status || AX_SOURCE_STATUSES.NOT_REQUESTED,
+      reason_code: (dc && dc.reason_code) || null,
+    };
   }
 
   async authState(tabId) {
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { ok: false, error: 'no-such-tab', tab: tid };
+    // ER-008：读失败 ≠ 未登录。三种失败类（桥声明 / IPC / 超时）都返回同一个
+    // 精确失败对象 —— ok:false、logged_in:null、有界 read_status/reason_code、
+    // 固定 error 文案；url/auth_wall/evidence/verdict 一律缺席。no-such-tab
+    // 仍然是独立的 tab 解析错误，不属于读失败。
+    let sup;
     try {
-      const ctx = (await this._readContext(view)) || {};
-      const wall = ctx.auth_wall || null;
-      return {
-        ok: true,
-        tab: tid,
-        url: ctx.url || null,
-        auth_wall: wall,
-        // 兼容旧形状：session.logged_in 仍从 context 取，但语义已收紧（见
-        // shared/auth_wall.cjs）。auth_wall.detected 是硬事实，优先级高于它。
-        logged_in: ctx.session ? !!ctx.session.logged_in : null,
-        evidence: (ctx.session && ctx.session.evidence) || [],
-        // 一句话结论，方便直接读：调用方不必自己组合字段。
-        verdict: wall && wall.detected
-          ? 'AUTH_WALL — this tab is on a login page, not the site you meant to operate'
-          : (ctx.session && ctx.session.logged_in
-            ? 'looks-logged-in (heuristic)'
-            : 'not-logged-in (heuristic) — verify before continuing'),
-      };
+      sup = await this._readContext(view);
     } catch (e) {
-      return { ok: false, error: e.message, tab: tid };
+      const code = (e && e.reason_code) || 'ipc_error';
+      return {
+        ok: false,
+        tab: tid,
+        logged_in: null,
+        read_status: code === 'deadline_exceeded' ? 'timed_out' : 'failed',
+        reason_code: code,
+        error: 'Authentication state unavailable',
+      };
     }
+    if (sup.status !== AX_SOURCE_STATUSES.COMPLETE) {
+      const code = sup.reason_code || 'bridge_read_error';
+      return {
+        ok: false,
+        tab: tid,
+        logged_in: null,
+        read_status: code === 'deadline_exceeded' ? 'timed_out' : 'failed',
+        reason_code: code,
+        error: 'Authentication state unavailable',
+      };
+    }
+    const ctx = sup.context || {};
+    const wall = ctx.auth_wall || null;
+    return {
+      ok: true,
+      tab: tid,
+      url: ctx.url || null,
+      auth_wall: wall,
+      // 兼容旧形状：session.logged_in 仍从 context 取，但语义已收紧（见
+      // shared/auth_wall.cjs）。auth_wall.detected 是硬事实，优先级高于它。
+      logged_in: ctx.session ? !!ctx.session.logged_in : null,
+      evidence: (ctx.session && ctx.session.evidence) || [],
+      // 一句话结论，方便直接读：调用方不必自己组合字段。
+      verdict: wall && wall.detected
+        ? 'AUTH_WALL — this tab is on a login page, not the site you meant to operate'
+        : (ctx.session && ctx.session.logged_in
+          ? 'looks-logged-in (heuristic)'
+          : 'not-logged-in (heuristic) — verify before continuing'),
+    };
   }
 
   // 视口截图（P0-1）。此前 ai-browser 只有元素树这一只"眼睛"：树里没有的
@@ -2762,21 +3049,64 @@ class PageManager {
       // 都在 DOM 扫描里。此前 ax:true 的调用方拿到的是一份"更薄"的上下文：
       // 同一个页面，默认读法说"这是登录页"，ax 读法什么都不说。这里把 DOM 侧
       // 缺的字段补齐（不覆盖 AX 已有的），两条读法的 context 才可比。
+      //
+      // ER-008：补全是 fill-only（八个键、九个数值统计），DOM 侧只在
+      // status=complete 时参与；非空 AX 值（含 []）永远赢，null DOM 值不拷。
+      // merged_fields / merged_stats_fields 精确记录**实际拷贝**了什么；
+      // fields/stats_fields 仍描述 DOM 来源的完整观察集。补全失败/超时只影响
+      // dom_context 来源状态 —— 到手的 AX 树原样保留。
       if (out && out.context) {
+        let sup;
         try {
-          const ctx = await this._readContext(view);
-          for (const k of ['auth_wall', 'validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames']) {
-            if (out.context[k] == null && ctx[k] != null) out.context[k] = ctx[k];
+          sup = await this._readContext(view);
+        } catch (e) {
+          sup = {
+            context: {},
+            status: (e && e.reason_code) === 'deadline_exceeded' ? AX_SOURCE_STATUSES.TIMED_OUT : AX_SOURCE_STATUSES.FAILED,
+            reason_code: (e && e.reason_code) || 'ipc_error',
+          };
+        }
+        const domCtx = sup.context || {};
+        const mergedFields = [];
+        const mergedStatsFields = [];
+        if (sup.status === AX_SOURCE_STATUSES.COMPLETE) {
+          for (const k of MERGE_FILL_KEYS) {
+            if (out.context[k] == null && domCtx[k] != null) {
+              out.context[k] = domCtx[k];
+              mergedFields.push(k);
+            }
           }
-          if (!out.context.session || !Object.keys(out.context.session).length) out.context.session = ctx.session || {};
-          if (out.context.stats && ctx.stats) Object.assign(out.context.stats, { inputs: ctx.stats.inputs, buttons: ctx.stats.buttons, links: ctx.stats.links, links_without_href: ctx.stats.links_without_href, iframes: ctx.stats.iframes, text_chars: ctx.stats.text_chars });
-        } catch (e) { /* context 补全失败不影响树 */ }
+          // session 优先级：非空 AX session 保留；AX 缺失/空对象且 DOM complete
+          // 时才拷 DOM session；DOM 侧不可用就保留 AX 空 session，绝不伪造
+          // logged_in:false。
+          if ((!out.context.session || !Object.keys(out.context.session).length)
+            && domCtx.session && Object.keys(domCtx.session).length) {
+            out.context.session = domCtx.session;
+          }
+          if (!out.context.stats || typeof out.context.stats !== 'object') out.context.stats = { layer: 'ax' };
+          for (const k of DOM_STATS_FIELDS) {
+            const v = domCtx.stats ? domCtx.stats[k] : undefined;
+            // P2-2：严格数值判定后才拷入并记 provenance。null/''/[]/NaN 不拷、
+            // 不进 merged_stats_fields；真实数字 0（含 undefined 之外的一切
+            // 有限数字）照常拷。
+            if (out.context.stats[k] == null && isFiniteNumber(v)) {
+              out.context.stats[k] = v;
+              mergedStatsFields.push(k);
+            }
+          }
+        }
+        // PageManager 独家材料化 context.sources。AX 读法不带 legacy read_ok /
+        // read_error（那是 DOM 桥的传输字段）；sources 才是权威。
+        out.context.sources = contextSources.materializeAxSources(sup, mergedFields, mergedStatsFields);
       }
-      // 分母（text_chars）补完了，这时候才算覆盖率。frames 由 _finishAxTree 带过来。
+      // 分母（text_chars）补完了，这时候才算覆盖率。frames 与帧贡献聚合由
+      // _finishAxTree 的临时交接带过来 —— 剥掉内部标记再返回。
       if (out) {
         const framesForCoverage = out.__frames || [];
+        const frameCoverage = out.__frame_coverage || { known: false, text_chars: null };
         delete out.__frames;
-        this._annotateCoverage(out, framesForCoverage, { ax: true });
+        delete out.__frame_coverage;
+        this._annotateCoverage(out, framesForCoverage, { ax: true, frameCoverage });
       }
       return out;
     } catch (e) {
@@ -2793,26 +3123,102 @@ class PageManager {
     // become visible to `ui.get_tree {ax:true}`. Each sub-frame is read by
     // executeJavaScript in its own context (top-frame AX + querySelector can't
     // reach OOPIF content), then merged purely by mergeFrameTrees.
-    const frames = await this._readOopifFrames(view, tid);
+    //
+    // ER-007 / P3：主 AX 树在进入这里之前已经到手 —— 从这里起，帧富集（树合并 /
+    // 上下文合并 / hints）全是**可选增强**。任何一步失败只降级自己那一步：
+    // 丢了主树去报 read 失败，比少一份帧富集糟糕得多。
+    let result = null;
+    let stageFailure = null;
+    // ER-008：帧贡献聚合。致命异常（没有 typed result）或未登记的注入 mock
+    // → 未知；绝不从 frames=[] 或合并记录反推。
+    let frameCoverage = { known: false, text_chars: null };
+    try {
+      result = await this._readOopifFrames(view, tid);
+    } catch (_) {
+      // 只保留"哪一步失败了"这个有界事实；异常原文不进公开载荷。
+      stageFailure = 'frame-read-failed';
+    }
+    // ==== P3 canonical normalization —— 唯一一次调用点 ====
+    // 合并（树/上下文）、hints、coverage 全部只认这一份归一化结果。从这里
+    // 往后**不再读**原始 result.frames：一条被 aggregateFrameStage 判为
+    // invalid 的记录，绝不能还留在真正返回的树里。
+    let stageResult = null;
+    let frames = [];
+    if (result) {
+      const normalized = frameProbe.normalizeFrameStageRecords(result);
+      stageResult = normalized.result;
+      frames = normalized.frames;
+      // 生产者 sidecar 只有 record/ledger 自洽时才可信：一旦有枚举范围内的
+      // 记录被拒绝，帧贡献就是未知 —— 绝不用被拒记录的文字量给缩水的树凑分母。
+      frameCoverage = normalized.coherent
+        ? (this._frameCoverageByResult.get(result) || { known: false, text_chars: null })
+        : { known: false, text_chars: null };
+    }
+    let treeMergeFailed = false;
+    let contextMergeFailed = false;
     if (frames.length && main && main.tree) {
-      main.tree = axExtractor.mergeFrameTrees(main.tree, frames);
-      if (main.context) {
-        const mergedCtx = frameProbe.mergeFrameContext(main.context, frames);
-        if (mergedCtx) Object.assign(main.context, mergedCtx);
-        // 与默认读法同一份回执：走 AX 这条路的调用方也要能看到"并进去几个节点、
-        // 帧里还有多少字没进树"。两条读法给不同口径的提示，等于让调用方猜。
-        main.context.frame_hints = frameProbe.describeAutoAx({
-          merged: true,
-          framesRead: frames.length,
-          summary: frameProbe.summarizeFrameRead(frames),
-        });
+      // mergeFrameTrees 是纯操作：先算候选，**成功才赋值**。失败时 main.tree
+      // 保持合并前的确切状态（同一个对象、同样内容），不做任何"尽力而为"的拼接。
+      let candidate = null;
+      try {
+        candidate = mergeFrameTrees(main.tree, frames);
+      } catch (_) {
+        treeMergeFailed = true;
       }
+      if (!treeMergeFailed) {
+        main.tree = candidate;
+        // 上下文合并独立成界：它失败**不能**回滚已经成功的树合并。
+        if (main.context) {
+          try {
+            const mergedCtx = frameProbe.mergeFrameContext(main.context, frames);
+            if (mergedCtx) Object.assign(main.context, mergedCtx);
+          } catch (_) {
+            contextMergeFailed = true;
+          }
+        }
+      }
+    }
+    if (treeMergeFailed) {
+      // 树没合进去，这些帧记录也不能进 coverage 分母 —— 否则分母照加、分子
+      // 不动，覆盖率被伪装成"读到了"。整批丢弃，帧贡献标未知。
+      frames = [];
+      frameCoverage = { known: false, text_chars: null };
+    }
+    // ER-007：主树到手 + 帧阶段已调起 ⇒ frame_hints 必然出现 —— 即使一条
+    // 合并记录都没有（no_frames / 全空 / 全失败 / 超时 / 枚举失败，零记录
+    // 保留 legacy auto_ax='no-new-content'）。主 AX 在帧阶段**之前**失败时
+    // 不产生 hints，那份主读失败契约不变。
+    // 每一条降级都是**固定字面量**：不拼异常消息、不透任意抛出对象。
+    if (main && main.context) {
+      let hints = null;
+      if (stageFailure) {
+        hints = { auto_ax: 'failed', reason: stageFailure, frame_stage: 'failed' };
+      } else if (treeMergeFailed) {
+        hints = { auto_ax: 'failed', reason: 'frame-tree-merge-failed', tree_merge: 'failed' };
+      } else {
+        try {
+          hints = this._frameHints(stageResult, frames);
+        } catch (_) {
+          hints = null;
+        }
+        if (!hints || typeof hints !== 'object') {
+          // 兜底纯字面量：它自身没有可失败的地方，hints 失败不会二次逃逸。
+          hints = { auto_ax: 'failed', reason: 'frame-hints-assembly-failed', frame_stage: 'failed' };
+        }
+        if (contextMergeFailed) hints = { ...hints, frame_context_merge: 'failed' };
+      }
+      main.context.frame_hints = hints;
     }
     // 覆盖率在两条读法上是同一个口径（同一个函数），否则"ax:true 覆盖率 60%、
     // 默认读法 40%"只会让调用方怀疑读数本身。
-    // 这里只把 frames 挂给调用方，**不能在这里算**：AX 的 context.stats 还要等
-    // getTreeViaAx 补完 DOM 侧字段（含 text_chars）才有分母。
-    if (main) main.__frames = frames || [];
+    // 这里只把 frames 和帧贡献聚合挂给调用方，**不能在这里算**：AX 的
+    // context.stats 还要等 getTreeViaAx 补完 DOM 侧字段（含 text_chars）才有
+    // 分母。__frames / __frame_coverage 都是临时内部交接，getTreeViaAx 在
+    // 返回前剥掉 —— 公开回执里一个都不出现。
+    if (main) {
+      main.__frames = frames || [];
+      main.__frame_coverage = frameCoverage;
+    }
     // #4: incremental diff — return only newly appeared / hidden interactive
     // nodes since the last ax read on this tab (feeds: small payload per scroll).
     if (opts.mode === 'diff') {
@@ -2820,7 +3226,7 @@ class PageManager {
       const prev = this._axDiffCache.get(tid) || null;
       if (prev && prev.size) {
         this._axDiffCache.set(tid, lite);
-        return { tree: null, context: null, diff: axExtractor.diffLite(prev, lite) };
+        return { tree: null, context: null, diff: diffLite(prev, lite) };
       }
       this._axDiffCache.set(tid, lite);
     }
@@ -2876,93 +3282,264 @@ class PageManager {
   }
 
   // Read the **content** of each out-of-process sub-frame via
-  // Frame.executeJavaScript (runs in that frame's own context). Returns
-  // [{ key, label, src, tree, context, stats }] — pure mergeFrameTrees input.
-  // Stamps idempotent data-ai-id = `axf-{frameSeq}-{idx}` inside each frame so
-  // the act layer can (a) find the owning frame by testing which frame has
-  // `[data-ai-id=...]`, and (b) run its JS in that frame's own context (top
-  // querySelector can't reach OOPIF).
+  // Frame.executeJavaScript (runs in that frame's own context).
   //
-  // 采集规则在 shared/frame_read_source.js —— 这里原本内联了一份只认表单控件
-  // 的选择器，于是「没有可点元素」的 frame（正文、目录、成绩表）读出来是空的，
-  // 而回执还说 merged。事故与口径见那个文件顶部。
+  // ER-007 冻结的私有返回契约：
+  //   { frames: [...legacy 成功合并记录...],           — 继续 feed mergeFrameTrees /
+  //                                                      mergeFrameContext / summarizeFrameRead / _annotateCoverage
+  //     ledger: [...每个被枚举的帧恰好一条终态...],     — 只 feed aggregateFrameStage
+  //     enumeration_status: 'enumerated'|'no_frames'|'enumeration_failed',
+  //     frames_enumerated: number|null }               — null 仅枚举失败
   //
-  // frameSeq 在 try 之前自增：某个帧读不到时序号不能回填，否则树里的
+  // 每帧 primary 结局互斥：read | empty | failed | timed_out | invalid_result
+  // | not_attempted。理由码封闭：execution_failed / collector_error(+sub_reason)
+  // / deadline_exceeded / null_result / malformed_result / budget_exhausted。
+  //
+  // # 预算（唯一持有者）
+  //
+  // 整个帧阶段共享一个 15,000ms 顺序预算，没有 per-frame 上限（冻结的取舍：
+  // 第一个挂死的帧可能吃光 15s，后续帧如实报 not_attempted，不冒充 empty）。
+  //   - 先枚举并把所有非主帧的序号占满，**再**起表（deadlineAt 在第一次
+  //     primary 尝试之前取，不是 getTree 入口）；
+  //   - 每个 content / context 调用各自 withDeadline(剩余预算) —— 绝不把整个
+  //     循环包在一层外超时里（那会丢掉已完成的帧结果），也绝不 withDeadline(0)
+  //     （deadline.js 把 falsy 0 顶成默认 15s，所以 remaining<=0 时先查再调）；
+  //   - 超时**不取消**渲染进程里的 executeJavaScript：迟到的结果不再被 await、
+  //     永不合并，但也不谎称"已取消"。
+  //
+  // # 序号与 ledger
+  //
+  // frameSeq 在任何尝试之前预留：某个帧读不到时序号不回填，否则树里的
   // `frame-N` 会指向另一个帧（agents 会照着 ref 去操作，指错比没有更坏）。
+  // ledger 恰好在序号预留处建 —— 每个被枚举的帧一条、恰好一个终态；缺省即
+  // not_attempted/budget_exhausted，被预算饿死的帧不必逐个补写。
+  //
+  // 采集规则在 shared/frame_read_source.js；DTO 分类用 classifyFrameDto
+  // （映射精确：裸 null -> null_result，形状坏 -> malformed_result，tagged
+  // empty -> empty，collector_error -> failed + sub_reason）。
   async _readOopifFrames(view, tabId) {
+    // —— 枚举：先占满所有序号。getter/迭代抛错 -> enumeration_failed，不伪造
+    // per-frame 结局（ledger 空、计数全零、frames_enumerated=null）。
+    let subs = null;
     try {
-      const root = view.webContents.mainFrame;
-      if (!root || !root.framesInSubtree) return [];
-      const out = [];
-      let frameSeq = 0;
-      for (const frame of root.framesInSubtree) {
-        if (frame === root) continue; // main frame handled by AX path
-        frameSeq += 1;
-        const key = 'frame-' + frameSeq;
-        const prefix = 'axf-' + frameSeq + '-';
-        try {
-          const dto = await frame.executeJavaScript(buildFrameReadSource(prefix));
-          if (!dto) continue;
-          const nodes = Array.isArray(dto.nodes) ? dto.nodes : [];
-          const chars = (dto.stats && Number(dto.stats.text_chars)) || 0;
-          // 一个节点都没有、也没有可见文字 = 这个帧确实是空的，跳过。
-          // 有文字却一个节点都没读出来 = 内容在更深一层 iframe 里，或者结构完全
-          // 超出采集规则 —— 必须留下门节点 + 绝对 src，让调用方知道"这里有一块
-          // 内容没读到"；让它从树里彻底消失，就回到了这轮修的起点。
-          if (!nodes.length && chars < 20) continue;
-          // 子帧里的"该填什么 / 错在哪"。顶层 extractPageContext 只能看顶层文档，
-          // 而 B站图文的标题框、掘金编辑器都住在 OOPIF 里 —— 上下文扫描不跟着
-          // 走一遍子帧，required_hints / validation_errors 就会在**真正需要它们
-          // 的地方**恰好是空的（实测：B站标题框 placeholder="请输入标题"，顶层扫描
-          // 结果为空）。失败不影响建树。
-          let frameCtx = null;
-          try {
-            const rawCtx = await frame.executeJavaScript(this._frameCtxJs());
-            frameCtx = typeof rawCtx === 'string' ? JSON.parse(rawCtx) : rawCtx;
-          } catch (e) { /* 子帧上下文探测失败：树照常返回 */ }
-          const tree = {
-            id: key,
-            role: 'generic',
-            label: frame.name || ('frame-' + frameSeq),
-            states: [],
-            actions: [],
-            // 门节点带上**绝对** src：树里出现的东西，调用方就应该能直接用。
-            // 相对地址（/app/...）没法喂给 ui.new_tab / ui.navigate，
-            // 等于把"我知道内容在哪"变成一句废话。
-            ...(dto.url ? { src: dto.url } : {}),
-            bounds: { x: 0, y: 0, width: 0, height: 0 },
-            children: nodes.map((n) => ({
-              id: n.id,
-              role: n.role,
-              label: n.label || '',
-              ...(n.url ? { url: n.url } : {}),
-              states: n.states || (n.editor_type ? ['editable=' + n.editor_type, 'focusable'] : ['focusable']),
-              ...(n.editor_type ? { editor_type: n.editor_type } : {}), // first-class, mirrors main AX path
-              // 只读内容块没有动作。此前一律给 ['click','focus','type','setContent','clear']，
-              // 于是每个段落都被报成"可以往里打字" —— agent 照着做，然后拿到一串
-              // 莫名其妙的失败。
-              actions: (n.states || []).indexOf('readonly') >= 0
-                ? []
-                : (n.role === 'button'
-                  ? ['click', 'focus']
-                  : ['click', 'focus', 'type', 'setContent', 'clear']),
-              bounds: n.bounds,
-            })),
-          };
-          out.push({
-            key,
-            label: frame.name || ('frame-' + frameSeq),
-            // frame.url 是 WebFrameMain 的绝对地址；dto.url 是页内 location.href。
-            // 两个都试，拿到的第一个能用的就写进 hints（走新标签打开时要用绝对地址）。
-            src: dto.url || frame.url || null,
-            tree,
-            context: frameCtx,
-            stats: dto.stats || null,
-          });
-        } catch (e) { /* skip unreachable frame */ }
+      // ER-013 测试故障：只让**枚举**这一步失败，并走真实的 catch → typed
+      // result 通路（enumeration_status='enumeration_failed'、frames_enumerated
+      // =null、frames_read=0、ledger 空、按未知登记帧覆盖）。绝不绕过
+      // getTreeViaAx / _finishAxTree / aggregateFrameStage —— E2E 必须测到
+      // 真正的公开路径。三重 env 门没全开时这一行完全不执行。
+      if (testFaults.isTestFaultEnabled('AI_BROWSER_TEST_FAIL_AX_FRAME_ENUMERATION')) {
+        throw new Error(testFaults.TEST_FAULT_MESSAGES.AI_BROWSER_TEST_FAIL_AX_FRAME_ENUMERATION);
       }
-      return out;
-    } catch (e) { return []; }
+      const root = view.webContents.mainFrame;
+      if (root && root.framesInSubtree) {
+        subs = [];
+        for (const frame of root.framesInSubtree) {
+          if (frame === root) continue; // main frame handled by AX path
+          subs.push(frame);
+        }
+      }
+    } catch (_) { subs = null; }
+    if (!subs) {
+      const result = { frames: [], ledger: [], enumeration_status: 'enumeration_failed', frames_enumerated: null };
+      // ER-008：枚举失败 → 帧贡献未知。typed result 也要登记 sidecar。
+      this._frameCoverageByResult.set(result, { known: false, text_chars: null });
+      return result;
+    }
+    const enumeration_status = subs.length ? 'enumerated' : 'no_frames';
+
+    // ledger 在序号预留处建：缺省 not_attempted/budget_exhausted。
+    const ledger = subs.map((_frame, i) => ({
+      ref: 'frame-' + (i + 1),
+      status: 'not_attempted',
+      reason_code: 'budget_exhausted',
+      elapsed_ms: 0,
+      timeout_ms: 0,
+    }));
+
+    // —— 预算起表：所有序号预留完之后、第一次 primary 尝试之前（冻结设计
+    // 的顺序）。ledger/枚举簿记不消耗帧阶段预算。
+    const deadlineAt = Date.now() + FRAME_STAGE_BUDGET_MS;
+
+    const out = [];
+
+    // ER-008：帧贡献聚合（page_coverage 的帧分母）。只在 primary 结局上累计：
+    //   no_frames → 已知零；enumerated → 所有帧 read/empty 且每个 read 都有
+    //   校验过的数值 text_chars 才已知；read 计入其数值（哪怕 text_only 低于
+    //   20 字门槛、不出合并记录 —— 累计点在 gate 之前）；empty 计零；任何
+    //   failed/timed_out/invalid_result/not_attempted → 未知。primary 之后的
+    //   context 富集失败/跳过不影响已到手的 primary 文字数。
+    let coverageKnown = true;
+    let coverageChars = 0;
+
+    for (let i = 0; i < subs.length; i++) {
+      const frame = subs[i];
+      const seq = i + 1;
+      const key = 'frame-' + seq;
+      const prefix = 'axf-' + seq + '-';
+      const entry = ledger[i];
+
+      let remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        // 这一帧及其后所有帧的 primary 都没开始 —— entry 缺省即 not_attempted。
+        break;
+      }
+
+      // —— primary 内容读取（per-call deadline；同步 throw 也算 failed）——
+      const t0 = Date.now();
+      let dto = null;
+      try {
+        dto = await withDeadline(
+          frame.executeJavaScript(buildFrameReadSource(prefix)),
+          remaining,
+          'oopif-frame-content(' + key + ')'
+        );
+      } catch (e) {
+        entry.elapsed_ms = Date.now() - t0;
+        entry.timeout_ms = remaining;
+        if (e && e.__deadline) {
+          entry.status = 'timed_out';
+          entry.reason_code = 'deadline_exceeded';
+          // 这一帧把剩余预算吃光：之后的帧全部保持 not_attempted 缺省。
+          coverageKnown = false;
+          break;
+        }
+        entry.status = 'failed';
+        entry.reason_code = 'execution_failed';
+        coverageKnown = false;
+        continue; // 快速失败不烧预算 —— 预算还有就继续下一帧
+      }
+      entry.elapsed_ms = Date.now() - t0;
+      entry.timeout_ms = remaining;
+
+      const cls = classifyFrameDto(dto);
+      if (cls.status === 'invalid_result') {
+        entry.status = 'invalid_result';
+        entry.reason_code = cls.reason_code; // null_result | malformed_result
+        coverageKnown = false;
+        continue;
+      }
+      if (cls.status === 'failed') {
+        entry.status = 'failed';
+        entry.reason_code = 'collector_error';
+        entry.sub_reason = cls.sub_reason; // no_document_body | selector_error
+        coverageKnown = false;
+        continue;
+      }
+      if (cls.status === 'empty') {
+        entry.status = 'empty';
+        // 缺省的 budget_exhausted 只属于 not_attempted；终态一旦落地就换上
+        // 它自己的理由（empty/read 本身不带任何 reason/sub_reason）。
+        delete entry.reason_code;
+        delete entry.sub_reason;
+        continue; // 聚合：tagged empty 计零，不改变 known
+      }
+
+      // —— primary read。成功的读永远不被下面的 gate/context 步骤降级。
+      entry.status = 'read';
+      delete entry.reason_code;
+      delete entry.sub_reason;
+      entry.representation = cls.representation; // 'nodes' | 'text_only'
+      const nodes = Array.isArray(dto.nodes) ? dto.nodes : [];
+      const chars = (dto.stats && Number(dto.stats.text_chars)) || 0;
+      // 聚合：read 计入**校验过的**数值 text_chars。缺统计 = 未观察到 → 未知，
+      // 绝不按 0 处理（那会把"没量到"伪装成"量到了零"）。
+      const readChars = dto && dto.stats ? Number(dto.stats.text_chars) : NaN;
+      if (Number.isFinite(readChars)) coverageChars += readChars;
+      else coverageKnown = false;
+      // text_only 1–19 字：读成功、低于 20 字门槛 —— 不出 gate、不做 context
+      // （保持现有 skip-before-context 位置），它消耗了一次 primary 尝试、
+      // 计入 frames_collected，但 frames_unrepresented 也会如实 +1。
+      if (cls.representation === 'text_only' && chars < 20) {
+        entry.gate_emitted = false;
+        entry.context_status = 'skipped';
+        entry.context_reason_code = 'gate_threshold';
+        continue;
+      }
+      entry.gate_emitted = true;
+
+      // —— gate/tree 记录（nodes 正常门节点；text_only ≥20 字合成门节点，
+      // 带**绝对** src —— 树里出现的东西调用方就应该能直接用）。
+      const tree = {
+        id: key,
+        role: 'generic',
+        label: frame.name || ('frame-' + seq),
+        states: [],
+        actions: [],
+        ...(dto.url ? { src: dto.url } : {}),
+        bounds: { x: 0, y: 0, width: 0, height: 0 },
+        children: nodes.map((n) => ({
+          id: n.id,
+          role: n.role,
+          label: n.label || '',
+          ...(n.url ? { url: n.url } : {}),
+          states: n.states || (n.editor_type ? ['editable=' + n.editor_type, 'focusable'] : ['focusable']),
+          ...(n.editor_type ? { editor_type: n.editor_type } : {}), // first-class, mirrors main AX path
+          // 只读内容块没有动作。此前一律给 ['click','focus','type','setContent','clear']，
+          // 于是每个段落都被报成"可以往里打字" —— agent 照着做，然后拿到一串
+          // 莫名其妙的失败。
+          actions: (n.states || []).indexOf('readonly') >= 0
+            ? []
+            : (n.role === 'button'
+              ? ['click', 'focus']
+              : ['click', 'focus', 'type', 'setContent', 'clear']),
+          bounds: n.bounds,
+        })),
+      };
+      const record = {
+        key,
+        label: frame.name || ('frame-' + seq),
+        // frame.url 是 WebFrameMain 的绝对地址；dto.url 是页内 location.href。
+        // 两个都试，拿到的第一个能用的就写进 hints（走新标签打开时要用绝对地址）。
+        src: dto.url || frame.url || null,
+        tree,
+        context: null,
+        stats: dto.stats || null,
+      };
+
+      // —— 可选 context 富集（只属于 primary read；失败/超时绝不降级主读）。
+      remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        // primary 已入账，context 没预算了 —— 明确记 skipped，不静默；
+        // 之后的帧全部 not_attempted。
+        entry.context_status = 'skipped';
+        entry.context_reason_code = 'budget_exhausted';
+        out.push(record);
+        break;
+      }
+      try {
+        const rawCtx = await withDeadline(
+          frame.executeJavaScript(this._frameCtxJs()),
+          remaining,
+          'oopif-frame-context(' + key + ')'
+        );
+        record.context = typeof rawCtx === 'string' ? JSON.parse(rawCtx) : rawCtx;
+        entry.context_status = 'read';
+      } catch (e) {
+        if (e && e.__deadline) {
+          // context 超时 = 剩余预算被等光：主读与已完成的记录都保住，
+          // 之后的帧全部 not_attempted。
+          entry.context_status = 'failed';
+          entry.context_reason_code = 'deadline_exceeded';
+          out.push(record);
+          break;
+        }
+        // 快速 context 失败不烧预算：树照常返回，循环继续。
+        entry.context_status = 'failed';
+        entry.context_reason_code = 'execution_failed';
+      }
+      out.push(record);
+    }
+
+    // ER-008：冻结返回对象（frames/ledger/enumeration_status/frames_enumerated
+    // 四键不变）在创建后立刻按对象身份登记帧贡献聚合 —— 不加第五个键，不进
+    // ledger，不进 frame_hints。任何 not_attempted 残留（预算饿死/超时截断）
+    // 都说明帧阶段没跑完整 → 未知。
+    const frameCoverage = (!coverageKnown || ledger.some((e) => e.status === 'not_attempted'))
+      ? { known: false, text_chars: null }
+      : { known: true, text_chars: coverageChars };
+    const result = { frames: out, ledger, enumeration_status, frames_enumerated: subs.length };
+    this._frameCoverageByResult.set(result, frameCoverage);
+    return result;
   }
 
   // C (plan §9.5): materialize data-ai-id for interactive elements at the act/peek
@@ -3264,7 +3841,15 @@ class PageManager {
     // 会被原生 sheet 永久冻住，之后每条命令都以超时收场 —— 那才是 agent 眼里的"浏览器
     // 卡死"。已装上的 tab 这里只是一次集合查询；没装上的最多等 1.5s，而渲染器连一条
     // enable 都接不了单时，这个动作本来也做不成。
-    if (!this._dialogWatched.has(tid)) await this._armDialogWatch(tid, this._getView(tid));
+    // ER-010B §3A.4(c)/P3-09-03：动作前的补装请求统一走工厂请求路径
+    // _requestEntryArming —— 它与动作分支里的 _ensurePageReady 解析到**同一条**
+    // arming record、同一个 Page.enable attempt、同一条绝对预算（绝不二次发送）。
+    // 判据用 wc 绑定的 _isDialogWatched（旧 Set.has(tid) 会让旧 wc 的记录误认新视图）。
+    // 失败/超时与旧实现一样不拦截动作：await 的布尔结果只用来记账，不拿来改行为。
+    if (!this._isDialogWatched(tid, this._getView(tid))) {
+      const arming = this._requestEntryArming(tid, this._getView(tid));
+      if (arming) { try { await arming; } catch (_) { /* 装不上：留给下一个时机，如实失败 */ } }
+    }
     // 动作前先拍一张。为什么拍在 withDeadline 外面：deadline 只应该盖住动作
     // 本身，探针有它自己的 1.5s 上限，混进同一个预算会让"动作超时"和
     // "探针慢"两种完全不同的故障共用一个错误码。
@@ -3467,18 +4052,30 @@ class PageManager {
           return { success: false, error: String((e && e.message) || e).slice(0, 200), opened_tab: null };
         }
       }
-      try {
-        await this._ensureAxHandles(view, tid);
-        const via = await this._cdpPointerTarget(view, action, target, tid);
-        if (via) {
-          const opened = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
-          return { success: true, clicked_via: via, target, opened_tab: opened };
-        }
-      } catch (e) { /* below decides whether a safe fallback exists */ }
+      // ER-010B Phase A：有资格的顶层 e: 动作先过目标感知闸门（§3A.6 顺序）。
+      //   'fast'   —— Ready 且探针判定唯一 data-ai-id 命中：跳过 AX/DOM 准备，直接动作；
+      //   'legacy' —— Ready 成功且探针确实跑过、但判定不合格/不确定：走**原样**的
+      //               _ensureAxHandles + findRefExpr 旧路线；
+      //   'closed' —— Ready 失败、或探针后复核失败：fail-closed。不发探针、不发
+      //               Runtime/Input、不做任何 AX/DOM CDP 准备，只走既有的非 CDP
+      //               preload 兜底或如实失败路径，绝不把 preload 点击报成 cdp-click。
+      const fpMode = await this._targetAwareGate(view, action, target, tid);
+      if (fpMode !== 'closed') {
+        try {
+          if (fpMode !== 'fast') await this._ensureAxHandles(view, tid);
+          const via = await this._cdpPointerTarget(view, action, target, tid);
+          if (via) {
+            const opened = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
+            return { success: true, clicked_via: via, target, opened_tab: opened };
+          }
+        } catch (e) { /* below decides whether a safe fallback exists */ }
+      }
       // 子 frame 里的点击不能回退到 preload / frame.executeJavaScript 的 el.click()：
       // 它们都是非可信合成事件，没有用户激活。若真实输入链路不可用，明确失败；
       // 否则就是今天这个 bug：回执 success=true，站点的 window.open 却被拦。
-      if (action === 'click') {
+      // P1：Ready 失败的 closed 路径绝不跑 owning-frame 探针（_owningFrameFor 会走
+      // evaluate → Runtime.evaluate）；子帧拒绝只在 Ready 成功（fast/legacy）时评估。
+      if (action === 'click' && fpMode !== 'closed') {
         let owning = null;
         try { owning = await this._owningFrameFor(view, target, tid); } catch (_) {}
         if (owning) {
@@ -3490,36 +4087,45 @@ class PageManager {
         }
       }
     } else if (action === 'type' || action === 'setContent' || action === 'clear') {
-      try {
-        await this._ensureAxHandles(view, tid);
-        // clear 也走 CDP 受信输入链路（空文本即清空+校验）。顶层预加载 clear 用
-        // innerHTML="" 只对顶层元素生效；OOPIF 子帧元素 querySelector 命中不到，
-        // clear 会静默落空。路由到这里后 OOPIF 走 _clearInFrame(execCommand
-        // selectAll+delete)，顶层走 _selectAllFallback+受信 Delete，均带校验。
-        // 语义分工（此前 type 与 setContent 完全等价，都是整篇替换 —— 插入话题
-        // 标签后再输入正文会把标签清掉，无法续写）：
-        //   type       = 在光标处追加（默认末尾），不碰已有内容
-        //   setContent = 整篇替换（全选 → 删除 → 输入）
-        //   clear      = 全选删除
-        // 想重填一个输入框请显式 setContent（或先 clear 再 type）。
-        const r = await this._inputViaCdp(
-          view,
-          target,
-          action === 'clear' ? '' : (params.text || ''),
-          tid,
-          { replace: action !== 'type', at: params.at || 'end' }
-        );
-        if (r) return r;
-      } catch (e) { /* fall through to preload */ }
+      // ER-010B Phase A：与 click 同一条目标感知闸门（fast 跳过准备 / legacy 原样 /
+      // closed 直落 preload，绝不做 AX/DOM CDP 准备）。
+      const fpMode = await this._targetAwareGate(view, action, target, tid);
+      if (fpMode !== 'closed') {
+        try {
+          if (fpMode !== 'fast') await this._ensureAxHandles(view, tid);
+          // clear 也走 CDP 受信输入链路（空文本即清空+校验）。顶层预加载 clear 用
+          // innerHTML="" 只对顶层元素生效；OOPIF 子帧元素 querySelector 命中不到，
+          // clear 会静默落空。路由到这里后 OOPIF 走 _clearInFrame(execCommand
+          // selectAll+delete)，顶层走 _selectAllFallback+受信 Delete，均带校验。
+          // 语义分工（此前 type 与 setContent 完全等价，都是整篇替换 —— 插入话题
+          // 标签后再输入正文会把标签清掉，无法续写）：
+          //   type       = 在光标处追加（默认末尾），不碰已有内容
+          //   setContent = 整篇替换（全选 → 删除 → 输入）
+          //   clear      = 全选删除
+          // 想重填一个输入框请显式 setContent（或先 clear 再 type）。
+          const r = await this._inputViaCdp(
+            view,
+            target,
+            action === 'clear' ? '' : (params.text || ''),
+            tid,
+            { replace: action !== 'type', at: params.at || 'end' }
+          );
+          if (r) return r;
+        } catch (e) { /* fall through to preload */ }
+      }
     } else if (action === 'paste') {
       // 富文本粘贴：把 text/html 经合成 ClipboardEvent 送进编辑器，Draft.js /
       // ProseMirror / Quill 的粘贴处理器会完成格式转换（与真人粘贴等效）。
       // 支持 OOPIF 子帧（B站 read-editor 那种 ui.evaluate 到不了的上下文）。
-      try {
-        await this._ensureAxHandles(view, tid);
-        const r = await this._pasteViaCdp(view, target, params, tid);
-        if (r) return r;
-      } catch (e) { /* fall through to preload */ }
+      // ER-010B Phase A：同一条目标感知闸门（fast/legacy/closed 三态，语义同 click）。
+      const fpMode = await this._targetAwareGate(view, action, target, tid);
+      if (fpMode !== 'closed') {
+        try {
+          if (fpMode !== 'fast') await this._ensureAxHandles(view, tid);
+          const r = await this._pasteViaCdp(view, target, params, tid);
+          if (r) return r;
+        } catch (e) { /* fall through to preload */ }
+      }
     } else if (action === 'upload') {
       // 路径闸门（存在性 / 大小 / 敏感位置）。判据在 shared/upload_guard.cjs：
       // 这条动作能把本机任意文件塞进站点，是"读本地文件"的原语，必须拦。
@@ -3992,7 +4598,7 @@ class PageManager {
   async _owningFrame(view, aiId) {
     const root = view.webContents.mainFrame;
     const frames = root && root.framesInSubtree ? root.framesInSubtree : [];
-    // 树里暴露的 `frame-N` 是合并出来的门节点（axExtractor.mergeFrameTrees 的
+    // 树里暴露的 `frame-N` 是合并出来的门节点（shared/tree_observation_ops.js#mergeFrameTrees 的
     // gate），它在页面里**没有对应元素**。此前这里只会按 [data-ai-id] 找，于是
     // `{frame_ref:"frame-1"}` 必然报 frame_not_found —— 树里写着 frame-1，用起来
     // 说不存在。序号口径与 _readOopifFrames 一致（见 shared/frame_probe.pickSubframe）。
@@ -6625,7 +7231,12 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     try {
       detach(this.window, view);
       if (view.webContents && !view.webContents.isDestroyed()) {
-        try { view.webContents.debugger.detach(); } catch(e) {}
+        // ER-010B：这里**绝不**直连 debugger.detach() —— 那会绕开 entry 的
+        // ownedAttachment / 在途 attempt 规则，甚至把外部客户端 own 的会话 detach 掉。
+        // CDP 清理只走唯一路径：wc.close() 触发的 destroyed → 每 entry 的
+        // _onWebContentsDestroyed（真实摘监听/清账），加上下面 _cleanupTabResources
+        // 的 _retireCdpEntry('tab-closed') 兜底（顺序：先原生关闭 → 后清理，与
+        // 既有"副作用步骤晚于纯删除"的约定一致，无重复 detach）。
         view.webContents.close();
       }
     } finally {
@@ -6695,11 +7306,11 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 否则 tests/test_tab_state_reset.js 的完整性闸门会红）。
     tabState.clearPerTab(this, tabId);
 
+    // ER-010B §3A.8：detach/删除统一交给唯一退休事务 —— 监听器先摘、watch/arming
+    // 按身份摘、只 detach 本进程 own 的附件；wc 还活着且有 pending attempt 时
+    // entry 退休保留（绝不把 detach 当作"命令已取消"的证据）（T-ATT-29）。
     const entry = this._cdpTabs.get(tabId);
-    if (entry) {
-      try { entry.wc.debugger.detach(); } catch(e) {}
-      this._cdpTabs.delete(tabId);
-    }
+    if (entry) this._retireCdpEntry(tabId, entry, 'tab-closed');
     for (const [requestId, r] of this._networkRequestMap) {
       if (r.tabId === tabId) this._networkRequestMap.delete(requestId);
     }
@@ -7181,6 +7792,17 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   // are reference-counted so the shared debugger is detached only when the last
   // network AND runtime subscriber both leave.
   _cdpTabs = new Map();            // tabId -> { wc, domains:Set<'Network'|'Runtime'> }
+  // ER-010B §3A.8：两个 registry 各司其职 —— _cdpEntriesByWc（弱表）回答"这个活 wc
+  // 是否已有 entry"（一个活 wc 永远至多一个 entry ⇒ 至多一条在途 Page.enable）；
+  // _allCdpEntries（强集合）供 close()/生命周期审计枚举退休 entry。二者由
+  // _releaseEntryRegistries 成对释放。
+  // 注意：这里刻意用**类字段**声明（与 _cdpTabs 同款写法）—— 不写成
+  // `this._x = new Set()` 构造器赋值，test_tab_state_reset.js 的完整性闸门
+  // 只抓构造器赋值，而这两个容器按 wc/entry 记账、不按 tabId，不归 per-tab 清理。
+  _cdpEntriesByWc = new WeakMap(); // WebContents -> entry（弱表：wc 死了自动可回收）
+  _allCdpEntries = new Set();      // entry 强引用集（退休未决的 entry 也必须可枚举）
+  _cdpGeneration = 0;              // entry 单调代号（永不复用）
+  _closing = false;                // close() 置位：冻结 _newCdpEntry，冻结新生命周期
   _identityApplied = new Set();    // 已通过 CDP 下发 UA-CH 元数据的 tab（供 server_info 观测）
   // 被 ui.canvas_configure 显式点名的 tab：不受全局开关影响。
   // "默认关"必须留一条**当前这一页**就能打开的路，否则能力等于没了。
@@ -7458,35 +8080,57 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    * 现在：回执成功才记账，失败就留给下一个时机（文档就绪、动作之前）再补。
    * 幂等，且同一 tab 同时只发一条 enable。
    *
+   * ER-010B §3A.4(c)：本方法**只消费调用方递进来的 arming record**，绝不自己创建、
+   * 替换或删除一条 —— record 的创建与 armRequested 声明唯一归 _startArming。
+   * 同一 tab 上已经有人在装时（递归 _ensureCdp → _startArming），看到的就是
+   * 现存的同一条 record/promise，不会起第二条 attempt。
+   *
    * @returns {Promise<boolean>} 这条 tab 现在有没有被盯住
    */
-  async _armDialogWatch(tabId, view) {
-    if (this._dialogWatched.has(tabId)) return true;
+  async _armDialogWatch(tabId, view, record) {
     const v = view || this._getView(tabId);
-    if (!v || !v.webContents || v.webContents.isDestroyed()) return false;
-    if (this._dialogWatchArming.has(tabId)) return false;
-    this._dialogWatchArming.add(tabId);
+    const wc = v && v.webContents;
+    // record 必须还属于当前 entry 与同一个 wc；record 缺失（不应发生，防御）也不装。
+    if (!record || !wc || record.wc !== wc || record.entry !== this._cdpTabs.get(tabId)) return false;
+    if (this._wcState(wc) !== 'alive') return false;
+    // 持久成功态先查：已经盯住（acked + wc 绑定 watch record）就不重启、不发命令。
+    if (this._isArmingComplete(record.entry, wc, tabId)) return true;
+
+    const p = this._ensureCdp(tabId, v, 'Page'); // 递归 _startArming 只会复用同一条 record
+    const entry = this._cdpTabs.get(tabId);
+    if (!entry || entry !== record.entry || entry.wc !== wc) return false;
+    if (!p) {
+      // 没 promise = 要么 Page 已经 acked，要么压根没挂上调试器。
+      // ER-010B：!p 分支**只信 acked**（决不查 domains —— domains 只是请求登记，
+      // 同步 throw / 非 thenable 都能伪造它），否则就是把"没 attach"记成"已经盯住"。
+      if (entry.acked.has('Page') && !entry.pending.has('Page') && !entry.poisoned.has('Page')) {
+        this._setWatchRecord(tabId, wc, entry);
+        return true;
+      }
+      return false;
+    }
+    const attempt = entry.pending.get('Page');
+    if (!attempt) return false;
+
     try {
-      // 复用 _ensureCdp 的 attach 与域记账：它自己就规定"enable 失败要撤销记账"
-      // （2026-10-31），盯梢要的是同一份事实，不该另立一套状态。
-      const p = this._ensureCdp(tabId, v, 'Page');
-      if (!p) {
-        // 没 promise = 要么 Page 早就启用过，要么压根没挂上调试器。用域账本分清这两者，
-        // 绝不能把"没 attach"记成"已经盯住"。
-        const entry = this._cdpTabs.get(tabId);
-        const armed = !!(entry && entry.domains.has('Page'));
-        if (armed) this._dialogWatched.add(tabId);
-        return armed;
-      }
-      try {
-        await withDeadline(p, this._dialogArmBudgetMs(), 'page_enable_dialog_watch');
-      } catch (_) {
-        return false;             // 渲染器没接单：不算装上，下一个时机再补
-      }
-      this._dialogWatched.add(tabId);
+      await withDeadline(attempt.promise, this._dialogArmBudgetMs(), 'page_enable_dialog_watch');
+    } catch (_) {
+      // 预算内没等到回执：把这条 attempt 标记为 abandoned + poisoned（pending 保留，
+      // 绝不声称取消底层命令）。不算装上，下一个时机再补。
+      try { this._markAttemptAbandoned(tabId, entry, 'Page', attempt); }
+      catch (err) { recordError('cdp_arming_abandon_failed', { tab: tabId, message: String(err && err.message) }); }
+      return false;
+    }
+    try {
+      if (this._cdpTabs.get(tabId) !== entry || entry.wc !== wc
+          || this._wcState(wc) !== 'alive') return false;
+      if (attempt.abandoned || !entry.acked.has('Page') || entry.pending.has('Page')) return false;
+      this._setWatchRecord(tabId, wc, entry);
       return true;
-    } finally {
-      this._dialogWatchArming.delete(tabId);
+    } catch (err) {
+      // await 之后的同步失败：调用方的 .catch 也观测得到，这里如实落账后按失败算。
+      recordError('cdp_arming_failed', { tab: tabId, message: String(err && err.message) });
+      return false;
     }
   }
 
@@ -7495,7 +8139,12 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *
    * attach 的那一刻往往是这条 tab 最不具备"命令能被接单"条件的时刻；文档就绪之后才
    * 是该发 Page.enable 的时候。所以除了 attach 时顺手试一次，每次主文档导航完成都再
-   * 试一次 —— 已经盯住了就只有集合查一次，不发消息。
+   * 试一次 —— 已经盯住了就只有一次绑定查询，不发消息。
+   *
+   * ER-010B §3A.4(c)：重试一律走工厂请求路径 _requestEntryArming，不再直接调
+   * _armDialogWatch。wc 销毁的清理归**每个 entry 自己的 destroyed 处理器**
+   * （_onWebContentsDestroyed，按 entry/wc 身份摘记录）—— 旧 wc 的销毁绝不能
+   * 无差别删掉同 tabId 上新 wc 的盯梢记录，所以这里不再挂 destroyed 删除。
    */
   _attachDialogWatchHook(tabId, view) {
     const wc = view && view.webContents;
@@ -7503,12 +8152,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     if (!this._dialogWatchHooked) this._dialogWatchHooked = new WeakSet();
     if (this._dialogWatchHooked.has(wc)) return;
     this._dialogWatchHooked.add(wc);
-    const retry = () => { this._armDialogWatch(tabId, view); };
+    const retry = () => { this._requestEntryArming(tabId, view); };
     wc.on('dom-ready', retry);
     wc.on('did-navigate', retry);
-    // 文档没了 = 这条 tab 的 Page 域状态没了（调试器也随之失效）—— 账本跟着清，
-    // 否则"已盯梢"变成一句没人能验证的谎。
-    wc.on('destroyed', () => { this._dialogWatched.delete(tabId); });
   }
 
   /** 补装盯梢时给 Page.enable 的预算（毫秒）。env 可调是为了在单测里不真的等 1.5s。 */
@@ -7522,7 +8168,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     return this.dialogPolicy || dialogPolicy.policyFromEnv();
   }
 
-  async _handleDialogOpening(tabId, params) {
+  async _handleDialogOpening(tabId, params, entry) {
     const dialog = {
       type: String((params && params.type) || 'alert'),
       message: String((params && params.message) || ''),
@@ -7532,10 +8178,15 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     const decision = dialogPolicy.decideDialog(dialog, { policy: this._dialogPolicyNow() });
     if (!decision.auto) {
       // manual：不替调用方决定，把状态挂出去（listTabs 可见），由人来点。
+      // F-4：陈旧 entry 绝不写当前 tab 的状态。
+      if (entry && this._cdpTabs.get(tabId) !== entry) return;
       this._openDialogs.set(tabId, { type: dialog.type, message: dialog.message });
       return;
     }
-    const handled = await this._answerDialog(tabId, decision.accept, decision.promptText);
+    // F-4：应答使用捕获 entry 的 wc；命令前由 _answerDialog 再拒绝陈旧 entry。
+    const handled = await this._answerDialog(tabId, decision.accept, decision.promptText, entry);
+    // await 之后复核身份：A 的迟到应答绝不能删/写 B 的 _openDialogs/_lastDialog。
+    if (entry && this._cdpTabs.get(tabId) !== entry) return;
     this._openDialogs.delete(tabId);
     if (!handled) return;
     this._lastDialog.set(tabId, {
@@ -7548,10 +8199,18 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     });
   }
 
-  async _answerDialog(tabId, accept, promptText) {
-    const view = this._getView(tabId);
-    const wc = view && view.webContents;
-    if (!wc || wc.isDestroyed()) return false;
+  async _answerDialog(tabId, accept, promptText, entry) {
+    // F-4：身份绑定的应答 —— 有 entry 时只用它捕获的 wc，并在命令前拒绝陈旧 entry；
+    // 无 entry（兼容旧直调）才回落到按 tabId 查当前视图。
+    let wc = null;
+    if (entry) {
+      if (this._cdpTabs.get(tabId) !== entry) return false;   // 陈旧 entry：绝不发命令
+      wc = entry.wc;
+    } else {
+      const view = this._getView(tabId);
+      wc = view && view.webContents;
+    }
+    if (!wc || this._wcState(wc) !== 'alive') return false;
     try {
       const params = { accept: !!accept };
       if (accept && typeof promptText === 'string' && promptText) params.promptText = promptText;
@@ -7614,46 +8273,808 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     return rest;
   }
 
-  _ensureCdp(tabId, view, domain) {
+  // ===========================================================================
+  // ER-010B Phase A（提案 §3A）：CDP attach 不变量与"验证过的 Ready"契约。
+  //
+  // 一句话版：`Page` 域启用过的**唯一可信证据**是 entry.acked（由
+  // "当前 entry + 同一 wc/wcId/generation + 同一 pending 记录对象 + 未被放弃"
+  // 的 fulfillment 写入），而不是 domains 请求登记、不是 attach 成功、更不是
+  // "别人也挂了调试器"。快路径的探针 / Runtime.evaluate / Input.dispatchMouseEvent
+  // 只在 Ready 为真时允许发出；任何一环失败都 fail-closed。
+  //
+  // 生命周期唯一事务：
+  //   · 创建唯一入口 _newCdpEntry（一个活 wc 永远至多一个 entry，因此至多一条
+  //     Page.enable 在途；先 attach → 监听 → 发布 → 才允许 _startArming）；
+  //   · 补装唯一启动器 _startArming（唯一 armRequested 声明者、唯一 record 创建者）；
+  //   · 清理唯一事务 _retireCdpEntry / _disposeDeadEntry（监听器先摘、detach 只
+  //     摘自己 own 的、pending 未决时保留所有权而不是假装取消）；
+  //   · 记账清理唯一入口 _cleanupAttempt（身份守卫：record 对象 + wc/wcId/generation）。
+  // ===========================================================================
+
+  /** wc 的存活三态（P2-10-02）：unknown ≠ dead —— 量不出就不许 detach/attach。 */
+  _wcState(wc) {
     try {
-      const wc = view.webContents;
-      if (!this._cdpTabs.has(tabId)) {
-        wc.debugger.attach('1.3');
-        const entry = { wc, domains: new Set() };
-        this._cdpTabs.set(tabId, entry);
-        // Single shared listener per tab -> no duplicate broadcasts even when
-        // many sessions subscribe to network/runtime events on the same tab.
-        wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
-        // 任何 tab 一旦挂上 CDP，就顺手盯住对话框：漏掉一个 alert 会让整条 tab
-        // 永久卡死（渲染器被阻塞，后续每条命令都超时）。
-        // 不等回执：attach 常常正赶上渲染器没就绪，那次 enable 多半落空 ——
-        // 落空不算装上，由 dom-ready / did-navigate / 动作之前各补一次（见 _armDialogWatch）。
-        this._armDialogWatch(tabId, view);
-      }
-      const entry = this._cdpTabs.get(tabId);
-      if (!entry.domains.has(domain)) {
-        // ⚠️ 记账必须能被撤销（2026-10-31 复核）。
-        // 原实现是 `sendCommand(...); domains.add(domain)` —— 发出即算启用。
-        // 一旦 enable 被 reject（导航中 / 域不可用），domains 里就**永久**留着
-        // 一个没启用的域，之后所有依赖它的命令（Runtime.evaluate / Network.*）
-        // 都以"看起来可用"的姿态失败，查起来像是工具本身坏了。
-        // 这里返回 promise 并挂拒绝处理：失败就删掉记账、落盘一条原因，下次重试。
-        entry.domains.add(domain);
-        const p = wc.debugger.sendCommand(domain + '.enable');
-        if (p && typeof p.then === 'function') {
-          p.catch((e) => {
-            try { entry.domains.delete(domain); } catch (_e) {}
-            recordError('cdp_enable_failed', {
-              tab: tabId,
-              domain,
-              message: String((e && e.message) || e).slice(0, 300),
-              note: 'CDP 域启用失败，已撤销记账（下次调用会重试）',
-            });
+      return (wc && typeof wc.isDestroyed === 'function' && wc.isDestroyed() === true) ? 'dead' : 'alive';
+    } catch (_) {
+      return 'unknown';
+    }
+  }
+
+  /**
+   * 单一 entry 工厂（§3A.4(a)/§3A.8）。所有 `_cdpTabs` 创建点必须走这里。
+   * 返回 null = 本次不创建（close 冻结 / wc 死亡 / 同一活 wc 已有 entry /
+   * 监听器安装失败且回滚未证实 / registry 不一致）。arm=true 由工厂在**发布之后**
+   * 启动唯一一次补装（P1-16-02：发布先于补装）。
+   */
+  _newCdpEntry(tabId, wc, opts = {}) {
+    const arm = opts.arm === true;
+    if (this._closing === true) return null;
+    // 1. wc 三态闸门：dead → 先按身份释放旧所有权（监听器摘除成功才释放 registry）；
+    //    unknown → 不创建、不动所有权。
+    let st;
+    try { st = this._wcState(wc); } catch (_) { return null; }
+    if (st === 'dead') {
+      this._disposeDeadEntry(wc);
+      return null;
+    }
+    if (st === 'unknown') return null;
+    // 2. unknown 恢复（同一 wc 曾 own 过附件，现在确认还活着 → 显式还清再重建）。
+    const rec = this._tryRecoverUnknown(wc);
+    if (rec !== 'no-entry' && rec !== 'recovered') return null;
+    // 3. 同一个**活** wc 永远不给第二个 entry —— 无论旧 entry 现役、退休还是中毒。
+    if (this._cdpEntriesByWc.get(wc)) return null;
+    // 4. 分配（generation 单调，永不复用）。
+    const entry = {
+      tabId, wc, wcId: wc.id, generation: ++this._cdpGeneration,
+      domains: new Set(), pending: new Map(), nextAttemptId: 0,
+      acked: new Set(), poisoned: new Set(),
+      listener: false, listenerState: 'none', listenerFn: null,
+      armRequested: false, rollbackPending: false,
+      ownedAttachment: false, retired: false, disposing: false,
+    };
+    // 5. attach：只在**本进程** attach 成功后记 ownedAttachment；外部客户端占着时
+    //    attach 抛错 → 不发布任何状态，也永不 detach 别人的会话。
+    try {
+      wc.debugger.attach('1.3');
+      entry.ownedAttachment = true;
+    } catch (e) {
+      recordError('cdp_attach_failed', {
+        tab: tabId,
+        message: String((e && e.message) || e).slice(0, 300),
+        note: 'debugger.attach 失败（可能被外部客户端占用）；不发布 entry、不 detach',
+      });
+      return null;
+    }
+    // 6. 监听器：先存 fn 再注册；注册抛错**绝不**当"没注册成"处理 —— 用同一个 fn
+    //    走回滚摘除。摘除被证实 → 不发布 entry（下次调用重试整个创建事务）；
+    //    摘除未证实 → entry 以 rollbackPending 保留在两个 registry 里，等待
+    //    close()/清理用同一个 fn 重试（P2-12-03：listenerState:'none' 永不作证据）。
+    const fn = this._makeCdpListener(tabId, entry);
+    entry.listenerFn = fn;
+    entry.listenerState = 'removalPending';
+    entry.listener = false;
+    try {
+      wc.debugger.on('message', fn);
+      entry.listener = true;
+      entry.listenerState = 'installed';
+    } catch (e) {
+      const removed = this._disposeListener(entry);
+      if (removed) {
+        try {
+          if (entry.ownedAttachment) {
+            wc.debugger.detach();
+            entry.ownedAttachment = false;
+          }
+        } catch (_e) {
+          // F-5：监听器已摘、但 own 的 detach 抛错 —— 绝不丢弃所有权记录。
+          // 保留在两个 registry（**不**进现役 _cdpTabs），listenerState:'removed'、
+          // listenerFn:null、ownedAttachment:true、detachFailed:true；后续
+          // _newCdpEntry 走显式恢复（isAttached → detach），close() 也能从
+          // _allCdpEntries 枚举到它重试处置。绝不二次建 entry、绝不丢所有权。
+          entry.detachFailed = true;
+          entry.listenerState = 'removed';
+          entry.listenerFn = null;
+          this._cdpEntriesByWc.set(wc, entry);
+          this._allCdpEntries.add(entry);
+          this._installDestroyedHandler(tabId, entry, wc);
+          recordError('cdp_rollback_detach_failed', {
+            tab: tabId,
+            note: 'listener removed but owned detach threw; ownership retained for retry',
           });
         }
-        return p;
+        return null;
       }
-    } catch (e) { /* mid-navigation / already-attached elsewhere; skip this tab */ }
+      entry.rollbackPending = true;
+      entry.listenerState = 'removalFailed';
+      this._cdpEntriesByWc.set(wc, entry);
+      this._allCdpEntries.add(entry);
+      this._installDestroyedHandler(tabId, entry, wc);
+      return null;
+    }
+    // 7. 发布（同一同步轮次：per-wc 弱表 + 强集合 + per-tab 现役表）。
+    this._cdpEntriesByWc.set(wc, entry);
+    this._allCdpEntries.add(entry);
+    this._cdpTabs.set(tabId, entry);
+    // 7b. 唯一的 destroyed 消费者（P2-12-02）：幂等，close() 竞态是 no-op。
+    this._installDestroyedHandler(tabId, entry, wc);
+    // 8. arm=false（只有 _ensureNetworkCapture）绝不补装；arm=true 在**发布之后**
+    //    启动唯一一次补装 —— 此时 _cdpTabs.get(tabId) === entry 正是 _startArming
+    //    的身份前置条件。
+    if (arm) this._startArming(tabId, entry);
+    return entry;
+  }
+
+  /** 每个 entry 恰好一个 message 监听器（§3A.4(i)）：全回调 try 包裹，异常只落账。 */
+  _makeCdpListener(tabId, entry) {
+    const capturedWc = entry.wc;
+    const capturedWcId = entry.wcId;
+    const capturedGeneration = entry.generation;
+    return (_event, method, params) => {
+      try {
+        // 派发闸门先于一切状态读取：闸门关着的事件直接丢弃。
+        if (entry.listener !== true) return;
+        if (entry.listenerState !== 'installed') return;
+        if (entry.rollbackPending === true) return;
+        // 退休/被替换/正在拆除的 entry 不许再改任何当前 tab 的状态。
+        if (this._cdpTabs.get(tabId) !== entry) return;
+        if (entry.retired === true || entry.disposing === true) return;
+        if (entry.wc !== capturedWc || entry.wcId !== capturedWcId
+            || entry.generation !== capturedGeneration) return;
+        if (this._wcState(capturedWc) !== 'alive') return;
+        const view = this._getView(tabId);
+        if (!view || view.webContents !== capturedWc) return;
+        this._onCdpMessage(tabId, method, params, entry);
+      } catch (err) {
+        // 异常绝不逃进 EventEmitter；丢弃该事件并落一条可查的账。
+        recordError('cdp_listener_callback_failed', {
+          tab: tabId, method, generation: capturedGeneration,
+          message: String(err && err.message).slice(0, 300),
+        });
+      }
+    };
+  }
+
+  _installDestroyedHandler(tabId, entry, wc) {
+    try {
+      wc.on('destroyed', () => { this._onWebContentsDestroyed(tabId, entry, wc); });
+    } catch (_) { /* 已销毁的 wc 不会再发事件；此处无账可落 */ }
+  }
+
+  /** 唯一的 destroyed 消费路径（§3A.4(d)）：身份不匹配直接返回，绝不误删后任。 */
+  _onWebContentsDestroyed(tabId, entry, wc) {
+    if (this._cdpEntriesByWc.get(wc) !== entry) return; // 已释放 / 已被替换：幂等 no-op
+    if (this._cdpTabs.get(tabId) === entry) this._cdpTabs.delete(tabId);
+    this._dropWatchRecordIfOwned(tabId, entry, wc);
+    this._dropArmingRecordIfOwned(tabId, entry, wc);
+    entry.retired = true;
+    this._disposeDeadEntry(wc);
+  }
+
+  /** 监听器拆除（§3A.4(i)）：先关派发闸，再用**同一个** listenerFn 摘物理监听。 */
+  _disposeListener(entry) {
+    if (entry.listenerState === 'none' || entry.listenerState === 'removed') return true;
+    if (!entry.listenerFn) {
+      entry.listenerState = 'removalFailed';
+      entry.listener = false;
+      recordError('cdp_listener_fn_missing', { tab: entry.tabId });
+      return false;
+    }
+    entry.listener = false;
+    entry.listenerState = 'removalPending';
+    try {
+      entry.wc.debugger.removeListener('message', entry.listenerFn);
+      entry.listenerFn = null;        // 只有摘除被证实后才清
+      entry.rollbackPending = false;
+      entry.listenerState = 'removed';
+      return true;
+    } catch (_) {
+      entry.listenerState = 'removalFailed';  // listenerFn 保留：下次用同一个 fn 重试
+      recordError('cdp_listener_remove_failed', { tab: entry.tabId });
+      return false;
+    }
+  }
+
+  /** 死亡/销毁 wc 的处置：监听器先摘；摘不成就保留全部所有权（绝不假装干净）。 */
+  _disposeDeadEntry(wc) {
+    const entry = this._cdpEntriesByWc.get(wc);
+    if (!entry) return 'no-entry';
+    // 已销毁的 wc 也要先做监听器处置 —— 这个返回值是权威：失败意味着回调可能还在派发。
+    if (!this._disposeListener(entry)) return 'retained-listener';
+    for (const [domain, attempt] of Array.from(entry.pending)) {
+      if (entry.pending.get(domain) === attempt) {
+        entry.pending.delete(domain);
+        entry.domains.delete(domain);
+        entry.acked.delete(domain);
+        entry.poisoned.delete(domain);
+      }
+    }
+    entry.ownedAttachment = false;
+    this._releaseEntryRegistries(entry);
+    return 'released';
+  }
+
+  _releaseEntryRegistries(entry) {
+    try {
+      // _cdpTabs 也按身份摘：_disposeDeadEntry 会从 _newCdpEntry 的死亡 wc 分支进
+      // 来 —— 若当前 tab 指针就是本 entry 必须一并摘掉，否则登记表干净了却留下
+      // 一个指向死 entry 的"现役"指针；同样绝不删后任 entry 的值。
+      if (this._cdpTabs.get(entry.tabId) === entry) this._cdpTabs.delete(entry.tabId);
+      if (entry.wc && this._cdpEntriesByWc.get(entry.wc) === entry) this._cdpEntriesByWc.delete(entry.wc);
+      this._allCdpEntries.delete(entry);
+    } catch (_) { /* WeakMap 摘除失败（wc 已死）不影响强集合的释放 */ }
+  }
+
+  /**
+   * 唯一退休事务（§3A.8）：所有退役路径（视图替换 / 关 tab / 空闲拆除 / close）
+   * 都走这里。pending 未决时保留所有权（不把 detach 当取消）；监听器摘除失败时
+   * 保留 entry 等待同一个 fn 的重试。
+   */
+  _retireCdpEntry(tabId, entry, reason) {
+    if (!entry || entry.disposing === true) return false;
+    entry.disposing = true;
+    try {
+      if (this._cdpTabs.get(tabId) === entry) this._cdpTabs.delete(tabId);
+      entry.retired = true;
+
+      // 1. 先关派发并摘掉本 entry 自己的监听器，才允许 detach。
+      const listenerGone = this._disposeListener(entry);
+      // 2. watch/arming 记录只按 record 身份摘（绝不碰后任 entry 的）。
+      this._dropWatchRecordIfOwned(tabId, entry, entry.wc);
+      this._dropArmingRecordIfOwned(tabId, entry, entry.wc);
+      if (!listenerGone) return 'retained-listener';   // 绝不假装 Disposed
+
+      const st = this._wcState(entry.wc);
+      // 3. 只 detach 本进程 own 的附件，且只在无在途 attempt 时。
+      if (entry.ownedAttachment && st === 'alive' && entry.pending.size === 0) {
+        try {
+          entry.wc.debugger.detach();
+          entry.ownedAttachment = false;
+          entry.detachFailed = false;
+        } catch (_) {
+          entry.detachFailed = true;
+          recordError('cdp_detach_failed', { tab: tabId, note: 'ownership retained' });
+          return 'retained-detach';
+        }
+      }
+      if (entry.detachFailed === true) return 'retained-detach';
+
+      // 4. attempt 可能还在跑、或所有权状态未知 → 保留 entry（退休但留在 per-wc registry）。
+      if (st !== 'dead' && entry.pending.size > 0) return 'retired-pending';
+      if (st === 'unknown' && entry.ownedAttachment) return 'retained-unknown';
+      if (entry.cleanupFailed === true) return 'retained-cleanup';
+
+      // 5. 无在途、无所有权义务：释放两个 registry。
+      this._releaseEntryRegistries(entry);
+      return 'disposed';
+    } finally {
+      entry.disposing = false;
+    }
+  }
+
+  /** 退休 entry 的最后一条 pending 结清后的收尾（§3A.3/§3A.8）。 */
+  _finalizeRetiredEntry(entry) {
+    if (!entry || !entry.retired || entry.pending.size > 0) return false;
+    // 此前的摘除失败**不**阻塞重试；只有可证实的物理状态或无关失败才保留。
+    if (entry.detachFailed === true) return false;
+    if (entry.cleanupFailed === true) return false;
+    if (entry.ownedAttachment && this._wcState(entry.wc) === 'unknown') return false;
+
+    if (!this._disposeListener(entry)) return false;
+    const st = this._wcState(entry.wc);
+    if (entry.ownedAttachment && st === 'alive') {
+      try {
+        entry.wc.debugger.detach();
+        entry.ownedAttachment = false;
+      } catch (_) {
+        entry.detachFailed = true;
+        recordError('cdp_detach_failed', { tab: entry.tabId });
+        return false;
+      }
+    }
+    if (entry.ownedAttachment && st === 'unknown') return false;
+    if (st === 'dead') entry.ownedAttachment = false;
+
+    this._releaseEntryRegistries(entry);
+    return true;
+  }
+
+  /** unknown → alive 的显式恢复（P2-10-02）：先核对 isAttached，绝不盲 attach。 */
+  _tryRecoverUnknown(wc) {
+    const existing = this._cdpEntriesByWc.get(wc);
+    if (!existing || existing.ownedAttachment !== true) return 'no-entry';
+    if (this._wcState(wc) !== 'alive') return 'retained-unknown';
+    if (existing.pending.size > 0) return 'retained-pending';
+    if (!this._disposeListener(existing)) return 'retained-listener';
+    try {
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+      existing.ownedAttachment = false;
+    } catch (_) {
+      existing.detachFailed = true;
+      return 'retained-detach';
+    }
+    this._releaseEntryRegistries(existing);
+    return 'recovered';
+  }
+
+  /**
+   * 唯一的 attempt 记账清理入口（§3A.4(f)）。身份 = pending **record 对象** +
+   * entry 的 wc 对象 / wcId / generation；attemptId 只进日志，永不参与判定。
+   * 退休 entry 只能清理它自己，永远碰不到后任。
+   */
+  _cleanupAttempt(tabId, entry, domain, attempt, event) {
+    try {
+      const current = this._cdpTabs.get(tabId) === entry;
+      const retired = entry.retired === true && this._cdpEntriesByWc.get(entry.wc) === entry;
+      if (!current && !retired) return 'stale-entry';
+      if (!attempt) return 'stale-attempt';
+      if (!entry.wc || !attempt.wc || entry.wc !== attempt.wc
+          || entry.wcId !== attempt.wcId) {
+        if (entry.pending.get(domain) === attempt) entry.pending.delete(domain);
+        return 'stale-wc';
+      }
+      if (entry.generation !== attempt.generation) return 'stale-generation';
+      // record 对象身份是唯一权威；attemptId 只用于日志。
+      if (entry.pending.get(domain) !== attempt) return 'stale-attempt';
+
+      const managed = ACK_MANAGED_DOMAINS.has(domain);
+
+      if (event === 'fulfilled') {
+        // 被放弃的 attempt 迟到 fulfill **绝不**补写 acked（不造伪回执）。
+        if (!attempt.abandoned && current && managed) entry.acked.add(domain);
+        entry.pending.delete(domain);
+        entry.poisoned.delete(domain);
+        // F-2：被放弃 attempt 的迟到结清 = 已确认结算的失败 → 发放一次性重试许可。
+        if (managed && attempt.abandoned && entry.armRequested === true) {
+          entry.armRetryPermit = true;
+        }
+      } else if (event === 'timeout') {
+        entry.poisoned.add(domain);              // pending **故意保留**
+      } else {                                    // 'rejected' | 'sync-throw' | 'non-thenable'
+        entry.pending.delete(domain);
+        // legacy 撤销记账适用于所有域：enable 失败下次重试（旧行为保留）。
+        entry.domains.delete(domain);
+        if (managed) entry.acked.delete(domain);
+        entry.poisoned.delete(domain);
+        // F-2：普通 rejection 同样是一次已确认结清 → 发放一次性重试许可。
+        if (managed && entry.armRequested === true) entry.armRetryPermit = true;
+      }
+
+      // 退休 entry 只摘它自己的 watch/arming 记录；身份守卫让它对新 entry 是 no-op。
+      this._dropWatchRecordIfOwned(tabId, entry, entry.wc);
+      this._dropArmingRecordIfOwned(tabId, entry, entry.wc);
+      if (entry.retired && entry.pending.size === 0) this._finalizeRetiredEntry(entry);
+      return 'cleaned';
+    } catch (_) {
+      // 清理自身抛错：保留所有权并把失败亮给 close/生命周期，绝不假装清干净。
+      try {
+        entry.cleanupFailed = true;
+        entry.poisoned.add(domain);
+        if (entry.retired || this._cdpTabs.get(tabId) !== entry) entry.retired = true;
+        if (!this._allCdpEntries.has(entry)) this._allCdpEntries.add(entry);
+      } catch (_e) {}
+      return 'cleanup-failed';
+    }
+  }
+
+  /** 超时（预算耗尽）路径：标 abandoned + poisoned；pending 保留，绝不重叠新 attempt。 */
+  _markAttemptAbandoned(tabId, entry, domain, attempt) {
+    const current = this._cdpTabs.get(tabId) === entry;
+    const retired = entry.retired === true && this._cdpEntriesByWc.get(entry.wc) === entry;
+    if (!current && !retired) return false;
+    if (entry.pending.get(domain) !== attempt) return false;
+    if (attempt.wc !== entry.wc || attempt.wcId !== entry.wcId
+        || attempt.generation !== entry.generation) return false;
+    attempt.abandoned = true;
+    entry.poisoned.add(domain);
+    return true;
+  }
+
+  _setWatchRecord(tabId, wc, entry) {
+    // 只有"本 tabId 的现役 entry 且由这个活 wc 持有"才能拥有盯梢记录。
+    if (this._cdpTabs.get(tabId) !== entry) return false;
+    if (!wc || entry.wc !== wc || entry.wcId !== wc.id || this._wcState(wc) !== 'alive') return false;
+    this._dialogWatched.set(tabId, { wc, wcId: wc.id, entry, hooked: true });
+    return true;
+  }
+
+  _dropWatchRecordIfOwned(tabId, entry, wc) {
+    const rec = this._dialogWatched.get(tabId);
+    if (!rec) return false;
+    if (rec.entry !== entry) return false;            // 绝不摘新 entry 的记录
+    if (wc && rec.wc !== wc) return false;            // 绝不摘别的 wc 的记录
+    this._dialogWatched.delete(tabId);
+    return true;
+  }
+
+  _dropArmingRecordIfOwned(tabId, entry, wc) {
+    const rec = this._dialogWatchArming.get(tabId);
+    if (!rec) return false;
+    if (rec.entry !== entry) return false;
+    if (wc && rec.wc !== wc) return false;
+    this._dialogWatchArming.delete(tabId);
+    return true;
+  }
+
+  /** wc 绑定的"已盯住"判定（§3A.4(d)）：记录、wc、现役 entry 三者必须同身。 */
+  _isDialogWatched(tabId, view) {
+    const rec = this._dialogWatched.get(tabId);
+    const wc = view && view.webContents;
+    if (!rec || !wc) return false;
+    return rec.wc === wc && this._wcState(wc) === 'alive' && rec.wcId === wc.id
+      && rec.hooked === true && this._cdpTabs.get(tabId) === rec.entry;
+  }
+
+  /** 持久成功态（P1-13-02 / T-ATT-78）：arming record 早已删除后，warm 请求仍从这里读到 true。 */
+  _isArmingComplete(entry, wc, tabId) {
+    return !!entry && this._cdpTabs.get(tabId) === entry && entry.wc === wc
+      && entry.wcId === wc.id && entry.listener === true && entry.listenerState === 'installed'
+      && entry.rollbackPending !== true && entry.acked.has('Page')
+      && !entry.pending.has('Page') && !entry.poisoned.has('Page')
+      && this._isDialogWatched(tabId, { webContents: wc });
+  }
+
+  /**
+   * 唯一的补装启动器（§3A.4(c)）：唯一把 armRequested 从 false 翻成 true 的人，
+   * 唯一创建并发布 arming record 的人。record 在 _armDialogWatch 第一个 await 之前
+   * 就同步存在，并发请求必然拿到同一条 promise。
+   */
+  _startArming(tabId, entry) {
+    if (!entry || this._cdpTabs.get(tabId) !== entry) return null;
+    const wc = entry.wc;
+    if (!wc || entry.wcId !== wc.id || this._wcState(wc) !== 'alive') return null;
+    if (entry.retired === true || entry.disposing === true) return null;
+    let rec = this._dialogWatchArming.get(tabId);
+    if (rec && rec.entry === entry && rec.wc === wc) return rec.promise; // 在途复用
+    if (rec) this._dropArmingRecordIfOwned(tabId, rec.entry, rec.wc);    // 只清过期 entry 的
+    if (this._isArmingComplete(entry, wc, tabId)) return Promise.resolve(true);
+    if (entry.pending.has('Page')) return null;   // F-2：绝不与在途 attempt 重叠
+    if (entry.poisoned.has('Page')) return null;
+    if (entry.armRequested === true) {
+      // F-2：上一发 Page 尝试确认结清后发放的一次性许可。armRequested 单调
+      // （false → true），重试绝不重置它；许可用完即焚。
+      if (entry.armRetryPermit !== true) return null;
+      entry.armRetryPermit = false;
+    } else {
+      // 原子声明：所有闸门都过了，promote 永远不会被自家 flag 拒掉（P1-14-02）。
+      entry.armRequested = true;
+    }
+    let resolveRecord;
+    rec = { wc, wcId: wc.id, entry, settled: false,
+            promise: new Promise((resolve) => { resolveRecord = resolve; }),
+            resolve: resolveRecord };
+    this._dialogWatchArming.set(tabId, rec);       // 任何 await 之前先可见
+    (async () => {
+      let ok = false;
+      try { ok = await this._armDialogWatch(tabId, { webContents: wc }, rec); }
+      catch (err) {
+        recordError('cdp_arming_failed', { tab: tabId, message: String(err && err.message).slice(0, 300) });
+        entry.armFailure = 'async-throw';
+        ok = false;
+      } finally {
+        rec.settled = true;
+        rec.resolve(ok === true);                  // 永不产生 unhandled rejection
+        if (this._dialogWatchArming.get(tabId) === rec) this._dialogWatchArming.delete(tabId);
+      }
+    })().catch(() => {
+      rec.settled = true;
+      rec.resolve(false);
+      if (this._dialogWatchArming.get(tabId) === rec) this._dialogWatchArming.delete(tabId);
+    });
+    return rec.promise;
+  }
+
+  /** 已发布的 arm:false entry 的在位晋升：同一 entry、同一监听器、绝不二次 attach。 */
+  _promoteEntryArming(tabId, entry) {
+    if (!entry || this._cdpTabs.get(tabId) !== entry) return false;
+    const wc = entry.wc;
+    if (!wc || entry.wcId !== wc.id || this._wcState(wc) !== 'alive') return false;
+    if (this._isArmingComplete(entry, wc, tabId)) return true;   // 已确认
+    if (entry.poisoned.has('Page')) return false;                // 不盲目重启
+    const rec = this._dialogWatchArming.get(tabId);
+    if (rec && rec.entry === entry && rec.wc === wc) return true; // 同一条 promise
+    if (entry.armRequested === true && entry.armRetryPermit !== true) return false; // 上一次已失败（结清许可除外）
+    // 这里**不**置 armRequested：_startArming 是那个翻位的唯一声明者（P1-14-02）。
+    return this._startArming(tabId, entry) !== null;
+  }
+
+  /**
+   * 唯一的补装请求路径（§3A.4(c)）：_ensurePageReady / executeAction 外沿 /
+   * 导航钩子都从这里进。返回 promise 或 null；null = 现在不 ready，
+   * **绝不**对已确认的 entry 返回 null（warm 短路在 in-flight map 之前）。
+   */
+  _requestEntryArming(tabId, view) {
+    const v = view || this._getView(tabId);
+    const wc = v && v.webContents;
+    if (!wc || this._wcState(wc) !== 'alive') return null;
+    let entry = this._cdpTabs.get(tabId);
+    if (!entry || entry.wc !== wc || entry.wcId !== wc.id) {
+      entry = this._newCdpEntry(tabId, wc, { arm: true }); // 工厂启动唯一一次补装
+      if (!entry) entry = this._cdpEntriesByWc.get(wc) || null;
+      if (!entry || entry.wc !== wc) return null;
+    }
+    if (this._isArmingComplete(entry, wc, tabId)) return Promise.resolve(true); // warm
+    if (entry.poisoned.has('Page')) return null;
+    const rec = this._dialogWatchArming.get(tabId);
+    if (rec && rec.entry === entry && rec.wc === wc) return rec.promise;        // 在途
+    if (entry.armRequested === true && entry.armRetryPermit !== true) return null; // 失败过；不盲启（结清许可除外）
+    if (!this._promoteEntryArming(tabId, entry)) return null;                   // arm:false 晋升
+    const started = this._dialogWatchArming.get(tabId);
+    return started && started.entry === entry && started.wc === wc ? started.promise : null;
+  }
+
+  /**
+   * 私有 Ready 闸（§3A.4(e)）：每个有资格的快路径动作在探针/任何 sendCommand 之前
+   * 必须通过。绝不裸 await enable promise —— 只 await 有界（预算内）的 arming 结果，
+   * 所以"永不返回的命令"也只损失预算、不挂死动作。
+   */
+  async _ensurePageReady(tabId, view) {
+    // T-ATT-39：isDestroyed() 抛错 = wc 状态**未知** —— 绝不让这个异常从 Ready 路径
+    // 逃出去，也绝不 attach/detach/建新 entry。一切存活判断经 _wcState（内部
+    // try/catch 归一为 'unknown'）→ 一律 fail-closed not-ready。
+    let wc = null;
+    try {
+      wc = view && view.webContents;
+    } catch (_) {
+      return { ready: false, reason: 'no-view' };
+    }
+    if (!wc) return { ready: false, reason: 'no-view' };
+    if (this._wcState(wc) !== 'alive') return { ready: false, reason: 'wc-unknown' };
+    let wcId;
+    try {
+      wcId = wc.id;
+    } catch (_) {
+      return { ready: false, reason: 'wc-unknown' };
+    }
+    const sameView = () => {
+      const cur = this._getView(tabId);
+      return !!cur && cur.webContents === wc && this._wcState(wc) === 'alive' && wc.id === wcId;
+    };
+    try {
+      const entry0 = this._cdpTabs.get(tabId);
+      if (entry0 && entry0.wc === wc && entry0.poisoned && entry0.poisoned.has('Page')) {
+        return { ready: false, reason: 'page-poisoned' };
+      }
+      // 旧 wc 名下的中毒 entry 不得牵连本 wc：创建前置只负责安全退役/建档，
+      // 绝不直接发 Page.enable（F-2：enable 只能由 arming 记录路径发出）。
+      this._ensureCdp(tabId, view, 'Page', { createOnly: true });
+      // 唯一工厂请求路径：无 entry 时以 {arm:true} 创建；arm:false 在位时幂等晋升。
+      const arming = this._requestEntryArming(tabId, view);
+      if (!arming) return { ready: false, reason: 'arming-unavailable' };
+      const armed = await arming;
+      if (!sameView()) return { ready: false, reason: 'view-replaced' };
+      const entry = this._cdpTabs.get(tabId);
+      if (!entry || entry.wc !== wc) return { ready: false, reason: 'entry-not-owned' };
+      if (entry.listener !== true || entry.listenerState !== 'installed'
+          || entry.rollbackPending === true) {
+        return { ready: false, reason: 'listener-missing' };
+      }
+      if (entry.poisoned.has('Page')) return { ready: false, reason: 'page-poisoned' };
+      if (entry.pending.has('Page')) return { ready: false, reason: 'page-enabling' };
+      if (!entry.acked.has('Page')) return { ready: false, reason: 'page-not-acked' };
+      if (!armed) return { ready: false, reason: 'page-not-confirmed' };
+      if (!this._isDialogWatched(tabId, view)) return { ready: false, reason: 'dialog-not-watched' };
+      if (!wc.debugger.isAttached()) return { ready: false, reason: 'detached' };
+      return { ready: true, wc, wcId };
+    } catch (_) {
+      return { ready: false, reason: 'ready-check-failed' };
+    }
+  }
+
+  /**
+   * 目标感知闸（提案 §3A.6 顺序 + §4 资格判定）。只对有资格的顶层 `e:` 动作调用。
+   *
+   * 返回三态，严格区分（不能合并）：
+   *   'fast'   —— Ready 成功 → 恰好一次探针 → 探针后复核通过 → DTO 判定唯一
+   *               data-ai-id 命中 → 调用方跳过 AX/DOM 准备直接动作；
+   *   'legacy' —— Ready 成功且探针**确实跑过**、但 DTO 不合格/不确定/抛错：
+   *               调用方走原样的 _ensureAxHandles + findRefExpr 旧路线；
+   *   'closed' —— Ready 失败、或探针后身份/Ready 复核失败：fail-closed，调用方
+   *               不得发探针/Runtime/Input，也不得做 AX/DOM CDP 准备，只走
+   *               既有的非 CDP preload 兜底或如实失败路径。
+   */
+  async _targetAwareGate(view, action, target, tid) {
+    if (!FAST_PATH_ACTIONS.has(action)) return 'legacy';
+    if (!/^e:/.test(String(target || ''))) return 'legacy';
+    // 1. Ready 闸：任何 not-ready → fail-closed（无探针、无 CDP 动作、无准备）。
+    const ready = await this._ensurePageReady(tid, view);
+    if (!ready || ready.ready !== true) return 'closed';
+    const wc = ready.wc;
+    const wcId = ready.wcId;
+    const dbg = wc.debugger;
+    // 2. 探针恰好一次：经**捕获的** wc.debugger 发出（绝不重新查视图拿新 debugger），
+    //    在期望的顶层文档里执行；findRefExpr 同款解析器 + 全局计数，纯 DTO 回传。
+    //    执行协议给探针**独立**的 1500ms 截止（与动作自身的外层截止分开计时）：
+    //    超时/被拒 = DTO 不确定，按"探针跑过但不合格"走 legacy；绝不发第二条探针。
+    let dto = null;
+    try {
+      const r = await withDeadline(
+        dbg.sendCommand('Runtime.evaluate', {
+          expression: probeRefExpr(JSON.stringify(String(target))),
+          returnByValue: true,
+        }),
+        1500,
+        'er010b_probe'
+      );
+      const v = r && r.result && r.result.value;
+      if (v && typeof v === 'object') dto = v;
+    } catch (_) { dto = null; }   // 探针跑了但不确定 → legacy（绝不当成合格、绝不二探）
+    // 3. 探针后复核（立即、逐条）：视图/entry/监听/acked/pending/poisoned/watch/
+    //    attach 任何一项变化都 fail-closed —— 不降级到 legacy（那是另一条语义）。
+    //    T-ATT-39：存活判断同样经 _wcState —— isDestroyed() 抛错 = unknown →
+    //    保持 closed（绝不在未知状态下把动作交给 CDP）。
+    //    F-3：整段复核在**一个** fail-closed try 边界内 —— 任何 getter/检查
+    //    （_getView / _wcState / _isDialogWatched / isAttached …）抛错都返回 closed，
+    //    绝不逃逸成动作异常，也绝不降级 legacy。
+    try {
+      const cur = this._getView(tid);
+      const viewOk = !!cur && cur.webContents === wc && this._wcState(wc) === 'alive'
+        && wc.id === wcId;
+      if (!viewOk) return 'closed';
+      const entry = this._cdpTabs.get(tid);
+      if (!entry || entry.wc !== wc || entry.wcId !== wcId
+          || entry.listener !== true || entry.listenerState !== 'installed'
+          || entry.rollbackPending === true || entry.acked.size === 0
+          || !entry.acked.has('Page') || entry.pending.has('Page')
+          || entry.poisoned.has('Page') || !this._isDialogWatched(tid, cur)
+          || !dbg.isAttached()) {
+        return 'closed';
+      }
+    } catch (_) {
+      return 'closed';
+    }
+    // 4. 资格判定（fail-closed）：唯一 data-ai-id 全局命中且 connected 才算快路径。
+    if (dto && dto.found === true && dto.count === 1
+        && dto.matchedBy === 'data-ai-id' && dto.connected === true) {
+      return 'fast';
+    }
+    return 'legacy';
+  }
+
+  _ensureCdp(tabId, view, domain, opts = {}) {
+    // ER-010B §3A.3 十四步序列。概要：
+    //   校验 wc → （缺 entry 则工厂创建，arm:true）→ 外主校验（他人 entry 先退休）→
+    //   poisoned/cleanupFailed 拒发 → acked 短路 → 在途共享（托管域）/legacy 去重 →
+    //   同步 throw / 非 thenable 的身份化清理 → 创建 attempt → 结清 handler → 返回裸 promise。
+    const managed = ACK_MANAGED_DOMAINS.has(domain);
+    // 1. 解析并校验 wc（活着、没销毁）。
+    let wc = null;
+    try { wc = view && view.webContents; } catch (_) { return undefined; }
+    if (!wc || !wc.debugger || this._wcState(wc) !== 'alive') return undefined;
+    // 2. 无 entry → 工厂创建（attach/监听/发布/补装都归工厂事务）。
+    let entry = this._cdpTabs.get(tabId);
+    let factoryCreated = false;
+    if (!entry) {
+      entry = this._newCdpEntry(tabId, wc, { arm: true });
+      if (!entry) return undefined;
+      factoryCreated = true;
+    }
+    // 5. entry 属于别的 wc：绝不写进别人的 entry。退休它，再为当前 wc 建新 entry。
+    if (entry.wc !== wc) {
+      this._retireCdpEntry(tabId, entry, 'view-replaced');
+      entry = this._newCdpEntry(tabId, wc, { arm: true });
+      if (!entry) return undefined;
+      factoryCreated = true;
+    }
+    // 6. poisoned：绝不与被放弃的 attempt 重叠发命令。
+    if (entry.poisoned.has(domain)) return undefined;
+    // 6b. 清理失败过的 entry 不许再当现役用；留给 close()/清理枚举（P3-10-01）。
+    if (entry.cleanupFailed === true) return undefined;
+    // 7. 托管域已 acked 且无在途：不再发第二条 enable。
+    if (managed && entry.acked.has(domain) && !entry.pending.has(domain)) return undefined;
+    // 8. 在途 attempt：
+    if (entry.pending.has(domain)) {
+      // 托管域（Page）：所有调用方共享同一条 attempt promise（不重复发）。
+      if (managed) return entry.pending.get(domain).promise;
+      // legacy 域：保持旧语义 —— 第二个调用方看到 domains 已登记，拿 undefined。
+      return undefined;
+    }
+    // 9. domains 有登记但无 acked 也无 pending：
+    if (entry.domains.has(domain)) {
+      if (managed) {
+        entry.domains.delete(domain);   // 只删托管域的陈旧请求登记；legacy 记账不碰
+      } else {
+        return undefined;               // legacy 去重（domains 是 legacy 的成功账本）
+      }
+    }
+    // 9b. F-1：本次调用由工厂新建的 arm:true entry —— 工厂自带的补装就是本次唯一
+    //     的 Page.enable 尝试。走到这里说明它没有可共享的在途 promise（同步 throw /
+    //     非 thenable / 未启动），外层绝不再补发第二条。
+    if (factoryCreated && managed) return undefined;
+    // 9c. F-2：_ensurePageReady 的创建前置（createOnly）只建档/退役/共享在途，
+    //     绝不直接发 enable —— Page.enable 只允许由 arming 记录路径
+    //     （_armDialogWatch → _ensureCdp）发出。
+    if (opts.createOnly === true && managed) {
+      const inflight = entry.pending.get(domain);
+      return inflight ? inflight.promise : undefined;
+    }
+    // 10. sendCommand 独立 try：同步 throw 做身份化清理后返回 undefined（row 9），
+    //     绝不留半条域记录给外层 catch 吞掉。
+    let p;
+    try {
+      p = wc.debugger.sendCommand(domain + '.enable');
+    } catch (e) {
+      try {
+        if (this._cdpTabs.get(tabId) === entry) {
+          entry.pending.delete(domain);
+          entry.domains.delete(domain);
+          if (managed) entry.acked.delete(domain);
+          entry.poisoned.delete(domain);
+          // F-2（Controller 澄清）：同步 throw / 非 thenable 已确认结清，但许可
+          // **不得**在本次请求内被消费 —— 发放推迟到当前调用栈展开之后，只允许
+          // 下一次独立的 Page-ready 请求消费；同一次 _ensurePageReady / 失败动作
+          // 绝不内联重试。armRequested 保持单调，不在这里重置。
+          if (managed && entry.armRequested === true) {
+            Promise.resolve().then(() => {
+              if (this._cdpTabs.get(tabId) === entry
+                  && !entry.pending.has(domain) && !entry.poisoned.has(domain)
+                  && entry.armRequested === true) {
+                entry.armRetryPermit = true;
+              }
+            });
+          }
+        }
+      } catch (_e) {}
+      recordError('cdp_enable_sync_failed', {
+        tab: tabId, domain,
+        message: String((e && e.message) || e).slice(0, 300),
+        note: 'sendCommand 同步抛错：不记任何域账，下次调用重试',
+      });
+      return undefined;
+    }
+    // 11. 非 thenable：同样清理（row 10），"登记过"绝不被当成"启用成功"。
+    if (!p || typeof p.then !== 'function') {
+      try {
+        if (this._cdpTabs.get(tabId) === entry) {
+          entry.pending.delete(domain);
+          entry.domains.delete(domain);
+          if (managed) entry.acked.delete(domain);
+          entry.poisoned.delete(domain);
+          // F-2（Controller 澄清）：同步 throw / 非 thenable 已确认结清，但许可
+          // **不得**在本次请求内被消费 —— 发放推迟到当前调用栈展开之后，只允许
+          // 下一次独立的 Page-ready 请求消费；同一次 _ensurePageReady / 失败动作
+          // 绝不内联重试。armRequested 保持单调，不在这里重置。
+          if (managed && entry.armRequested === true) {
+            Promise.resolve().then(() => {
+              if (this._cdpTabs.get(tabId) === entry
+                  && !entry.pending.has(domain) && !entry.poisoned.has(domain)
+                  && entry.armRequested === true) {
+                entry.armRetryPermit = true;
+              }
+            });
+          }
+        }
+      } catch (_e) {}
+      recordError('cdp_enable_unconfirmed', {
+        tab: tabId, domain,
+        note: 'sendCommand 未返回 promise：无法确认启用结果，不记任何域账',
+      });
+      return undefined;
+    }
+    // 12. attempt 记录：抓同一条 promise、entry 当时的 wc/wcId/generation。
+    const attempt = {
+      attemptId: ++entry.nextAttemptId,
+      generation: entry.generation,
+      promise: p, wc, wcId: entry.wcId, abandoned: false,
+    };
+    entry.domains.add(domain);
+    entry.pending.set(domain, attempt);
+    // 13. 结清 handler（独立 reaction；导数 promise 吞掉，裸 promise 留给等待方）。
+    //     acked 只在这里、只在 fulfilled + 现役 + 未放弃 + 托管域时写入。
+    const settled = p.then(
+      () => { this._cleanupAttempt(tabId, entry, domain, attempt, 'fulfilled'); },
+      (e) => {
+        this._cleanupAttempt(tabId, entry, domain, attempt, 'rejected');
+        recordError('cdp_enable_failed', {
+          tab: tabId, domain,
+          message: String((e && e.message) || e).slice(0, 300),
+          note: 'CDP 域启用失败，已撤销记账（下次调用会重试）',
+        });
+        throw e;   // 让等待方（有界 await）如常观察到 rejection
+      }
+    );
+    settled.catch(() => {});
+    // 14. 返回裸 promise（同一批调用方共享）。
+    return p;
   }
 
   /**
@@ -7675,13 +9096,16 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       const wc = view.webContents;
       if (!wc || wc.isDestroyed() || typeof wc.debugger?.sendCommand !== 'function') return false;
       if (!this._cdpTabs.has(tabId)) {
-        wc.debugger.attach('1.3');
-        const entry = { wc, domains: new Set() };
-        this._cdpTabs.set(tabId, entry);
-        wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
-        // 不等回执：attach 常常正赶上渲染器没就绪，那次 enable 多半落空 ——
-        // 落空不算装上，由 dom-ready / did-navigate / 动作之前各补一次（见 _armDialogWatch）。
-        this._armDialogWatch(tabId, view);
+        // ER-010B §3A.4(a)：创建统一走 entry 工厂（arm:true → 发布后启动唯一一次补装）。
+        // 工厂返回 null 时（同一活 wc 已有保留 entry / 监听器回滚未证实），若那是本 wc
+        // 的 arm:false entry，则按工厂契约在位晋升，绝不另立第二条 entry/监听器。
+        const created = this._newCdpEntry(tabId, wc, { arm: true });
+        if (!created) {
+          const existing = this._cdpEntriesByWc.get(wc);
+          if (existing && existing.wc === wc && existing.armRequested === false) {
+            this._promoteEntryArming(tabId, existing);
+          }
+        }
       }
       let locale = '';
       try { locale = app.getLocale(); } catch (_) { /* app 未就绪：Accept-Language 走内核默认 */ }
@@ -7755,13 +9179,17 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     if (!cfg.enabled) return;
     try {
       const wc = view.webContents;
-      if (!this._cdpTabs.has(tabId)) {
-        wc.debugger.attach('1.3');
-        const entry = { wc, domains: new Set() };
-        this._cdpTabs.set(tabId, entry);
-        wc.debugger.on('message', (_event, method, params) => this._onCdpMessage(tabId, method, params));
+      // ER-010B §3A.4(a)：创建统一走 entry 工厂，且**必须 arm:false** ——
+      // 抓包路径不装对话框盯梢（legacy 行为保留）。工厂返回 null（同一活 wc 已有
+      // 保留 entry / close 冻结 / wc 死亡）就整段放弃启用，绝不 attach 第二次。
+      if (!this._cdpTabs.has(tabId) || this._cdpTabs.get(tabId).wc !== wc) {
+        const cur = this._cdpTabs.get(tabId);
+        if (cur && cur.wc !== wc) this._retireCdpEntry(tabId, cur, 'view-replaced');
+        const created = this._newCdpEntry(tabId, wc, { arm: false });
+        if (!created) return;
       }
       const entry = this._cdpTabs.get(tabId);
+      if (!entry || entry.wc !== wc) return;
       if (entry.domains.has('Network')) return;
       const attempts = [
         {
@@ -7800,10 +9228,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 否则后续 ui.network_list 拿不到任何东西。
     if (NETWORK_CAPTURE_DEFAULT) return;
     if (this._networkSubscribers.size > 0 || this._runtimeSubscribers.size > 0) return;
-    for (const entry of this._cdpTabs.values()) {
-      try { entry.wc.debugger.detach(); } catch(e) {}
+    // ER-010B §3A.8：退役统一走唯一退休事务（快照遍历，**绝不 clear()**）。
+    // 带 pending Page attempt 的 entry 是"退休并保留所有权"，不是 detach 假装取消；
+    // 它留在 _cdpEntriesByWc 里，同一活 wc 在 attempt 结清前拿不到第二个 entry，
+    // 因此不可能对同一个 wc 发出第二条 Page.enable（T-ATT-28）。
+    for (const [tabId, entry] of Array.from(this._cdpTabs.entries())) {
+      this._retireCdpEntry(tabId, entry, 'idle-teardown');
     }
-    this._cdpTabs.clear();
   }
 
   async _startNetworkMonitor(sessionId) {
@@ -7818,21 +9249,23 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     for (const [tabId, view] of this.tabs) this._ensureCdp(tabId, view, 'Runtime');
   }
 
-  _onCdpMessage(tabId, method, params) {
+  _onCdpMessage(tabId, method, params, entry) {
     // 浏览器级对话框：**必须在最前面处理**，且不能受任何订阅条件限制 ——
     // 它决定这条 tab 会不会被永久冻结（见 _armDialogWatch 注释）。
     if (method === 'Page.javascriptDialogOpening') {
-      this._handleDialogOpening(tabId, params).catch(() => {});
+      this._handleDialogOpening(tabId, params, entry).catch(() => {});
       return;
     }
     if (method === 'Page.javascriptDialogClosed') {
+      // F-4：按捕获 entry 身份再复核一次，陈旧 entry 绝不改新 tab 的状态。
+      if (entry && this._cdpTabs.get(tabId) !== entry) return;
       this._openDialogs.delete(tabId);
       return;
     }
     // 抓包：请求侧（method / headers / POST body / initiator）与响应侧都落进
     // network_monitor；旧的网络事件推送行为保持不变。
     if (typeof method === 'string' && method.indexOf('Network.') === 0) {
-      this._onNetworkCdpMessage(tabId, method, params);
+      this._onNetworkCdpMessage(tabId, method, params, entry);
       return;
     }
     if (method === 'Runtime.bindingCalled') {
@@ -7861,7 +9294,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     }
   }
 
-  _onNetworkCdpMessage(tabId, method, params) {
+  _onNetworkCdpMessage(tabId, method, params, entry) {
+    // F-4：陈旧 entry 的网络事件绝不写入当前 tab 的抓包索引/广播。
+    if (entry && this._cdpTabs.get(tabId) !== entry) return;
     const m = this.networkMonitor;
     switch (method) {
       case 'Network.requestWillBeSent': {
@@ -7979,11 +9414,14 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 先置位：下面逐个 close webContents 的过程中如果有人 closeTab，
     // 不许再补新页（那会在拆窗口中间建 WebContents）。
     this._closed = true;
-    // Detach every shared per-tab CDP debugger once, then drop all state.
-    for (const entry of this._cdpTabs.values()) {
-      try { entry.wc.debugger.detach(); } catch(e) {}
+    // ER-010B §3A.8：先冻结 entry 创建，再枚举**全部** entry（现役 + 退休，含
+    // _cdpEntriesByWc 弱表里的保留 entry —— 只扫 _cdpTabs 会漏掉它们）走唯一退休
+    // 事务：监听器先摘、detach 只摘 own 且无 pending 的；带 pending 的 entry 退休
+    // 保留，迟到结清只能清理它自己（T-ATT-30/61/62）。
+    this._closing = true;
+    for (const entry of Array.from(this._allCdpEntries)) {
+      this._retireCdpEntry(entry.tabId, entry, 'closing');
     }
-    this._cdpTabs.clear();
     this._networkSubscribers.clear();
     this._runtimeSubscribers.clear();
     this.networkMonitor.clear();

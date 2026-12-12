@@ -162,11 +162,11 @@ describe('pageCoverage()', () => {
     expect(pc(4, 8).hint).toBe(null);
   });
 
-  it('DC-9d: /sr-only.html 真身回归 —— 22 字的页面漏 16 字必须出声', () => {
-    // 实测（e2e/readcov_ws.cjs）：移出视口的 span 没有独立节点，树里只剩 6 字。
-    const c = pageCoverage({ treeChars: 6, mainChars: 22 });
-    expect(c.percent).toBe(27);
-    expect(c.hint).not.toBe(null);
+  it('DC-9d: /sr-only.html 的屏幕阅读器专用文本进入 DOM 树后达到完整覆盖', () => {
+    // 6 字可见文本 + 16 字屏幕阅读器文本 = 完整 22 字；不是漏读，也不应再提示切换 AX。
+    const c = pageCoverage({ treeChars: 22, mainChars: 22 });
+    expect(c.percent).toBe(100);
+    expect(c.hint).toBe(null);
   });
 
   it('DC-10: 分子大于分母时不许装作 100% 没事 —— 那是分母漏了一块', () => {
@@ -235,5 +235,33 @@ describe('pageCoverage()', () => {
     const above = pageCoverage({ treeChars: Math.ceil(1000 * LOW_COVERAGE) + 1, mainChars: 1000, frameChars: 0 });
     expect(below.hint).not.toBe(null);
     expect(above.hint).toBe(null);
+  });
+
+  // ER-008：pageCoverage 保持**纯计算器**契约 —— 它只为完整数值输入服务。
+  // "来源/输入缺失"的判别是 PageManager._annotateCoverage 的职责（先查
+  // sources 状态与数值存在性，再进来），这里钉住计算器本身的边界行为，
+  // 防止未来把"缺输入补 0"的逻辑搬进计算器里伪装成"量到了零"。
+  it('DC-20: 未知输入（undefined）不做来源判别 —— 计算器只对完整数值负责', () => {
+    // undefined → NaN → 0 的既有归一仍属于"显式给出 0"的同一契约面；
+    // 但计算器**不得**新增 unmeasurable 原因词表 —— 三个新词
+    // (tree_unavailable / dom_context_unavailable / coverage_stats_missing)
+    // 只属于 PageManager 的前置判别。
+    const c = pageCoverage({ treeChars: 10, mainChars: 20 });
+    expect(c.unmeasurable).toBeUndefined();
+    expect(c.percent).toBe(50);
+    expect(pageCoverage({ treeChars: 60, mainChars: 4, canvases: 1 }).unmeasurable).toBe('canvas');
+    // canvas 仍是计算器里唯一的 unmeasurable 原因；hint 固定，不夹页面文本。
+    expect(pageCoverage({ treeChars: 60, mainChars: 4, canvases: 1 }).hint).toContain('canvas');
+  });
+
+  it('DC-21: 完整数值输入下 ratio/percent 语义不变（null 仅属于量不了的情况）', () => {
+    const ok = pageCoverage({ treeChars: 30, mainChars: 30, frameChars: 0, sameOriginChars: 0, shadowChars: 0, canvases: 0 });
+    expect(ok.percent).toBe(100);
+    expect(ok.ratio).not.toBeNull();
+    // 全零输入（完整观察到空页面）→ 量不了，ratio/percent=null —— 不是失败，
+    // 也不是"部分覆盖"。
+    const empty = pageCoverage({ treeChars: 0, mainChars: 0, frameChars: 0, sameOriginChars: 0, shadowChars: 0, canvases: 0 });
+    expect(empty.ratio).toBeNull();
+    expect(empty.percent).toBeNull();
   });
 });

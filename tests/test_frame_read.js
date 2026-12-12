@@ -14,7 +14,7 @@
 //
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { buildFrameReadSource } from '../src/shared/frame_read_source.js';
+import { buildFrameReadSource, classifyFrameDto } from '../src/shared/frame_read_source.js';
 
 // 产出源码必须是合法 JS：它是被 executeJavaScript 直接 eval 的字符串，
 // 语法错会让整个帧读取静默失败（catch 之后 continue）。
@@ -153,9 +153,57 @@ describe('子帧内容读取器 — 没有可点元素的正文', () => {
     expect(real.url).toBe('https://x.test/real');
   });
 
-  it('FR-7: 空的/纯布局的帧返回 null 而不是空壳（合并方据此跳过）', () => {
+  it('FR-7: 空的/纯布局的帧返回 tagged empty（不再是裸 null）—— 脚本确实跑了并正面确认"没有内容"', () => {
     const out = run('<div><div><span></span></div></div>');
-    expect(out).toBe(null);
+    expect(out.outcome).toBe('empty');
+    expect(out.nodes).toEqual([]);
+    expect(out.stats.text_chars).toBe(0);
+  });
+
+  it('FR-7b: 没有 document.body 时返回 collector_error/no_document_body（不再是 null）', () => {
+    const src = buildFrameReadSource('axf-1-');
+    const fn = new Function('document', 'location', 'return ' + src);
+    const out = fn(null, { href: 'https://x.test/' });
+    expect(out).toEqual({
+      outcome: 'collector_error',
+      reason_code: 'collector_error',
+      sub_reason: 'no_document_body',
+    });
+  });
+
+  it('FR-7c: querySelectorAll 抛错时返回 collector_error/selector_error', () => {
+    const src = buildFrameReadSource('axf-1-');
+    const fakeDoc = {
+      body: {},
+      querySelectorAll: () => { throw new Error('selector boom'); },
+    };
+    const fn = new Function('document', 'location', 'return ' + src);
+    const out = fn(fakeDoc, { href: 'https://x.test/' });
+    expect(out).toEqual({
+      outcome: 'collector_error',
+      reason_code: 'collector_error',
+      sub_reason: 'selector_error',
+    });
+  });
+
+  it('FR-10: 有候选但全部不可见（零尺寸）且正文 0 字 -> tagged empty（不能落成会被判 malformed 的 ok）', () => {
+    // 开头的空判定只看候选存在与否；这里候选存在（button 在采集选择器里），
+    // 但全部零尺寸被过滤、body 也没有可见文字 —— 可见性过滤完成后的正面结论
+    // 必须是 tagged empty，而不是 ok + nodes=[] + text_chars=0。
+    document.body.innerHTML = '<div style="display:none"><button>隐藏按钮</button></div>';
+    const src = buildFrameReadSource('axf-5-');
+    for (const el of document.querySelectorAll('*')) {
+      el.getBoundingClientRect = () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 });
+    }
+    // display:none 的内容在真实浏览器里 innerText 为空 —— jsdom 不算布局，显式模拟。
+    Object.defineProperty(document.body, 'innerText', { configurable: true, get: () => '' });
+    const fn = new Function('document', 'location', 'return ' + src);
+    const out = fn(document, { href: 'https://x.test/' });
+    expect(out.outcome).toBe('empty');
+    expect(out.nodes).toEqual([]);
+    expect(out.stats.text_chars).toBe(0);
+    // 与分类器闭环：这个 DTO 必须被判成 empty，而不是 malformed
+    expect(classifyFrameDto(out)).toEqual({ status: 'empty' });
   });
 
   it('FR-8: 零尺寸元素不算（隐藏内容不进树）', () => {
@@ -190,5 +238,101 @@ describe('子帧内容读取器 — 表单控件不能被这次改动弄丢', ()
     expect(byLabel('请输入标题').editor_type).toBe('textarea');
     expect(byLabel('学期').role).toBe('select');
     expect(out.nodes.find((n) => n.role === 'button').label).toBe('提交');
+  });
+});
+
+// ============================================================================
+// ER-007 — classifyFrameDto：页侧采集 DTO 的分类矩阵（冻结映射，没有"或"）
+//   null/undefined -> null_result；非对象/未打标/未知标签/形状坏 -> malformed_result
+//   ok+nodes -> read/nodes；ok+0节点+正字数 -> read/text_only；
+//   ok+0节点+0字 -> malformed（该发 tagged empty）；
+//   tagged empty（nodes=[] 且 text_chars=0）-> empty；带节点/字的 empty -> malformed；
+//   collector_error（形状完整）-> failed + sub_reason；形状坏 -> malformed
+// ============================================================================
+describe('ER-007 classifyFrameDto — DTO 分类矩阵', () => {
+  const okNodes = { outcome: 'ok', url: 'https://x.test/', title: '', nodes: [{ id: 'axf-1-0' }], stats: { text_chars: 100 } };
+
+  it('CF-1: ok + 有节点 -> read / representation=nodes（与 text_chars 取值无关）', () => {
+    expect(classifyFrameDto(okNodes)).toEqual({ status: 'read', representation: 'nodes' });
+    // 节点在时 text_chars=0 也合法
+    expect(classifyFrameDto({ ...okNodes, stats: { text_chars: 0 } }))
+      .toEqual({ status: 'read', representation: 'nodes' });
+  });
+
+  it('CF-2: ok + 0节点 + 正字数 -> read / text_only', () => {
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: 500 } }))
+      .toEqual({ status: 'read', representation: 'text_only' });
+  });
+
+  it('CF-3: ok + 0节点 + 0字 -> malformed（这种必须发 tagged empty）', () => {
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: 0 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+  });
+
+  it('CF-4: tagged empty 合法形状 -> empty', () => {
+    expect(classifyFrameDto({ outcome: 'empty', nodes: [], stats: { text_chars: 0 } }))
+      .toEqual({ status: 'empty' });
+  });
+
+  it('CF-5: tagged empty 带节点或带字 -> malformed（自相矛盾的 DTO）', () => {
+    expect(classifyFrameDto({ outcome: 'empty', nodes: [{ id: 'x' }], stats: { text_chars: 0 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'empty', nodes: [], stats: { text_chars: 42 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    // stats 缺失（text_chars 非 0）也算形状坏
+    expect(classifyFrameDto({ outcome: 'empty', nodes: [] }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+  });
+
+  it('CF-6: collector_error 两个 sub_reason 精确落账；形状坏 -> malformed', () => {
+    expect(classifyFrameDto({ outcome: 'collector_error', reason_code: 'collector_error', sub_reason: 'no_document_body' }))
+      .toEqual({ status: 'failed', reason_code: 'collector_error', sub_reason: 'no_document_body' });
+    expect(classifyFrameDto({ outcome: 'collector_error', reason_code: 'collector_error', sub_reason: 'selector_error' }))
+      .toEqual({ status: 'failed', reason_code: 'collector_error', sub_reason: 'selector_error' });
+    expect(classifyFrameDto({ outcome: 'collector_error', reason_code: 'collector_error', sub_reason: 'whatever' }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'collector_error', sub_reason: 'no_document_body' }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+  });
+
+  it('CF-7: 裸 null / undefined -> invalid_result / null_result（精确，不用"或"映射）', () => {
+    expect(classifyFrameDto(null)).toEqual({ status: 'invalid_result', reason_code: 'null_result' });
+    expect(classifyFrameDto(undefined)).toEqual({ status: 'invalid_result', reason_code: 'null_result' });
+  });
+
+  it('CF-8: 非对象 / 未打标 / 未知标签 / 数组 -> malformed_result', () => {
+    expect(classifyFrameDto('ok')).toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto(42)).toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto(true)).toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    // untagged：形状像 DTO 但没有 outcome 标签
+    expect(classifyFrameDto({ nodes: [], stats: { text_chars: 0 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    // 数组没有 outcome 标签
+    expect(classifyFrameDto([])).toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'whatever', nodes: [] }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+  });
+
+  it('CF-9: ok 的 nodes / text_chars 形状坏 -> malformed（缺失/非数组/负数/非有限/非整数/超安全整数）', () => {
+    expect(classifyFrameDto({ outcome: 'ok' })).toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: 'no', stats: { text_chars: 1 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [] }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: {} }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: -1 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: 1.5 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: NaN } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: Infinity } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: { text_chars: Number.MAX_SAFE_INTEGER + 1 } }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
+    // stats 不是对象
+    expect(classifyFrameDto({ outcome: 'ok', nodes: [], stats: 'x' }))
+      .toEqual({ status: 'invalid_result', reason_code: 'malformed_result' });
   });
 });

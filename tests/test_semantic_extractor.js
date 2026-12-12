@@ -355,6 +355,70 @@ describe('同源 iframe 的内容必须进语义树', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 读不到内容的跨域 iframe 只能在树里出现一次（ER-011）
+//
+// 一个真实的跨域 iframe 曾经在默认语义树里出现两次：process() 先发一个 iframe-*
+// 的 opaque 占位，文末的 document-wide fallback 又无条件补一个 iframe-empty-*
+// 空壳（它只用 seenOpaque 挡住了 summary 的重复，没挡树节点）。结果树里两个 src
+// 相同的节点、context.cross_process_frames 却只有一条 —— 调用方会以为有两块
+// 读不到的内容。去重权威就是 process() 用的同一个 seenOpaque（元素身份集合）。
+// ---------------------------------------------------------------------------
+describe('读不到内容的跨域 iframe 只能出现一次', () => {
+  const CROSS_SRC = 'https://cross-origin.example/widget';
+  // jsdom 没有真正的跨进程边界，直接把 contentDocument 换成一读就抛 SecurityError
+  // 的 getter，复刻真实浏览器里"同源通路读不到内容"的失败方式 —— process() 与
+  // fallback 各自的 try/catch 走的都是这一条（contentDocument 先抛，contentWindow 不再读）。
+  const throwingContentDocument = () => ({
+    configurable: true,
+    get() { throw new DOMException('Blocked a frame with origin "null"', 'SecurityError'); }
+  });
+
+  const build = () => {
+    document.documentElement.innerHTML =
+      '<body><button id="topbtn">TOP</button><iframe id="xfr" src="' + CROSS_SRC + '"></iframe></body>';
+    const ifr = document.getElementById('xfr');
+    Object.defineProperty(ifr, 'contentDocument', throwingContentDocument());
+    return extractTree();
+  };
+
+  it('IFRAME-006: 同一个跨域 iframe 在树里只有一个 opaque 占位', () => {
+    const placeholders = flattenTree(build()).filter((n) => n.src === CROSS_SRC);
+    expect(placeholders.length).toBe(1);
+    expect(placeholders[0].opaque).toBe(true);
+    expect(placeholders[0].role).toBe('iframe_body');
+  });
+
+  it('IFRAME-007: cross_process_iframes 与树节点一一对应（各一条）', () => {
+    const tree = build();
+    const summary = (tree.cross_process_iframes || []).filter((f) => f.src === CROSS_SRC);
+    const placeholders = flattenTree(tree).filter((n) => n.src === CROSS_SRC);
+    expect(summary.length).toBe(1);
+    expect(placeholders.length).toBe(summary.length);
+  });
+
+  it('IFRAME-008: 兜底仍能补上 process() 漏掉的 iframe（去重不误伤漏网帧）', () => {
+    // iframe 挂在 documentElement 下、不在 body 子树里：process(document.body) 碰不到
+    // 它，只有文末的 document-wide fallback 会发现它。这条通路必须继续产出占位 +
+    // summary —— 去重闸门只挡"process() 已经表示过"的 iframe。
+    const missedSrc = 'https://cross-origin.example/missed';
+    document.documentElement.innerHTML = '<body><button id="topbtn">TOP</button></body>';
+    const ifr = document.createElement('iframe');
+    ifr.id = 'missed';
+    ifr.setAttribute('src', missedSrc);
+    document.documentElement.appendChild(ifr);
+    Object.defineProperty(ifr, 'contentDocument', throwingContentDocument());
+
+    const tree = extractTree();
+    ifr.remove(); // 只活到这次抽取为止，别把 documentElement 级的残留带进后面的用例
+    const placeholders = flattenTree(tree).filter((n) => n.src === missedSrc);
+    expect(placeholders.length).toBe(1);
+    expect(placeholders[0].opaque).toBe(true);
+    const summary = (tree.cross_process_iframes || []).filter((f) => f.src === missedSrc);
+    expect(summary.length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 属性写入纪律 —— 读取不得打扰页面
 //
 // 实测（tools/_oneoff/mutation_microtest.cjs，真实 Chromium）：setAttribute 设成
@@ -695,5 +759,72 @@ describe('表单字段的可访问名（fill 按名字定位的前提）', () =>
       '<label for="p-t">按钮文字</label><input id="p-t" type="text" aria-label="真正的字段名">';
     const box = flattenTree(extractTree()).find((n) => n.role === 'textbox');
     expect(box.label).toBe('真正的字段名');
+  });
+});
+
+describe('screen-reader-only semantic text', () => {
+  function findScreenReaderNode(tree, needle) {
+    return flattenTree(tree).find((node) => (node.states || []).includes('screen_reader_only')
+      && String(node.label || '').includes(needle));
+  }
+
+  it('SRO-01: bare offscreen absolute span enters the DOM tree as non-visible text', () => {
+    document.body.innerHTML = '<p>可见的一句。</p><span id="sro-bare" style="position:absolute;left:-9999px">SROMARK 屏幕阅读器专用文本</span>';
+    const tree = extractTree();
+    const node = findScreenReaderNode(tree, 'SROMARK');
+    expect(node).toBeDefined();
+    expect(node.states).toContain('screen_reader_only');
+    expect(node.states || []).not.toContain('visible');
+    expect(node.actions || []).toEqual([]);
+  });
+
+  it('SRO-02: Bootstrap sr-only class token is included', () => {
+    document.body.innerHTML = '<span class="sr-only" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0">BOOTSTRAP SRO TEXT</span>';
+    const node = findScreenReaderNode(extractTree(), 'BOOTSTRAP SRO TEXT');
+    expect(node).toBeDefined();
+    expect(node.states).toContain('screen_reader_only');
+  });
+
+  it('SRO-03: visually-hidden class token is included', () => {
+    document.body.innerHTML = '<span class="visually-hidden">VISUALLY HIDDEN TEXT</span>';
+    const node = findScreenReaderNode(extractTree(), 'VISUALLY HIDDEN TEXT');
+    expect(node).toBeDefined();
+    expect(node.states).toContain('screen_reader_only');
+  });
+
+  it('SRO-04: aria-hidden=true overrides sr-only class and remains excluded', () => {
+    document.body.innerHTML = '<span class="sr-only" aria-hidden="true">ARIAHIDDENMARK must not appear</span>';
+    expect(JSON.stringify(extractTree())).not.toContain('ARIAHIDDENMARK');
+  });
+
+  it('SRO-05a: aria-hidden ancestor excludes a nested sr-only child', () => {
+    document.body.innerHTML = '<div aria-hidden="true"><span class="sr-only">HIDDENPARENTMARK must not appear</span></div>';
+    expect(JSON.stringify(extractTree())).not.toContain('HIDDENPARENTMARK');
+  });
+
+  it('SRO-05b: visibility:hidden ancestor excludes a nested sr-only child', () => {
+    document.body.innerHTML = '<div style="visibility:hidden"><span class="sr-only">VISIBILITYPARENTMARK must not appear</span></div>';
+    expect(JSON.stringify(extractTree())).not.toContain('VISIBILITYPARENTMARK');
+  });
+
+  it('SRO-05: display:none overrides sr-only class and remains excluded', () => {
+    document.body.innerHTML = '<span class="sr-only" style="display:none">DISPLAYHIDDENMARK must not appear</span>';
+    expect(JSON.stringify(extractTree())).not.toContain('DISPLAYHIDDENMARK');
+  });
+
+  it('SRO-06: interactive sr-only link retains its link role/actions', () => {
+    document.body.innerHTML = '<a class="sr-only" href="/skip">SKIP LINK TEXT</a>';
+    const node = findScreenReaderNode(extractTree(), 'SKIP LINK TEXT');
+    expect(node).toBeDefined();
+    expect(node.role).toBe('link');
+    expect(node.actions).toContain('click');
+    expect(node.states).toContain('screen_reader_only');
+  });
+
+  it('SRO-07: screen-reader text is represented once, not duplicated by layout ancestors', () => {
+    document.body.innerHTML = '<div id="layout"><span class="sr-only">UNIQUE SRO CONTENT</span></div>';
+    const tree = extractTree();
+    const matches = flattenTree(tree).filter((node) => String(node.label || '').includes('UNIQUE SRO CONTENT'));
+    expect(matches).toHaveLength(1);
   });
 });

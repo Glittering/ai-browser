@@ -389,8 +389,12 @@ async function main() {
       wBtnLabel.satisfied === true, JSON.stringify(wBtnLabel));
 
     const wModal = (await b.call("ui.wait", { condition: "modal_appeared", timeout_ms: 5000, tab })).result || {};
-    check("AU-E3 wait{modal_appeared} 对已有 dialog 的页面立即满足",
-      wModal.satisfied === true, JSON.stringify(wModal));
+    check("AU-E3 wait{modal_appeared} 对已有 dialog 的页面立即满足（ER-008：DOM-only + 完整观察语义）",
+      wModal.satisfied === true
+        && wModal.observation_status === "complete"
+        && typeof wModal.read_errors === "number"
+        && wModal.read_errors >= 0,
+      JSON.stringify(wModal));
 
     const wUrl = (await b.call("ui.wait", {
       condition: "url_contains", text: "/audit", timeout_ms: 5000, tab,

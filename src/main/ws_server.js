@@ -1317,6 +1317,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 最后一次"这一轮没读成"的原因。仅仅不满足**不是**错误，但读失败
             // 必须如实报出来 —— 否则调用方分不清"条件没出现"和"我一直在读空"。
             let lastError = null;
+            // ER-008：modal_appeared 是 **DOM-only** 的等待条件，且读失败不许被
+            // 当成阴性观察。成功观察（DOM 上下文来源 complete）与读失败分开
+            // 计数：一次 complete 观察里看到弹窗 → satisfied:true；从未有过
+            // complete 观察 → satisfied:null + observation_status:'unavailable'，
+            // last_error 是封闭理由码（绝不回异常原文）；有过 complete 观察但没
+            // 见到弹窗 → satisfied:false + observation_status:'complete'。
+            let completeObservations = 0;
+            let readErrors = 0;
+            const isModalWait = params.condition === 'modal_appeared';
             // 只有两种情况需要建树。text/url 用一条 evaluate 就能答，
             // 此前每一轮都先抽整棵树再丢弃 —— 在真实站点上一轮几十毫秒到几百毫秒，
             // 等于把 wait 的响应时间拖成读树的时间（且 5 次/秒）。
@@ -1332,13 +1341,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 // "内部错误"的合理反应是**重试导航**，把已经成功的导航重做一遍。
                 let tree = null;
                 let ctx = null;
+                let pollErr = null;
                 if (needsTree) {
                   try {
                     const result = await pageManager.getTree(false, tabId);
                     tree = result?.tree;
                     ctx = result?.context;
                   } catch (e) {
-                    lastError = String((e && e.message) || e);
+                    pollErr = e;
+                    if (!isModalWait) lastError = String((e && e.message) || e);
                   }
                 }
 
@@ -1349,8 +1360,24 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                     satisfied = true; break;
                   }
                 }
-                if (params.condition === 'modal_appeared') {
-                  if (ctx?.modals && ctx.modals.length > 0) { satisfied = true; break; }
+                if (isModalWait) {
+                  // 有效观察只认 DOM 来源 complete（兼容期认旧 read_ok===true 投影）。
+                  // AX 证据不进来 —— modal_appeared 的语义是"DOM 弹窗候选存在"。
+                  const src = ctx && ctx.sources && ctx.sources.dom_context;
+                  const complete = src
+                    ? src.status === 'complete'
+                    : !!(ctx && ctx.read_ok === true);
+                  if (complete) {
+                    completeObservations++;
+                    if (ctx.modals && ctx.modals.length > 0) { satisfied = true; break; }
+                  } else {
+                    // 桥声明失败 / IPC 错误 / 超时都不是"没出现" —— 计入读失败，
+                    // 沿用既有轮询策略让瞬时导航抖动可恢复。
+                    readErrors++;
+                    lastError = (src && src.reason_code)
+                      || (pollErr && pollErr.reason_code)
+                      || 'ipc_error';
+                  }
                 }
                 if (params.condition === 'text_contains' && params.text) {
                   try {
@@ -1374,6 +1401,21 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             };
 
             await poll();
+            if (isModalWait) {
+              const unavailable = completeObservations === 0;
+              send({
+                jsonrpc: '2.0', id,
+                result: {
+                  satisfied: unavailable ? null : satisfied,
+                  observation_status: unavailable ? 'unavailable' : 'complete',
+                  elapsed_ms: Date.now() - startTime,
+                  attempts,
+                  read_errors: readErrors,
+                  ...(lastError && (unavailable || readErrors > 0) ? { last_error: lastError } : {}),
+                },
+              });
+              break;
+            }
             send({
               jsonrpc: '2.0', id,
               result: {

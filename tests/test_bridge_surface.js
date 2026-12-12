@@ -118,3 +118,131 @@ describe('preload 暴露面白名单', () => {
     expect(site.exposed.__ai_browser__, '站点页面不该被贴我们的标记').toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// ER-008 — 采集器独立失败边界 + 内部 read_observation DTO + 固定兜底 label
+//
+// DOM 桥的传输契约：extractTree / extractPageContext 是两个独立失败单元；
+// 任一失败都不许拖垮另一路成功的结果；公开载荷里不许出现异常原文 /
+// read_ok / read_error（那是 PageManager 的投影职责）；DTO 只在 IPC 内部走。
+// ---------------------------------------------------------------------------
+describe('ER-008 桥采集边界与 read_observation DTO', () => {
+  /** 定制 extractTree / extractPageContext 两个 stub 后加载桥。 */
+  function loadWithCollectors(extractTree, extractPageContext) {
+    const code = readFileSync(BRIDGE, 'utf8');
+    const sends = [];
+    const listeners = [];
+    const ipcRenderer = {
+      send(channel, payload) { sends.push({ channel, payload }); },
+      invoke: async () => ({ found: false }),
+      on(channel, fn) { listeners.push({ channel, fn }); },
+    };
+    const stubs = {
+      electron: { contextBridge: { exposeInMainWorld: () => {} }, ipcRenderer },
+      './extractor.cjs': { extractTree, extractPageContext },
+      './actions.cjs': { executeAction: () => ({}) },
+      './watcher.cjs': { startTracking: () => {} },
+      '../shared/browser_identity.cjs': identityUtil,
+    };
+    const sandbox = {
+      require: (id) => {
+        if (id in stubs) return stubs[id];
+        throw new Error('unexpected require: ' + id);
+      },
+      document: { readyState: 'loading', addEventListener() {} },
+      URL: (0, URL),
+      process: { env: {} },
+      window: { addEventListener() {}, location: { href: 'file:///app/src/renderer/download.html' } },
+      setTimeout: () => 0,
+      console: { error() {}, log() {} },
+      module: { exports: {} },
+      exports: {},
+    };
+    vm.runInNewContext(code, sandbox, { filename: BRIDGE });
+    return { sends, listeners };
+  }
+
+  const realTree = { id: 'root', role: 'generic', label: '主文档', children: [] };
+  const realCtx = { modals: [], forms: [], session: {}, auth_wall: null, stats: {} };
+
+  it('ER8-B1 双采集器成功：回执带 complete/complete DTO，无 read_ok/read_error', () => {
+    const { sends, listeners } = loadWithCollectors(() => realTree, () => realCtx);
+    listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 1 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.tree).toEqual(realTree);
+    expect(s.payload.context).toEqual(realCtx);
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'complete', reason_code: null });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'complete', reason_code: null });
+    expect('read_ok' in s.payload.context).toBe(false);
+    expect('read_error' in s.payload.context).toBe(false);
+  });
+
+  it('ER8-B2 树成功、上下文采集崩：好树原样保留，只有 dom_context 声明失败；异常原文不进载荷', () => {
+    const boom = new Error('extractPageContext: getComputedStyle on detached node');
+    const { sends, listeners } = loadWithCollectors(() => realTree, () => { throw boom; });
+    listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 2 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.tree).toEqual(realTree); // 树没被兜底占位替换
+    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, stats: {} });
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'complete', reason_code: null });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
+    // 异常原文一个字都不进公开载荷（含内部 DTO）
+    expect(JSON.stringify(s.payload)).not.toContain('getComputedStyle');
+  });
+
+  it('ER8-B3 树采集崩、上下文成功：兜底树 label 是固定字面量，tree 声明失败；上下文原样保留', () => {
+    const boom = new Error('extractTree: document.cookie SecurityError');
+    const { sends, listeners } = loadWithCollectors(() => { throw boom; }, () => realCtx);
+    listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 3 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.tree.label).toBe('[error: tree extraction failed]');
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'complete', reason_code: null });
+    expect(s.payload.context).toEqual(realCtx);
+    expect(JSON.stringify(s.payload)).not.toContain('SecurityError');
+  });
+
+  it('ER8-B4 双采集器都崩：两个来源都声明 bridge_read_error，兜底树 label 固定，异常原文全灭', () => {
+    const { sends, listeners } = loadWithCollectors(
+      () => { throw new Error('tree boomSecret'); },
+      () => { throw new Error('ctx boomSecret'); },
+    );
+    listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 4 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
+    expect(s.payload.tree.label).toBe('[error: tree extraction failed]');
+    expect(JSON.stringify(s.payload)).not.toContain('boomSecret');
+  });
+
+  it('ER8-B5 context-only 读法：上下文崩 → 兼容壳 + failed DTO，tree 恒为 not_requested', () => {
+    const { sends, listeners } = loadWithCollectors(() => realTree, () => { throw new Error('ctx-only boomSecret'); });
+    listeners.find((l) => l.channel === 'ai:context').fn({}, { id: 5 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.tree).toBeNull();
+    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, stats: {} });
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'not_requested', reason_code: null });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
+    expect(JSON.stringify(s.payload)).not.toContain('boomSecret');
+  });
+
+  it('ER8-B6 context-only 读法成功：上下文原样透传，tree not_requested', () => {
+    const { sends, listeners } = loadWithCollectors(() => realTree, () => realCtx);
+    listeners.find((l) => l.channel === 'ai:context').fn({}, { id: 6 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(s.payload.context).toEqual(realCtx);
+    expect(s.payload.__read_observation.tree).toEqual({ status: 'not_requested', reason_code: null });
+    expect(s.payload.__read_observation.dom_context).toEqual({ status: 'complete', reason_code: null });
+  });
+
+  it('ER8-B7 失败壳 modals:[] 是兼容形状，不由桥标注 status —— status 只在 DTO 里', () => {
+    // 设计 §2.4：失败壳允许保留 legacy modals:[]，但 status=failed 只出现在
+    // DTO 上 —— 调用方必须看 DTO，不许把数组当"确认无弹窗"。
+    const { sends, listeners } = loadWithCollectors(() => realTree, () => { throw new Error('x'); });
+    listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 7 });
+    const s = sends.find((x) => x.channel === 'ai:tree');
+    expect(Array.isArray(s.payload.context.modals)).toBe(true);
+    expect('status' in s.payload.context).toBe(false);
+    expect('read_status' in s.payload.context).toBe(false);
+  });
+});

@@ -19,6 +19,11 @@
 import valueContract from '../shared/value_contract.cjs';
 const { truncateNodeValue } = valueContract;
 
+// 纯树变换：合并帧树、Map 键集 diff。唯一 source of truth 在 shared 模块。
+// axExtractor 保留 named + default re-export 作为临时 compatibility facade，
+// 生产 PageManager 已改为直接 import shared。
+import { mergeFrameTrees, diffLite, pruneInteractiveTree } from '../shared/tree_observation_ops.js';
+
 // --- Pure: raw AXNode[] -> contract TreeNode -----------------------------
 // Raw AXNode (CDP Accessibility.AXNode):
 //   { nodeId, ignored, role:{value}, name:{value}, value:{value},
@@ -75,7 +80,7 @@ function actionsFor(role) {
 // booleanOrUndefined；按旧判据整层 states 为空，agg 也连着失效。
 const BOOL_TYPES = { boolean: 1, booleanOrUndefined: 1 };
 
-function statesFor(node) {
+function statesFor(node, ctx) {
   const states = [];
   for (const p of node.properties || []) {
     const v = p.value;
@@ -92,53 +97,39 @@ function statesFor(node) {
   // 把 aria-invalid 折成 `invalid`（字符串：false | true | grammar | spelling）。
   // 这两个信号此前完全不在 states 里，于是"掘金红*必填"和"字段已判错"都只能靠
   // 截图猜 —— 而红色星号在无样式/色盲场景下本来就不是可靠信号。
-  const req = prop(nodeStore, node.nodeId, 'required');
+  const req = prop(ctx.nodeStore, node.nodeId, 'required');
   if (req && req.value === true) states.push('required');
-  const invalid = prop(nodeStore, node.nodeId, 'invalid');
+  const invalid = prop(ctx.nodeStore, node.nodeId, 'invalid');
   if (invalid && typeof invalid.value === 'string' && invalid.value !== 'false') {
     states.push('invalid');
     if (invalid.value !== 'true') states.push('invalid=' + invalid.value); // grammar / spelling
   }
   // raw `editable` stays available to callers that need the primitive signal
-  const editable = nodeStore ? valueOf(prop(nodeStore, node.nodeId, 'editable')) : null;
+  const editable = valueOf(prop(ctx.nodeStore, node.nodeId, 'editable'));
   if (editable) states.push('editable=' + editable);
   return states;
 }
-
-let nodeStore = null; // current normalize pass's node map (see normalizeAxTree)
-// Nodes already emitted in this pass. Needed because we walk *through* ignored
-// wrappers (§buildThroughIgnored); an AX node that a wrapper re-parents must not
-// be emitted twice.
-let seenNodes = null;
-// 本次 pass 收集到的"可编辑节点"清单，pass 结束时汇总成 tree.editors（见
-// summarizeEditors）。为什么要在树根上放索引：一个页面上有多个 editable 时，
-// 树的结构本身**不告诉你哪个是正文**。2026-10-19 知乎实机：顶部搜索框和
-// 正文编辑器都带 editable，按 editable 过滤先抓到搜索框（DOM 顺序在前），
-// 第一次粘贴直接糊进搜索框，靠字数校验才拦住没提交。
-// 面积是这里唯一可靠的区分信号（搜索框 300×36 vs 正文 720×600，差 30 倍），
-// 而它已经在每个节点的 bounds 里 —— 不需要额外读 DOM。
-let editables = null;
 
 // Descendants of an AX node that is `ignored: true`. AX marks presentational
 // wrappers (a `span` in a flex row, `<b>` inside a paragraph) as ignored, but
 // the text under them is real content — dropping the wrapper must not drop the
 // subtree. This is the P2-1 cause: a list row's title lives in such a span, so
 // the row came back as `[button] 编辑` and nothing else.
-function buildThroughIgnored(node, idFor) {
+function buildThroughIgnored(node, idFor, ctx) {
   const out = [];
   for (const cid of node.childIds || []) {
-    const c = nodeStore.get(cid);
-    if (!c || seenNodes.has(c.nodeId)) continue;
-    if (c.ignored) { out.push(...buildThroughIgnored(c, idFor)); continue; }
-    seenNodes.add(c.nodeId);
-    out.push(build(c, idFor));
+    const c = ctx.nodeStore.get(cid);
+    if (!c || ctx.seenNodes.has(c.nodeId)) continue;
+    if (c.ignored) { out.push(...buildThroughIgnored(c, idFor, ctx)); continue; }
+    ctx.seenNodes.add(c.nodeId);
+    out.push(build(c, idFor, ctx));
   }
   return out;
 }
 
-function build(node, idFor) {
+function build(node, idFor, ctx) {
   const rawRole = (node.role && node.role.value) || 'generic';
-  const editable = valueOf(prop(nodeStore, node.nodeId, 'editable'));
+  const editable = valueOf(prop(ctx.nodeStore, node.nodeId, 'editable'));
   const editorType = editorTypeFrom(rawRole, editable);
   const role = (rawRole === 'generic' && editorType === 'richtext') ? 'textbox' : rawRole;
 
@@ -146,7 +137,7 @@ function build(node, idFor) {
     id: idFor(node),
     role,
     label: (node.name && node.name.value) || '',
-    states: statesFor(node),
+    states: statesFor(node, ctx),
     actions: actionsFor(role),
     bounds: {
       x: Math.round((node.bounds && node.bounds.x) || 0),
@@ -158,14 +149,17 @@ function build(node, idFor) {
   if (node.backendDOMNodeId != null) tn.backendDOMNodeId = node.backendDOMNodeId;
   if (editorType) {
     tn.editor_type = editorType;
-    noteEditable(tn, editorType, node);
+    noteEditable(tn, editorType, node, ctx);
   }
 
   if (role === 'textbox' || role === 'combobox' || role === 'listbox' || role === 'searchbox') {
     let v = valueOf(node.value);
+    // 裸标识符调用：保持回调 receiver 语义（严格模式 this === undefined），
+    // 等价于 pre-ER-006 的 readValue(node)；成员调用会把 ctx 暴露为 this。
+    const readValue = ctx.readValue;
     if ((v == null || v === '') && readValue) v = readValue(node);
     // 密码框：AX 用 protected 属性标记。不返回值、长度或取全量提示。
-    const isProtected = valueOf(prop(nodeStore, node.nodeId, 'protected')) === true;
+    const isProtected = valueOf(prop(ctx.nodeStore, node.nodeId, 'protected')) === true;
     if (isProtected) {
       tn.value_sensitive = true;
       tn.value_sensitive_reason = 'password';
@@ -186,19 +180,19 @@ function build(node, idFor) {
 
   const kids = [];
   for (const cid of node.childIds || []) {
-    const c = nodeStore.get(cid);
-    if (!c || seenNodes.has(c.nodeId)) continue;
+    const c = ctx.nodeStore.get(cid);
+    if (!c || ctx.seenNodes.has(c.nodeId)) continue;
     // 被 AX 标为 ignored 的只是包裹层（见 buildThroughIgnored）；它的子节点
     // 才是内容，必须被提升上来而不是连同子树一起丢掉。
-    if (c.ignored) { kids.push(...buildThroughIgnored(c, idFor)); continue; }
+    if (c.ignored) { kids.push(...buildThroughIgnored(c, idFor, ctx)); continue; }
     if (isRedundantInlineBox(c, tn.label)) {
       // 也要登记 seen：剪掉的节点如果还能从别的路径（被提升上来的 ignored
       // 包裹层）走一遍，就会重新出现在树里，剪枝变成随机的。
-      seenNodes.add(c.nodeId);
+      ctx.seenNodes.add(c.nodeId);
       continue;
     }
-    seenNodes.add(c.nodeId);
-    kids.push(build(c, idFor));
+    ctx.seenNodes.add(c.nodeId);
+    kids.push(build(c, idFor, ctx));
   }
   if (kids.length) tn.children = kids;
   return tn;
@@ -218,19 +212,19 @@ const EDITABLE_MIN_AREA = 800;
 // 也不要指错。
 const PRIMARY_MIN_AREA = 20000;
 
-function noteEditable(tn, editorType, node) {
-  if (!editables) return;
+function noteEditable(tn, editorType, node, ctx) {
+  if (!ctx.editables) return;
   const b = tn.bounds || {};
   const w = Number(b.width) || 0;
   const h = Number(b.height) || 0;
   const area = w * h;
   if (area < EDITABLE_MIN_AREA) return;
-  const ph = String(valueOf(prop(nodeStore, node.nodeId, 'placeholder')) || '');
+  const ph = String(valueOf(prop(ctx.nodeStore, node.nodeId, 'placeholder')) || '');
   const label = String(tn.label || '');
   const searchlike = tn.role === 'searchbox'
     || SEARCH_LIKE.test(ph)
     || SEARCH_LIKE.test(label);
-  editables.push({
+  ctx.editables.push({
     ref: tn.id,
     role: tn.role,
     editor_type: editorType,
@@ -299,8 +293,6 @@ function isRedundantInlineBox(rawChild, parentLabel) {
   if (!text) return !!parentLabel;
   return !!parentLabel && parentLabel.indexOf(text) >= 0;
 }
-
-let readValue = null; // opts.readValue — per-node DOM read hook for textbox values
 
 // 容器角色：这些角色的 AX name 在 Chromium 里是**从子树内容算出来的**（name from
 // contents），所以一个 listitem / generic 的 label 可能是一整段预览文字的拼接。
@@ -386,30 +378,46 @@ export function normalizeAxTree(rawNodes, opts = {}) {
   // and its children became unreachable.
   const all = (rawNodes || []).filter(Boolean);
   const live = all.filter((n) => !n.ignored);
-  nodeStore = new Map(all.map((n) => [n.nodeId, n]));
-  seenNodes = new Set();
-  readValue = opts.readValue || null;
-  editables = [];
+  // ER-006：scratch 状态全部改为 per-invocation context。旧实现放在模块作用域，
+  // caller 的 idFor / readValue 回调里同步嵌套调用 normalizeAxTree / modalsFromAx
+  // 会覆写外层状态并在返回时清空为 null，外层 pass 随即崩掉
+  // （tasks/ER-006-DESIGN.md §3）。context 不导出、不缓存，随本次调用的作用域
+  // 回收，因此尾部的复位语句也不再需要。
+  // seenNodes：本次已输出的节点。遍历要穿过 ignored 包裹层（§buildThroughIgnored），
+  // 被包裹层重新挂载的 AX 节点不许输出两次。
+  // editables：本次 pass 收集到的"可编辑节点"清单，pass 结束时汇总成
+  // tree.editors（见 summarizeEditors）。为什么要在树根上放索引：一个页面上有
+  // 多个 editable 时，树的结构本身**不告诉你哪个是正文**。2026-10-19 知乎实机：
+  // 顶部搜索框和正文编辑器都带 editable，按 editable 过滤先抓到搜索框（DOM
+  // 顺序在前），第一次粘贴直接糊进搜索框，靠字数校验才拦住没提交。
+  // 面积是这里唯一可靠的区分信号（搜索框 300×36 vs 正文 720×600，差 30 倍），
+  // 而它已经在每个节点的 bounds 里 —— 不需要额外读 DOM。
+  const context = {
+    nodeStore: new Map(all.map((n) => [n.nodeId, n])),
+    seenNodes: new Set(),
+    editables: [],
+    readValue: opts.readValue || null,
+  };
   const idFor = opts.idFor || ((n) => 'ax-' + n.nodeId);
 
   // Parent map over ALL nodes, so "is this a root?" accounts for ignored
   // ancestors: a live node under an ignored wrapper is not a root.
   const parentOf = new Map();
   for (const n of all) for (const c of n.childIds || []) if (c != null && !parentOf.has(c)) parentOf.set(c, n.nodeId);
-  const hasLiveAncestor = (n) => {
+  const hasLiveAncestor = (n, ctx) => {
     let p = parentOf.get(n.nodeId); let guard = 0;
     while (p != null && guard++ < 64) {
-      const pn = nodeStore.get(p);
+      const pn = ctx.nodeStore.get(p);
       if (!pn) return false;
       if (!pn.ignored) return true;
       p = parentOf.get(p);
     }
     return false;
   };
-  const roots = live.filter((n) => !hasLiveAncestor(n));
+  const roots = live.filter((n) => !hasLiveAncestor(n, context));
 
-  for (const r of roots) seenNodes.add(r.nodeId);
-  const built = roots.map((n) => build(n, idFor));
+  for (const r of roots) context.seenNodes.add(r.nodeId);
+  const built = roots.map((n) => build(n, idFor, context));
   const tree = built.length === 1
     ? built[0]
     : { id: 'root', role: 'generic', label: '', states: ['visible'], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 }, children: built };
@@ -417,76 +425,17 @@ export function normalizeAxTree(rawNodes, opts = {}) {
   tree._debug = { layer: 'ax', version: VERSION_TAG };
   // 有歧义时才给索引（见 summarizeEditors）。挂在树根而不是散在各节点上：
   // 调用方读一次根就能挑好目标，不用把整棵树扫一遍再自己比面积。
-  const editors = summarizeEditors(editables);
+  const editors = summarizeEditors(context.editables);
   if (editors) tree.editors = editors;
-  editables = null;
-  nodeStore = null;
-  seenNodes = null;
-  readValue = null;
   return tree;
 }
 
 // C: PURE MERGE. Splices out-of-process sub-frame trees into the main AX tree.
-// Input `mainTree` is the top-frame normalized tree; each `frame` is
-// { key, label, tree } where `tree` is that child frame's normalized tree
-// (ids already prefixed by the caller's idFor so they cannot collide with the
-// main frame's `ax-{backendDOMNodeId}`). Sub-frame editable/interactive nodes
-// are lifted under a single role=Iframe gate so the caller's tree walker sees
-// them without needing to know about frame topology. Pure — no predicate on
-// mainTree.shape; a single-root main tree is wrapped into a container.
-export function mergeFrameTrees(mainTree, frames = []) {
-  if (!mainTree) return mainTree;
-  const usable = (frames || []).filter((f) => f && f.tree);
-  if (!usable.length) return mainTree;
-
-  // Lift interactive/editable subtrees AND text blocks out of each frame tree
-  // (frame roots are usually generic wrappers; keep their leaves, drop pure layout).
-  //
-  // 为什么内容块也要留：这个函数原来只留 `actions.length > 0` 的节点，也就是
-  // 只有"能点的东西"算数。于是跨进程 frame 里的标题/列表/表格单元——也就是
-  // agent 真正要**读懂**的东西——即使被读出来也会在这里被丢第二次（第一次是
-  // 采集端的选择器）。某教学平台的章节列表就是这么整片消失的。
-  const CONTENT_ROLES = new Set(['text', 'heading', 'listitem', 'cell', 'paragraph', 'term', 'note']);
-  const lift = (tv) => {
-    const out = [];
-    (function w(t, depth) {
-      if (!t) return;
-      // Keep any actionable/editable node or text block (skip generic layout
-      // wrappers), regardless of depth — so a single-leaf root is kept.
-      const keep = t.role !== 'generic'
-        && ((t.actions || []).length > 0 || CONTENT_ROLES.has(t.role));
-      if (keep) { out.push(t); return; }
-      for (const c of t.children || []) w(c, depth + 1);
-    })(tv, 0);
-    return out;
-  };
-  const gates = usable.map((f) => ({
-    id: f.key,
-    role: 'Iframe',
-    label: f.label || '子框架',
-    states: ['visible'],
-    actions: [],
-    // 绝对地址：树里出现的 iframe 应该能直接喂给 ui.new_tab / ui.navigate。
-    // 相对 src 做不到这一点，等于让调用方自己去拼 base。
-    ...(f.src ? { src: f.src } : {}),
-    bounds: { x: 0, y: 0, width: 0, height: 0 },
-    children: lift(f.tree),
-  }));
-
-  if (mainTree.children && mainTree.children.length) {
-    return { ...mainTree, children: [...mainTree.children, ...gates] };
-  }
-  // mainTree is a leaf root → promote to a container so gates can attach.
-  return {
-    id: 'root',
-    role: 'generic',
-    label: '',
-    states: ['visible'],
-    actions: [],
-    bounds: { x: 0, y: 0, width: 0, height: 0 },
-    children: [mainTree, ...gates],
-  };
-}
+// mergeFrameTrees — compatibility re-export.
+// 唯一 source of truth: src/shared/tree_observation_ops.js#mergeFrameTrees
+// 生产 PageManager 已改为直接 import shared；此 named export + 下列 default
+// export 对象中的同名属性一起保留，确保所有 legacy import 路径拿到同一引用。
+export { mergeFrameTrees };
 
 // AX role=dialog|alertdialog that is visible, plus its descendant buttons — the
 // AX-native replacement for the class-keyword modal table (extractor's modalSelectors).
@@ -495,15 +444,28 @@ export function modalsFromAx(rawNodes) {
   const live = all.filter((n) => !n.ignored);
   // 与 normalizeAxTree 同一条规则：ignored 只是包裹层，遍历要穿过去（否则
   // ignored span 里的按钮永远数不到）。
-  nodeStore = new Map(all.map((n) => [n.nodeId, n]));
+  // ER-006：modalsFromAx 是独立的导出同步操作，自带 function-local 索引，
+  // 不再共享（更不清空）normalizer 的 per-invocation context。
+  const nodeStore = new Map(all.map((n) => [n.nodeId, n]));
   const dialogs = live.filter((n) => {
     const r = n.role && n.role.value;
     if (r !== 'dialog' && r !== 'alertdialog') return false;
-    const b = n.bounds || {};
-    return (b.width && b.height) || valueOf(prop(nodeStore, n.nodeId, 'visible'));
+    // 可见判据（ER-008-CORRECTION-01 P1-1）：真实 Chromium 的 getFullAXTree
+    // **只输出已渲染节点** —— display:none 的子树整体缺席、visibility:hidden /
+    // aria-hidden 标 ignored=true；live 节点还可能完全不带 bounds、不发
+    // 'visible' 属性、没有可访问名。所以「在 live 列表里」（非 ignored）本身
+    // 就是 Chromium 的可见证据，bounds/visible/可访问名只是附加信号，不再作为
+    // 保留的必要条件 —— 旧判据 (宽&&高)||named||visible 会把真机上无名的语义
+    // dialog 整条丢掉。ignored/hidden 节点仍被上面的 live 过滤排除，不是无条件
+    // 保留 hidden。
+    return true;
   });
   const out = [];
   for (const d of dialogs) {
+    // ER-008：header 只认这条 AX 节点自己的可访问名 —— 不从后代散文或按钮文案
+    // 猜（那是另一条来源，猜出来的标题比没有更糟）。没有名字就如实给 null。
+    const name = d.name && typeof d.name.value === 'string' ? d.name.value.trim() : '';
+    const header = name ? name.slice(0, 80) : null;
     const buttons = [];
     const walk = (id) => {
       const n = nodeStore.get(id);
@@ -520,9 +482,11 @@ export function modalsFromAx(rawNodes) {
       for (const cid of n.childIds || []) walk(cid);
     };
     walk(d.nodeId);
-    if (buttons.length) out.push({ buttons });
+    // ER-008：可见的语义 dialog 无论有没有带名字的按钮都要保留（旧实现
+    // `if (buttons.length)` 会把"纯提示弹窗"整条丢掉 —— 恰恰是最该让 agent
+    // 看见的那类）。最小形状 {header, buttons}；两者都缺时是 {header:null, buttons:[]}。
+    out.push({ header, buttons });
   }
-  nodeStore = null;
   return out;
 }
 
@@ -563,7 +527,11 @@ async function axRaw(dbg) {
 // from AX alone. No DOM mutation, ids = ax-{backendDOMNodeId} (stable).
 export async function axRead(dbg) {
   const raw = await axRaw(dbg);
-  if (!raw.length) return { tree: null, context: { modals: [] } };
+  // ER-008：空 AX 节点列表是**成功的空观察**，不是失败 —— context 形状与
+  // 正常 AX 包络一致（modals:[] + session:{} + stats:{layer:'ax'}）。
+  // 返回的 tree 仍是 null：没有节点就没有分子，page_coverage 由 PageManager
+  // 据此报 tree_unavailable，而不是把"空页面"伪装成"读失败"。
+  if (!raw.length) return { tree: null, context: { modals: [], session: {}, stats: { layer: 'ax' } } };
   const tree = normalizeAxTree(raw, { idFor: axId, readValue: () => '' });
   const context = { modals: modalsFromAx(raw), session: {}, stats: { layer: 'ax' } };
   return { tree, context };
@@ -640,16 +608,10 @@ export async function attachHrefs(dbg, tree) {
   return tree;
 }
 
-// Prune to the interactive/editable subtree. Keeps the root container as a
-// wrapper plus every node that is actionable/editable (or has actionable
-// descendants); drops layout-only branches. Pure and generic (role/actions
-// based, no site heuristics) — the read-lowering mode for long feeds.
-function isInteractive(tree) { return !!tree.editor_type || (tree.actions && tree.actions.length > 0) || !!tree.url; }
-
-// 行容器（列表项 / 表格行 / 树项）在 prune 后常常只剩一个操作按钮：
-// 标题是被剪掉的纯文本，而**纯文本正是"这是哪一行"的唯一线索**。B站稿件
-// 管理列表因此每行只剩 `[button] 编辑`，无法定位目标条目（P2-1）。
-// 对这类角色，若剪完 label 为空，就把首个文本后代的文字提升成行 label。
+// AX-only row-label policy (ER-005). Shared helper pruneInteractiveTree owns
+// the neutral traversal; this function is the AX resolver hook. Neutral gates
+// (resolver-supplied / retained-children-nonempty / original-label-falsy) live
+// in shared — only the AX-specific role predicate and text lookup live here.
 const ROW_ROLES = { listitem: 1, row: 1, treeitem: 1, cell: 1, gridcell: 1, article: 1 };
 const MAX_ROW_LABEL = 120;
 function firstTextOf(node) {
@@ -662,26 +624,25 @@ function firstTextOf(node) {
   }
   return '';
 }
+// Resolver contract: receives original pre-prune node (not a clone), and must
+// either return a truthy string (shared helper assigns it verbatim, then
+// filterInteractive trims/slices here) or a falsy value (no assignment).
+function resolveAxRowLabel(originalNode) {
+  if (!originalNode || !ROW_ROLES[originalNode.role]) return '';
+  const raw = firstTextOf(originalNode);
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  return trimmed.length > MAX_ROW_LABEL ? trimmed.slice(0, MAX_ROW_LABEL) : trimmed;
+}
 
+// Prune to the interactive/editable subtree. Keeps the root container as a
+// wrapper plus every node that is actionable/editable (or has actionable
+// descendants); drops layout-only branches. The structural traversal lives in
+// shared pruneInteractiveTree — this is a compatibility wrapper that attaches
+// the AX row-label resolver. The named/default export identity is preserved so
+// existing callers see the same function reference it always did.
 export function filterInteractive(tree) {
-  if (!tree) return tree;
-  const keep = (t) => {
-    if (!t) return null;
-    const kids = (t.children || []).map(keep).filter(Boolean);
-    if (kids.length || isInteractive(t)) {
-      if (!kids.length) return t;
-      const node = { ...t, children: kids };
-      if (ROW_ROLES[t.role] && !node.label) {
-        const txt = firstTextOf(t);
-        if (txt) node.label = txt.slice(0, MAX_ROW_LABEL);
-      }
-      return node;
-    }
-    return null;
-  };
-  const out = { ...tree, children: (tree.children || []).map(keep).filter(Boolean) };
-  if (!out.children.length && !isInteractive(out)) return null;
-  return out;
+  return pruneInteractiveTree(tree, resolveAxRowLabel);
 }
 
 // Small memory-safe snapshot of interactive nodes (backendDOMNodeId -> lite),
@@ -703,16 +664,11 @@ export function liteSnapshot(rawNodes) {
   return out;
 }
 
-// Diff two lite snaccapshots by backendDOMNodeId -> { revealed, hidden }. Pure.
-export function diffLite(prevLite, newLite) {
-  const revealed = [], hidden = [];
-  for (const [bid, n] of (newLite || new Map()).entries()) {
-    if (!prevLite || !prevLite.has(bid)) revealed.push(n);
-  }
-  for (const [bid, n] of (prevLite || new Map()).entries()) {
-    if (!newLite || !newLite.has(bid)) hidden.push(n);
-  }
-  return { revealed, hidden };
-}
+// Diff two lite snapshots by backendDOMNodeId -> { revealed, hidden }. Pure.
+// diffLite — compatibility re-export.
+// 唯一 source of truth: src/shared/tree_observation_ops.js#diffLite
+// 生产 PageManager 已改为直接 import shared；此 named export + default
+// export 对象中的同名属性一起保留，确保所有 legacy import 路径拿到同一引用。
+export { diffLite };
 
 export default { normalizeAxTree, markAggregatedLabels, mergeFrameTrees, modalsFromAx, extractFromDebugger, axRead, axRaw, ensureHandles, attachHrefs, filterInteractive, liteSnapshot, diffLite, VERSION_TAG, summarizeEditors };

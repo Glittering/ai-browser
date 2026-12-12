@@ -197,7 +197,7 @@ const FORM_PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <button id="serverErrBtn" type="button">触发服务端错误</button>
 <button id="openDialog" type="button">打开对话框</button>
 
-<div id="publishModal" class="publish-modal">
+<div id="publishModal" class="publish-modal" aria-label="发布弹窗">
   <h3>发布文章</h3>
   <div class="row"><label for="mTitle" id="labMT">标题<span class="req-star">*</span></label>
     <input id="mTitle" required aria-describedby="mErr"></div>
@@ -214,6 +214,21 @@ const FORM_PAGE = `<!doctype html><html><head><meta charset="utf-8">
   <p>确认删除这篇文章？</p>
   <button id="dlgOk" type="button">确认</button>
   <button id="dlgClose" type="button">关闭</button>
+</div>
+
+<button id="showAxDialog" type="button">显示同步弹窗</button>
+<!-- ER-008：无按钮的语义 dialog —— AX 侧必须保留（header 来自可访问名），
+     DOM 侧因为没有可操作后代而不进 modal 候选。两条来源各说各的。 -->
+<div id="axOnlyDialog" role="dialog" aria-label="后台同步" style="display:none;border:1px dashed #999;padding:10px">
+  <p>正在同步数据，请稍候。此弹窗没有任何按钮。</p>
+</div>
+
+<button id="showNamelessDialog" type="button">显示无名对话框</button>
+<!-- ER-008-CORRECTION-01 P1-1：真实 Chromium nameless 语义 dialog —— 无
+     aria-label、无按钮、无字段。AX 侧必须保留为 {header:null,buttons:[]}；
+     隐藏（display:none）时 Chromium 不输出它，不得出现。 -->
+<div id="namelessDialog" role="dialog" style="display:none;border:1px solid #bbb;padding:8px">
+  <p>无名对话框正文（没有可访问名，也没有按钮）</p>
 </div>
 
 <script>
@@ -246,6 +261,12 @@ const FORM_PAGE = `<!doctype html><html><head><meta charset="utf-8">
   });
   document.getElementById('dlgClose').addEventListener('click', function(){
     show(document.getElementById('roleDialog'), false);
+  });
+  document.getElementById('showAxDialog').addEventListener('click', function(){
+    show(document.getElementById('axOnlyDialog'), true);
+  });
+  document.getElementById('showNamelessDialog').addEventListener('click', function(){
+    show(document.getElementById('namelessDialog'), true);
   });
   document.getElementById('mOk').addEventListener('click', function(){
     var t = document.getElementById('mTitle');
@@ -1206,6 +1227,97 @@ guard.track(child);
       const w = await b.call("ui.wait", { tab: fmTab, condition: "text_contains", text: "敏感词", timeout_ms: 4000 });
       return !!(w && w.result && w.result.satisfied === true);
     })(), "wait 结果已含在返回值中");
+
+  // --- ER-008：DOM 与 AX 的 modal 来源是**源特定**的，不合并、不配对 ---
+  const axCtxOf = async (tab) => (await b.call("ui.get_tree", { tab, ax: true }))?.result?.context || null;
+  {
+    // D-24：CSS 弹窗（.publish-modal，无 role=dialog）只存在于 DOM 侧。
+    // DOM 读到它的记录（按钮 确定/取消 + aria-label 权威 header）；AX 弹窗表
+    // 里没有它 —— 两条来源各说各的，任何一侧的"没有"都不该被另一侧污染。
+    const axCtx = await axCtxOf(fmTab);
+    const domHasPublish = ((ctxD2 && ctxD2.modals) || []).some((m) =>
+      (m.buttons || []).some((bt) => String(bt.text).indexOf("确定") >= 0));
+    const axHasPublish = ((axCtx && axCtx.modals) || []).some((m) =>
+      (m.buttons || []).some((bt) => String(bt.text).indexOf("确定") >= 0));
+    check("D-24 DOM/AX modal 来源特定：CSS 弹窗只进 DOM 表、不进 AX 表（不合并）",
+      domHasPublish === true && axHasPublish === false,
+      `dom=${domHasPublish} ax=${axHasPublish} axModals=${JSON.stringify((axCtx && axCtx.modals) || []).slice(0, 200)}`);
+    check("D-24b DOM 弹窗 header 来自权威 DOM 来源（aria-label，不从按钮文案猜）",
+      ((ctxD2 && ctxD2.modals) || []).some((m) => m.header === "发布弹窗"),
+      JSON.stringify(((ctxD2 && ctxD2.modals) || []).map((m) => m.header)));
+
+    // D-25：零按钮的语义 dialog —— AX 必须保留（header 来自可访问名、按钮如实
+    // 为空数组），DOM 侧因没有可操作后代不进候选。干净的新 tab：只开这一个弹窗。
+    const axTab = await openTab("/form");
+    await click(axTab, "showAxDialog");
+    await sleep(800);
+    // 隔离：publish-modal 默认就在文档流里可见 —— 把它收起来，让 axOnlyDialog
+    // 成为这一页**唯一**的弹窗证据（否则 D-26 的 DOM wait 会被它满足）。
+    await ev("(function(){var e=document.getElementById('publishModal');if(e)e.style.display='none';return true;})()", axTab);
+    await sleep(400);
+    const dialogShown = await shown(axTab, "axOnlyDialog");
+    const domCtxAx = await ctxOf(axTab);
+    const axCtxAx = await axCtxOf(axTab);
+    // 诊断：AX 树里到底有没有 dialog 节点（失败时打出来，别让人猜）
+    const axDialogNodes = [];
+    (function w(n) {
+      if (!n || typeof n !== "object") return;
+      const r = String(n.role || "");
+      if (r === "dialog" || r === "alertdialog") axDialogNodes.push({ id: n.id, label: n.label || "", states: n.states || [] });
+      (n.children || []).forEach(w);
+    })(await (async () => { const raw = await b.call("ui.get_tree", { tab: axTab, ax: true }); return (raw && raw.result && raw.result.tree) || null; })());
+    const axRec = ((axCtxAx && axCtxAx.modals) || []).find((m) => m.header === "后台同步");
+    check("D-25 无按钮语义 dialog 在 AX 表中保留：{header:'后台同步', buttons:[]}",
+      dialogShown === true && !!axRec && Array.isArray(axRec.buttons) && axRec.buttons.length === 0,
+      `shown=${dialogShown} axModals=${JSON.stringify((axCtxAx && axCtxAx.modals) || []).slice(0, 300)} axDialogNodes=${JSON.stringify(axDialogNodes).slice(0, 300)}`);
+    check("D-25b 同一弹窗不进 DOM modal 候选（无可操作后代）",
+      !((domCtxAx && domCtxAx.modals) || []).some((m) => m.header === "后台同步"),
+      JSON.stringify(((domCtxAx && domCtxAx.modals) || []).map((m) => m.header)));
+
+    // D-26：AX-only 证据不满足 DOM-only 的 modal_appeared —— 完整 DOM 观察
+    // 确认无 DOM 弹窗候选 → satisfied:false + observation_status:'complete'。
+    // 绝不因为 AX 里有 dialog 就谎报 true。
+    const wAxOnly = (await b.call("ui.wait", {
+      tab: axTab, condition: "modal_appeared", timeout_ms: 1500,
+    })).result || {};
+    check("D-26 AX-only 弹窗证据不满足 DOM-only 的 modal_appeared（完整观察的阴性是 false，不是 unknown）",
+      wAxOnly.satisfied === false && wAxOnly.observation_status === "complete" && typeof wAxOnly.read_errors === "number",
+      JSON.stringify(wAxOnly));
+    await b.call("ui.close_tab", { tab: axTab });
+  }
+
+  // --- ER-008-CORRECTION-01 P1-1：真实 Chromium nameless 语义 dialog ---
+  // 证明路径是真实 Electron 的 Accessibility.getFullAXTree（ax:true 读法），
+  // 不是 JSDOM：display:none 的 role=dialog 不进 AX 弹窗表（Chromium 只输出
+  // 已渲染节点 / 标 ignored），显示后的无名 dialog 必须保留为
+  // {header:null, buttons:[]} —— 旧判据会把它整条丢掉。
+  {
+    const nlTab = await openTab("/form");
+    await sleep(500);
+    // 隔离：收起 publish-modal，让 namelessDialog 的出入成为唯一 AX 弹窗变化
+    await ev("(function(){var e=document.getElementById('publishModal');if(e)e.style.display='none';return true;})()", nlTab);
+    await sleep(300);
+    // 隐藏对照：display:none 的 nameless role=dialog 不进 AX 弹窗表
+    const modalsBefore = ((await axCtxOf(nlTab))?.modals) || [];
+    check("D-27 隐藏的 nameless role=dialog 不进 AX 弹窗表（真实 getFullAXTree 可见性边界）",
+      Array.isArray(modalsBefore) && modalsBefore.length === 0,
+      JSON.stringify(modalsBefore).slice(0, 300));
+    await click(nlTab, "showNamelessDialog");
+    await sleep(800);
+    const shownNL = await shown(nlTab, "namelessDialog");
+    const modalsAfter = ((await axCtxOf(nlTab))?.modals) || [];
+    const nlRec = modalsAfter.find((m) => m.header === null);
+    check("D-28 真实 Chromium nameless 语义 dialog 保留为 {header:null,buttons:[]}",
+      shownNL === true && !!nlRec && Array.isArray(nlRec.buttons) && nlRec.buttons.length === 0,
+      `shown=${shownNL} axModals=${JSON.stringify(modalsAfter).slice(0, 300)}`);
+    // 源特定对照：DOM 弹窗收集器要求可操作后代 —— 无按钮/无字段/无名的
+    // namelessDialog 不进 DOM 候选（指纹：header:null 且 buttons/fields 全空）。
+    const domModals = ((await ctxOf(nlTab))?.modals) || [];
+    check("D-29 无按钮/无字段/无名的 role=dialog 不进 DOM modal 候选（源特定，不合并）",
+      !domModals.some((m) => m.header === null && (m.buttons || []).length === 0 && (m.fields || []).length === 0),
+      JSON.stringify(domModals).slice(0, 300));
+    await b.call("ui.close_tab", { tab: nlTab });
+  }
 
   // =======================================================================
   // E. 选择与标签
