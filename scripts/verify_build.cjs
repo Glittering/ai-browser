@@ -17,8 +17,14 @@
 //      （macOS: *.dmg，Windows: dist/installer/*-Setup.exe）
 //
 // # 用法
-//   node scripts/verify_build.cjs           # 失败退出码 1
-//   node scripts/verify_build.cjs --quiet    # 只输出结论
+//   node scripts/verify_build.cjs                     # 校验当前平台的产物（单平台发版）
+//   node scripts/verify_build.cjs --target=darwin-x64 # 校验指定平台-架构的产物
+//   node scripts/verify_build.cjs --quiet             # 只输出结论
+//
+// 为什么要 --target：发版要在 macOS 上一次打出 darwin-arm64 / darwin-x64 /
+// win32-x64 / linux-x64 四份产物，而每份构建都会重写 dist/。判据不能靠
+// "scan dist 找第一个目录"，必须由发版流程**指名**这次校验的是哪一份 ——
+// 否则校验的是上一次构建留下的东西，闸门等于没有。
 'use strict';
 
 const fs = require('node:fs');
@@ -27,6 +33,7 @@ const crypto = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const quiet = process.argv.includes('--quiet');
+const targetArg = (process.argv.find((a) => a.startsWith('--target=')) || '').slice('--target='.length);
 const pkg = require(path.join(ROOT, 'package.json'));
 
 const c = (s) => `\x1b[${s}m`;
@@ -45,31 +52,29 @@ if (!fs.existsSync(distDir)) {
   process.exit(1);
 }
 const asar = require('@electron/asar');
-const platform = process.platform;
+// 目标平台：默认当前平台+架构，允许 --target=<platform>-<arch> 指名。
+// 平台名沿用 packager 的目录命名（darwin / win32 / linux）。
+const TARGET = targetArg || `${process.platform}-${process.arch}`;
+const parsed = /^(darwin|win32|linux)-(arm64|x64|ia32|armv7l)$/.exec(TARGET);
+if (!parsed) {
+  fail(`--target 无法解析：${TARGET}（形如 darwin-arm64 / win32-x64 / linux-x64）`);
+  process.exit(1);
+}
+const [, platform, arch] = parsed;
 let appPath = null;
 let asarPath = null;
-if (platform === 'darwin') {
-  const appDirName = fs.readdirSync(distDir).find((n) => n.endsWith('-darwin-arm64'));
+{
+  const appDirName = fs.readdirSync(distDir).find((n) => n.endsWith(`-${platform}-${arch}`));
   if (!appDirName) {
-    fail('dist/ 里没有 *-darwin-arm64 目录');
+    fail(`dist/ 里没有 *-${platform}-${arch} 目录`);
     process.exit(1);
   }
-  appPath = path.join(distDir, appDirName, 'AI Browser.app');
-  asarPath = path.join(appPath, 'Contents', 'Resources', 'app.asar');
-} else if (platform === 'win32') {
-  const appDirName = fs.readdirSync(distDir).find((n) => n.endsWith('-win32-x64'));
-  if (!appDirName) {
-    fail('dist/ 里没有 *-win32-x64 目录');
-    process.exit(1);
+  if (platform === 'darwin') {
+    appPath = path.join(distDir, appDirName, 'AI Browser.app');
+    asarPath = path.join(appPath, 'Contents', 'Resources', 'app.asar');
+  } else {
+    asarPath = path.join(distDir, appDirName, 'resources', 'app.asar');
   }
-  asarPath = path.join(distDir, appDirName, 'resources', 'app.asar');
-} else {
-  const appDirName = fs.readdirSync(distDir).find((n) => n.endsWith('-linux-x64'));
-  if (!appDirName) {
-    fail('dist/ 里没有 *-linux-x64 目录');
-    process.exit(1);
-  }
-  asarPath = path.join(distDir, appDirName, 'resources', 'app.asar');
 }
 if (!fs.existsSync(asarPath)) {
   fail(`asar 不存在：${asarPath}`);
@@ -145,25 +150,26 @@ if (!missing.length && !drifted.length) {
 }
 
 // ---- 4. 安装产物存在且版本正确 ---------------------------------------------
-const artifact = platform === 'darwin'
-  ? {
-    name: `AI-Browser-${pkg.version}-arm64.dmg`,
-    full: path.join(distDir, `AI-Browser-${pkg.version}-arm64.dmg`),
-    label: 'dmg',
-  }
+// 每个平台"用户真正会下载的那个文件"不同，逐个核对。名字里带版本号，
+// 所以"存在"本身就证明了版本正确（旧版文件名不会叫新版本号）。
+const artifacts = platform === 'darwin'
+  ? [{ label: 'dmg', rel: `AI-Browser-${pkg.version}-${arch}.dmg` }]
   : platform === 'win32'
-    ? {
-      name: `AI-Browser-${pkg.version}-win32-x64-Setup.exe`,
-      full: path.join(distDir, 'installer', `AI-Browser-${pkg.version}-win32-x64-Setup.exe`),
-      label: '安装器',
-    }
-    : null;
-if (artifact && fs.existsSync(artifact.full)) {
-  const mb = (fs.statSync(artifact.full).size / 1024 / 1024).toFixed(1);
-  ok(`${artifact.label}就绪：${artifact.name}（${mb} MB）`);
-} else if (artifact) {
-  problems.push(`${path.relative(ROOT, artifact.full)} 不存在`);
-  fail(`缺 ${artifact.name}`);
+    ? [
+      { label: '便携 zip', rel: `AI-Browser-${pkg.version}-win32-x64-portable.zip` },
+      { label: '安装器', rel: path.join('installer', `AI-Browser-${pkg.version}-win32-x64-Setup.exe`) },
+    ]
+    : [{ label: 'tar.gz', rel: `AI-Browser-${pkg.version}-linux-x64.tar.gz` }];
+
+for (const a of artifacts) {
+  const full = path.join(distDir, a.rel);
+  if (fs.existsSync(full)) {
+    const mb = (fs.statSync(full).size / 1024 / 1024).toFixed(1);
+    ok(`${a.label}就绪：${path.basename(a.rel)}（${mb} MB）`);
+  } else {
+    problems.push(`${path.relative(ROOT, full)} 不存在`);
+    fail(`缺 ${a.label}：${a.rel}`);
+  }
 }
 
 // ---- 结论 -----------------------------------------------------------------

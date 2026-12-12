@@ -101,6 +101,22 @@ function build(packager) {
     // 与 build_dmg 同一条闸门：asar 里每个依赖声明的入口必须真的在包里。
     // 打包"成功"不等于产物可用 —— 黑名单写宽会把依赖的 dist/ 删掉而构建照绿。
     require('./verify_asar.cjs').assertAsarDeps(out);
+
+    // 除了 NSIS 安装器，再给一份**便携 zip**：
+    //   - 有些用户没有安装权限 / 更喜欢解压即用；
+    //   - 安装器要等 electron-builder 拉 NSIS 二进制，zip 不依赖它 ——
+    //     万一那一步失败，至少还有一个能用的 Windows 产物。
+    // 用 ditto 而不是 zip：ditto 是系统自带，且能显式关掉资源分支与扩展属性
+    // （--norsrc/--noextattr），不会把 ._xxx / __MACOSX 带进 Windows 用户的包。
+    const zipPath = path.join(OUT_DIR, `AI-Browser-${pkg.version}-win32-x64-portable.zip`);
+    const d = require('node:child_process').spawnSync('ditto', [
+      '-c', '-k', '--norsrc', '--noextattr', '--keepParent', out, zipPath,
+    ], { stdio: 'inherit' });
+    if (d.status !== 0) {
+      console.error('[build:win] 便携 zip 打包失败（ditto）');
+      process.exit(1);
+    }
+    console.log(`[build:win] 便携 zip：${zipPath}（${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB）`);
     return paths;
   });
 }

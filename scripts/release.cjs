@@ -20,6 +20,7 @@
 
 const { execFileSync, spawnSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -35,6 +36,22 @@ const notesFile = notesPath && fs.existsSync(notesPath) ? notesPath : null;
 // 全量测试 4 分钟起，发版时默认只跑"会拦住错误发版"的那几个：
 // 版本一致性、导入完整性、schema 预算。其余靠 CI / 平时。
 const fullTests = args.includes('--full-test');
+// --platforms=darwin-arm64,darwin-x64,win32-x64,linux-x64
+// 不传就是"当前平台当前架构"（历史行为）。多平台发版必须**指名**要哪几份：
+// 交叉打包出来的 Windows / Linux 产物在本机无法运行验证，这件事应该是
+// 发版者的显式决定，不能由"脚本猜你想打全平台"默默发生。
+const platformsArg = (args.find((a) => a.startsWith('--platforms=')) || '').slice('--platforms='.length);
+const PLATFORM_TARGETS = (platformsArg
+  ? platformsArg.split(',').map((s) => s.trim()).filter(Boolean)
+  : [`${process.platform}-${process.arch}`]);
+const KNOWN_TARGETS = ['darwin-arm64', 'darwin-x64', 'win32-x64', 'linux-x64'];
+for (const t of PLATFORM_TARGETS) {
+  if (!KNOWN_TARGETS.includes(t)) {
+    console.error(`未知平台 ${t}，可选：${KNOWN_TARGETS.join(' / ')}`);
+    process.exit(2);
+  }
+}
+const crossBuild = PLATFORM_TARGETS.some((t) => t !== `${process.platform}-${process.arch}`);
 
 const c = (s) => `\x1b[${s}m`;
 const ok = (m) => console.log(`${c(32)}✓${c(0)} ${m}`);
@@ -263,8 +280,8 @@ let releaseOk = false;
   }
 }
 
-// ---- 5. 打包（桌面 App）---------------------------------------------------
-// 放在 npm 之前：打包失败就不该把版本发出去（npm 上发出去的版本撤不回来，
+// ---- 5. 打包（桌面 App，可多平台）-----------------------------------------
+// 放在 npm 之前：打包失败就不该把版本发出去（npm 上发出去的版本撤不回，
 // 只能靠再发一个版本补救）。但 MCP registry 又要求 npm 先有版本，所以顺序
 // 只能是 打包 → npm → MCP。
 //
@@ -272,79 +289,158 @@ let releaseOk = false;
 // 过、npm/GitHub/MCP 全绿发了 v2.1.4，但用户桌面上的 App 还是 10-19 打的
 // v1.3.1 —— 因为打包是手工的。用户看到的是"你根本没修好"。任何"源码已修"
 // 的说法，没有产物同步就是不成立的。
-step('打包桌面 App');
+//
+// 多平台（v3.0.0 起）：--platforms=darwin-arm64,darwin-x64,win32-x64,linux-x64。
+// **每份产物打完立刻校验并搬进独立暂存目录**，理由有两条：
+//   ① 每次构建都会重写 dist/（packager 不能在旧目录上原地合并），
+//      先打的下一个平台会把它之前的 dmg/zip 一起冲掉；
+//   ② 校验必须"打完就验、点名验哪一份"，否则验的是上一次留在 dist 里的东西。
+step(`打包桌面 App（${PLATFORM_TARGETS.join(' / ')}）`);
+const ASSET_STAGE = path.join(os.tmpdir(), `aib-release-v${to}`);
+fs.rmSync(ASSET_STAGE, { recursive: true, force: true });
+fs.mkdirSync(ASSET_STAGE, { recursive: true });
+const releaseAssets = [];
 {
   // NODE_OPTIONS 会被受管环境注入一个 fs 代理 shim，它拦截 asar 的
   // createWriteStream 写入（报 "Brokered file token refused: modify backup
   // failed"，且没有栈）。打包本身不联网、不碰沙箱，直接摘掉这个预加载。
   const buildEnv = { ...process.env };
   delete buildEnv.NODE_OPTIONS;
-  // 每个平台打自己的产物：macOS 出 dmg，Windows 出便携目录 + NSIS 安装器。
-  // Linux 暂未接入发版链路（build 脚本还不存在），显式说明而不是假装成功。
-  const build = (script) => spawnSync(process.execPath, [script], {
+  const build = (script, extra = []) => spawnSync(process.execPath, [script, ...extra], {
     cwd: ROOT, encoding: 'utf8', env: buildEnv,
   });
-  let assetPath = null;   // 要挂到 GitHub Release 的那个文件
-  if (process.platform === 'darwin') {
-    const b = build('scripts/build_dmg.cjs');
-    if (b.status === 0) {
-      const line = (b.stdout || '').split('\n').filter((l) => /dmg:|size:/.test(l)).join(' ');
-      ok('打包完成：' + line.trim());
-      mark('打包');
-    } else {
-      fail('打包失败：' + (b.stdout || b.stderr || '').split('\n').filter(Boolean).slice(-4).join(' | '));
-      warn('补救：修好后执行  node scripts/build_dmg.cjs  （npm 尚未发布，可继续发）');
-    }
-    const dmg = path.join(ROOT, 'dist', `AI-Browser-${to}-arm64.dmg`);
-    if (fs.existsSync(dmg)) assetPath = dmg;
-  } else if (process.platform === 'win32') {
-    const b = build('scripts/build_win.cjs');
-    const i = b.status === 0 ? build('scripts/build_installer.cjs') : { status: 1 };
-    if (b.status === 0 && i.status === 0) {
-      ok('打包完成：便携目录 + NSIS 安装器');
-      mark('打包');
-    } else {
-      fail('打包失败：' + `${(b.stdout || b.stderr || '')}\n${(i.stdout || i.stderr || '')}`
-        .split('\n').filter(Boolean).slice(-4).join(' | '));
-      warn('补救：修好后执行  node scripts/build_win.cjs && node scripts/build_installer.cjs');
-    }
-    const setup = path.join(ROOT, 'dist', 'installer', `AI-Browser-${to}-win32-x64-Setup.exe`);
-    if (fs.existsSync(setup)) assetPath = setup;
-  } else {
-    warn(`未知平台 ${process.platform}，跳过打包（发版链路目前只接了 macOS / Windows）`);
-  }
+  const tail = (r) => `${r.stdout || ''}${r.stderr || ''}`.split('\n').filter(Boolean).slice(-4).join(' | ');
 
-  // 产物与源码逐字节比对 + 版本一致性。这一步就是"防止再出现 App 落后
-  // 好几个版本"的闸门：不通过就不该继续发布。
-  const v = spawnSync(process.execPath, ['scripts/verify_build.cjs', '--quiet'], {
-    cwd: ROOT, encoding: 'utf8',
-  });
-  if (v.status === 0) {
-    ok('打包产物与源码一致');
-    mark('打包校验');
-  } else {
-    fail('打包产物与源码不一致，发版中止（否则用户装的还是旧代码）：');
-    console.log((v.stdout || '').split('\n').map((l) => '    ' + l).join('\n'));
-    process.exit(1);
-  }
+  // 每个平台"用户会下载的文件"是固定的，逐一点名 —— 不扫目录，
+  // 因为扫目录无法区分"这次打的"和"上次留下的"。
+  const deliverables = (target) => {
+    if (target.startsWith('darwin-')) return [`AI-Browser-${to}-${target.split('-')[1]}.dmg`];
+    if (target === 'win32-x64') {
+      return [
+        `AI-Browser-${to}-win32-x64-portable.zip`,
+        path.join('installer', `AI-Browser-${to}-win32-x64-Setup.exe`),
+      ];
+    }
+    return [`AI-Browser-${to}-linux-x64.tar.gz`];
+  };
 
-  // 把产物挂到 Release 上 —— 否则 /releases 页面只有一段 changelog，用户还得
-  // 自己去找 App。上传放在校验之后：不一致的产物绝对不能对外发。
-  if (!assetPath) {
-    warn('没有可上传的产物，跳过 release asset');
-  } else if (!releaseOk) {
-    warn(`Release 未创建，跳过上传（产物在 ${path.relative(ROOT, assetPath)}）`);
-  } else {
-    const up = spawnSync('gh', ['release', 'upload', `v${to}`, assetPath, '--clobber'], {
+  for (const target of PLATFORM_TARGETS) {
+    step(`打包 ${target}`);
+    let r;
+    if (target.startsWith('darwin-')) {
+      r = build('scripts/build_dmg.cjs', ['--arch', target.split('-')[1]]);
+    } else if (target === 'win32-x64') {
+      r = build('scripts/build_win.cjs');
+      if (r.status === 0) r = build('scripts/build_installer.cjs');
+    } else {
+      r = build('scripts/build_linux.cjs');
+    }
+    if (r.status !== 0) {
+      fail(`${target} 打包失败：${tail(r)}`);
+      warn('打包失败即中止：npm 上发出去的版本撤不回来，不能先发再补产物');
+      process.exit(1);
+    }
+    ok(`${target} 打包完成`);
+
+    // 产物与源码逐字节比对 + 版本一致性 + 交付文件存在。
+    // 这一步就是"防止再出现 App 落后好几个版本"的闸门：不通过就不该发布。
+    const v = spawnSync(process.execPath, ['scripts/verify_build.cjs', `--target=${target}`, '--quiet'], {
       cwd: ROOT, encoding: 'utf8',
     });
-    if (up.status === 0) {
-      ok(`${path.basename(assetPath)} 已挂到 Release（${(fs.statSync(assetPath).size / 1024 / 1024).toFixed(1)} MB）`);
-      mark('release asset');
-    } else {
-      fail('产物上传失败：' + `${up.stdout || ''}${up.stderr || ''}`.trim().split('\n').slice(-2).join(' | '));
-      warn(`补救：gh release upload v${to} ${assetPath} --clobber`);
+    if (v.status !== 0) {
+      fail(`${target} 打包产物与源码不一致，发版中止（否则用户装的还是旧代码）：`);
+      console.log(`${v.stdout || ''}${v.stderr || ''}`.split('\n').map((l) => '    ' + l).join('\n'));
+      process.exit(1);
     }
+    ok(`${target} 产物与源码一致（asar 逐字节）`);
+    for (const rel of deliverables(target)) {
+      const src = path.join(ROOT, 'dist', rel);
+      if (!fs.existsSync(src)) {
+        fail(`${target} 缺交付文件：${rel}`);
+        process.exit(1);
+      }
+      // 同名不同平台不会重名（文件名里带平台/架构），平铺到暂存目录即可。
+      const dst = path.join(ASSET_STAGE, path.basename(src));
+      fs.copyFileSync(src, dst);
+      releaseAssets.push(dst);
+      console.log(`    ${path.basename(src)}  ${(fs.statSync(dst).size / 1024 / 1024).toFixed(1)} MB`);
+    }
+  }
+  mark('打包');
+  mark('打包校验');
+}
+
+// ---- 5.5 上传产物到 Release -----------------------------------------------
+// 为什么不用 `gh release upload`（2026-12-06 实测）：带 134MB 资产时它
+// 运行 23 分钟、资产 0、进程无网络连接、且没有任何输出 —— 卡死与"慢慢在传"
+// 从外部完全无法区分。换 curl 直传 assets 端点，进度写进
+// /tmp/aib-upload-<name>.log，随时能看出到底在传还是空转（实测 85KB/s，
+// 140MB 约 27 分钟）。
+step('上传产物到 GitHub Release');
+if (!releaseAssets.length) {
+  warn('没有可上传的产物，跳过上传');
+} else if (!releaseOk) {
+  warn(`Release 未创建，跳过上传（产物在 ${ASSET_STAGE}）`);
+} else {
+  const slug = (() => {
+    const url = gitOut('remote', 'get-url', 'origin');
+    const m = /github\.com[:/]+([^/]+)\/([^/.]+?)(?:\.git)?$/.exec(url);
+    return m ? `${m[1]}/${m[2]}` : null;
+  })();
+  // draft / prerelease 都不能用 /releases/tags/{tag} 取（draft 直接 404），
+  // 只能列出来按 tag_name 匹配 —— 2026-12-06 在这上面误判过"Release 没建好"。
+  const releaseId = (() => {
+    if (!slug) return null;
+    const r = spawnSync('gh', ['api', `repos/${slug}/releases?per_page=30`], { cwd: ROOT, encoding: 'utf8' });
+    if (r.status !== 0) return null;
+    try {
+      const hit = JSON.parse(r.stdout).find((x) => x.tag_name === `v${to}`);
+      return hit ? hit.id : null;
+    } catch { return null; }
+  })();
+
+  if (!slug || !releaseId) {
+    fail(`找不到 v${to} 的 Release（${slug || '无法解析仓库'}），产物未上传`);
+    warn(`补救：gh release upload v${to} ${ASSET_STAGE}/* --clobber`);
+  } else {
+    const token = (() => { try { return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim(); } catch { return ''; } })();
+    let uploaded = 0;
+    for (const file of releaseAssets) {
+      const name = path.basename(file);
+      const size = fs.statSync(file).size;
+      // 同名资产先删（上传没有 resume，重复 POST 会 422 already_exists）
+      try {
+        const list = JSON.parse(spawnSync('gh', ['api', `repos/${slug}/releases/${releaseId}/assets?per_page=100`], { cwd: ROOT, encoding: 'utf8' }).stdout || '[]');
+        const dup = list.find((a) => a.name === name);
+        if (dup) spawnSync('gh', ['api', '-X', 'DELETE', `repos/${slug}/releases/assets/${dup.id}`], { cwd: ROOT, encoding: 'utf8' });
+      } catch { /* 删不掉就让上传去报 422，不静默 */ }
+
+      const progPath = `/tmp/aib-upload-${name}.log`;
+      const fd = fs.openSync(progPath, 'w');
+      console.log(`    → ${name}（${(size / 1024 / 1024).toFixed(1)} MB，进度见 ${progPath}）`);
+      const up = spawnSync('curl', [
+        '-sS', '-X', 'POST',
+        `https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`,
+        '-H', `Authorization: token ${token}`,
+        '-H', 'Content-Type: application/octet-stream',
+        '-H', `Content-Length: ${size}`,
+        '--data-binary', `@${file}`,
+        '-o', process.platform === 'win32' ? 'NUL' : '/dev/null',
+        '--progress-bar',
+        '-w', 'HTTP=%{http_code} up=%{size_upload} speed=%{speed_upload}Bps time=%{time_total}s\n',
+      ], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', fd] });
+      fs.closeSync(fd);
+      const line = `${up.stdout || ''}`.trim().split('\n').pop() || '';
+      if (/HTTP=201/.test(line)) {
+        ok(`${name} 已上传（${line.replace(/^HTTP=\d+\s*/, '')}）`);
+        uploaded++;
+      } else {
+        fail(`${name} 上传失败：${line || up.status}`);
+        warn(`补救：curl -X POST https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)} \\`);
+        console.log(`        -H "Authorization: token $TOKEN" -H "Content-Type: application/octet-stream" --data-binary @${file}`);
+      }
+    }
+    if (uploaded === releaseAssets.length) mark('release asset');
   }
 }
 
