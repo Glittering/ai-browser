@@ -81,6 +81,37 @@ if (!fs.existsSync(asarPath)) {
   process.exit(1);
 }
 
+// ---- 1.5 产物架构 -----------------------------------------------------------
+// "打出来了、版本也对"不代表"打的是这个架构"。x64 的 Electron zip 装进
+// arm64 目录，asar 校验照样全绿 —— 只有用户装上才发现跑不动（本机无 Rosetta，
+// 连自己试都试不出来）。所以直接问二进制本身。
+{
+  const label = platform === 'darwin' ? '主可执行文件' : '可执行文件';
+  const bin = platform === 'darwin'
+    ? path.join(appPath, 'Contents', 'MacOS', 'AI Browser')
+    : path.join(distDir, fs.readdirSync(distDir).find((n) => n.endsWith(`-${platform}-${arch}`)), 'AI Browser');
+  if (!fs.existsSync(bin)) {
+    problems.push(`${label}不存在：${path.relative(ROOT, bin)}`);
+    fail(`找不到${label}`);
+  } else {
+    let got = '';
+    if (platform === 'darwin') {
+      const r = require('node:child_process').spawnSync('lipo', ['-archs', bin], { encoding: 'utf8' });
+      got = (r.stdout || '').trim();
+    } else {
+      const r = require('node:child_process').spawnSync('file', ['-b', bin], { encoding: 'utf8' });
+      const out = r.stdout || '';
+      got = /x86-64/.test(out) ? 'x86_64' : /aarch64|arm64/.test(out) ? 'arm64' : out.trim().slice(0, 40);
+    }
+    const want = arch === 'x64' ? 'x86_64' : arch;
+    if (got.split(/\s+/).includes(want)) ok(`产物架构 ${got}（期望 ${want}）`);
+    else {
+      problems.push(`产物架构 ${got || '?'} ≠ 期望 ${want}`);
+      fail(`产物架构 ${got || '?'} ≠ 期望 ${want} —— 装错了 Electron 运行时`);
+    }
+  }
+}
+
 // ---- 2. 版本一致 -----------------------------------------------------------
 // macOS 读 bundle 的 Info.plist（用户在"关于"里看到的就是它）；Windows/Linux
 // 没有 plist，读 asar 里 package.json 的 version —— 都是"产物自己声明的版本"。
@@ -157,7 +188,12 @@ const artifacts = platform === 'darwin'
   : platform === 'win32'
     ? [
       { label: '便携 zip', rel: `AI-Browser-${pkg.version}-win32-x64-portable.zip` },
-      { label: '安装器', rel: path.join('installer', `AI-Browser-${pkg.version}-win32-x64-Setup.exe`) },
+      // NSIS 安装器要 makensis；本机那份是 x86_64，无 Rosetta 时跑不起来。
+      // 发版流程只在真的产出了安装器时才要求它 —— 用 --with-installer 明说，
+      // 而不是靠"文件在就查、不在就跳过"（那种闸门在缺文件时永远绿）。
+      ...(process.argv.includes('--with-installer')
+        ? [{ label: '安装器', rel: path.join('installer', `AI-Browser-${pkg.version}-win32-x64-Setup.exe`) }]
+        : []),
     ]
     : [{ label: 'tar.gz', rel: `AI-Browser-${pkg.version}-linux-x64.tar.gz` }];
 

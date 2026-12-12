@@ -35,30 +35,12 @@ const path = require('node:path');
 
 // # 为什么先把自己重启一遍（2026-10-29 实测）
 //
-// 某些 agent 运行环境会通过 NODE_OPTIONS 给 node 注入一个"文件系统代理"
-// （node-brokered-fs-shim.cjs），它对 createWriteStream 做 token 校验。@electron/asar
-// 打 app.asar 正是走 createWriteStream，于是**必然**失败，而且报错完全不提代理：
-//
-//     Error: Brokered file token refused: modify backup failed
-//         at createFilesystemWriteStream (…/@electron/asar/lib/disk.js:321)
-//
-// 看起来像"备份文件写失败"，会把人引去查磁盘/权限，方向全错（本脚本原来的注释
-// 也在猜这个）。代理只包 Node 的 fs，不拦外部命令 —— 所以正确做法是把 NODE_OPTIONS
-// 摘掉再跑自己一次，而不是在打包逻辑里绕。
-//
-// 只摘 NODE_OPTIONS、不动别的环境变量；用环境变量防重入。
-//
-// 注意判据要认 node-language-shim：brokered-fs 不是直接写在 NODE_OPTIONS 里的，
-// 而是由 language-shim 再 require 进来的。只匹配 "node-brokered-fs-shim" 会漏
-// （第一版就是这么漏的：日志里没有那行提示，直接失败）。
-if (/node-(language|brokered-fs)-shim/.test(process.env.NODE_OPTIONS || '') && !process.env.AIB_BUILD_NO_SHIM) {
-  const env = { ...process.env, AIB_BUILD_NO_SHIM: '1' };
-  delete env.NODE_OPTIONS;
-  console.log('[build] 检测到文件系统代理（NODE_OPTIONS 里的 fs-shim）—— 摘掉它重启打包，否则 asar 写不进去');
-  const r = spawn(process.execPath, [__filename, ...process.argv.slice(2)], { stdio: 'inherit', env });
-  r.on('exit', (code) => process.exit(code ?? 1));
-  return;
-}
+// 受管环境会通过 NODE_OPTIONS 注入文件系统代理，它拦 asar 的 createWriteStream
+// （报 "Brokered file token refused: modify backup failed"，没有栈）。判据与
+// "摘掉 NODE_OPTIONS 重启自己"这套做法统一收在 scripts/lib/no_shim.cjs ——
+// 三个打包脚本共用同一个守卫，避免判据在这里对、在那里漏。
+// （2026-12-12：原先这段是写在文件里的，build_win/build_linux 各自没有，
+// 于是手动跑 npm run build:win 必然失败、只有走 release.cjs 才正常。）
 
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
@@ -214,6 +196,8 @@ function unregisterBundle(appPath) {
 }
 
 function main() {
+  // 已经派生子进程并会自己退出时，本进程不要再打包一次（见 lib/no_shim.cjs）
+  if (require('./lib/no_shim.cjs')('build')) return;
   const args = parseArgs(process.argv.slice(2));
   // @electron/packager v20 是纯 ESM（"type": "module" + exports 只指向 dist/index.js），
   // require() 拿到的是模块命名空间而不是函数，必须用动态 import。

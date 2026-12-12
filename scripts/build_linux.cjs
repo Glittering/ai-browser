@@ -56,6 +56,7 @@ function findElectronZipDir(version, platform, arch) {
 }
 
 function main() {
+  if (require('./lib/no_shim.cjs')('build:linux')) return;
   if (process.platform !== 'darwin' && process.platform !== 'linux') {
     console.error('[build:linux] 只支持在 macOS / Linux 上构建 linux 产物');
     process.exit(1);

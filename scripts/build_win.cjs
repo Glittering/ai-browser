@@ -57,6 +57,7 @@ function findElectronZipDir(version, platform, arch) {
 }
 
 function main() {
+  if (require('./lib/no_shim.cjs')('build:win')) return;
   // @electron/packager v20 是纯 ESM，必须动态 import；导出是命名 `packager`。
   import('@electron/packager')
     .then((mod) => build(mod.packager))

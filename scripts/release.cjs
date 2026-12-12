@@ -313,12 +313,17 @@ const releaseAssets = [];
 
   // 每个平台"用户会下载的文件"是固定的，逐一点名 —— 不扫目录，
   // 因为扫目录无法区分"这次打的"和"上次留下的"。
+  // installerOk：NSIS 安装器是"有就发、没有就只发便携包"，不因为它挂掉就
+  // 中止整个发版 —— 但必须在这里记下来，并让校验按实际交付集核对，
+  // 绝不允许"少了一个文件而闸门还是绿"。
+  let installerOk = false;
+  let installerWhy = '';
   const deliverables = (target) => {
     if (target.startsWith('darwin-')) return [`AI-Browser-${to}-${target.split('-')[1]}.dmg`];
     if (target === 'win32-x64') {
       return [
         `AI-Browser-${to}-win32-x64-portable.zip`,
-        path.join('installer', `AI-Browser-${to}-win32-x64-Setup.exe`),
+        ...(installerOk ? [path.join('installer', `AI-Browser-${to}-win32-x64-Setup.exe`)] : []),
       ];
     }
     return [`AI-Browser-${to}-linux-x64.tar.gz`];
@@ -331,7 +336,20 @@ const releaseAssets = [];
       r = build('scripts/build_dmg.cjs', ['--arch', target.split('-')[1]]);
     } else if (target === 'win32-x64') {
       r = build('scripts/build_win.cjs');
-      if (r.status === 0) r = build('scripts/build_installer.cjs');
+      if (r.status === 0) {
+        // NSIS 安装器要 makensis —— electron-builder 缓存里那份是 x86_64，
+        // 在 Apple Silicon 上没 Rosetta 就跑不起来（spawn error -86 = EBADARCH）。
+        // 这种情况下只发便携 zip：它是完整可用的 Windows 产物，安装器只是便利。
+        const ins = build('scripts/build_installer.cjs');
+        if (ins.status === 0) {
+          installerOk = true;
+        } else {
+          installerWhy = /-86|Bad CPU type/.test(tail(ins))
+            ? 'makensis 是 x86_64，本机没有 Rosetta（softwareupdate --install-rosetta 可解）'
+            : tail(ins).slice(0, 200);
+          warn(`NSIS 安装器未生成（${installerWhy}）—— 本次只发便携 zip`);
+        }
+      }
     } else {
       r = build('scripts/build_linux.cjs');
     }
@@ -344,7 +362,8 @@ const releaseAssets = [];
 
     // 产物与源码逐字节比对 + 版本一致性 + 交付文件存在。
     // 这一步就是"防止再出现 App 落后好几个版本"的闸门：不通过就不该发布。
-    const v = spawnSync(process.execPath, ['scripts/verify_build.cjs', `--target=${target}`, '--quiet'], {
+    const v = spawnSync(process.execPath, ['scripts/verify_build.cjs', `--target=${target}`, '--quiet',
+      ...(target === 'win32-x64' && installerOk ? ['--with-installer'] : [])], {
       cwd: ROOT, encoding: 'utf8',
     });
     if (v.status !== 0) {
@@ -373,6 +392,23 @@ const releaseAssets = [];
   }
   mark('打包');
   mark('打包校验');
+}
+
+// 给四个平台的产物算一份 SHA256SUMS 一起发：跨平台产物里有两份
+// 本机跑不了（Windows / Linux），用户至少能核对下下载下来的是不是这一份。
+{
+  const crypto = require('node:crypto');
+  const lines = [];
+  for (const f of releaseAssets) {
+    const h = crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+    lines.push(`${h}  ${path.basename(f)}`);
+  }
+  if (lines.length) {
+    const sums = path.join(ASSET_STAGE, 'SHA256SUMS.txt');
+    fs.writeFileSync(sums, lines.join('\n') + '\n');
+    releaseAssets.push(sums);
+    console.log(`    SHA256SUMS.txt（${lines.length} 个文件）`);
+  }
 }
 
 // ---- 5.5 上传产物到 Release -----------------------------------------------
@@ -409,11 +445,14 @@ if (!releaseAssets.length) {
     warn(`补救：gh release upload v${to} ${ASSET_STAGE}/* --clobber`);
   } else {
     const token = (() => { try { return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim(); } catch { return ''; } })();
-    let uploaded = 0;
+    // 并行上传：上行带宽是瓶颈（实测单连接 85KB/s，四个平台近 560MB，
+    // 串行要将近两小时）。并发多个连接能把总吞吐拉起来，且每个文件仍然
+    // 各自有进度文件，失败也能逐个看出来。
+    const jobs = [];
     for (const file of releaseAssets) {
       const name = path.basename(file);
       const size = fs.statSync(file).size;
-      // 同名资产先删（上传没有 resume，重复 POST 会 422 already_exists）
+      // 同名资产先删（上传没有 resume，重复 POST 只会 422 already_exists）
       try {
         const list = JSON.parse(spawnSync('gh', ['api', `repos/${slug}/releases/${releaseId}/assets?per_page=100`], { cwd: ROOT, encoding: 'utf8' }).stdout || '[]');
         const dup = list.find((a) => a.name === name);
@@ -423,7 +462,7 @@ if (!releaseAssets.length) {
       const progPath = `/tmp/aib-upload-${name}.log`;
       const fd = fs.openSync(progPath, 'w');
       console.log(`    → ${name}（${(size / 1024 / 1024).toFixed(1)} MB，进度见 ${progPath}）`);
-      const up = spawnSync('curl', [
+      const child = spawn('curl', [
         '-sS', '-X', 'POST',
         `https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`,
         '-H', `Authorization: token ${token}`,
@@ -432,17 +471,28 @@ if (!releaseAssets.length) {
         '--data-binary', `@${file}`,
         '-o', process.platform === 'win32' ? 'NUL' : '/dev/null',
         '--progress-bar',
-        '-w', 'HTTP=%{http_code} up=%{size_upload} speed=%{speed_upload}Bps time=%{time_total}s\n',
-      ], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', fd] });
-      fs.closeSync(fd);
-      const line = `${up.stdout || ''}`.trim().split('\n').pop() || '';
-      if (/HTTP=201/.test(line)) {
-        ok(`${name} 已上传（${line.replace(/^HTTP=\d+\s*/, '')}）`);
+      ], { cwd: ROOT, stdio: ['ignore', 'ignore', fd] });
+      jobs.push({ name, size, child, fd });
+    }
+    // 同步等待（发版脚本全程是同步风格，这里只等不做事，进度看 /tmp 里的文件）。
+    // 注意：这里不去读子进程 stdout —— 在同步等待里事件不会被处理，
+    // 结论只认"上传完再查一次 Release 资产列表"，那是官方事实，不是 curl 的自述。
+    while (jobs.some((j) => j.child.exitCode === null && j.child.signalCode === null)) sleepSync(1000);
+
+    const listed = (() => {
+      const r = spawnSync('gh', ['api', `repos/${slug}/releases/${releaseId}/assets?per_page=100`], { cwd: ROOT, encoding: 'utf8' });
+      try { return JSON.parse(r.stdout || '[]'); } catch { return []; }
+    })();
+    let uploaded = 0;
+    for (const job of jobs) {
+      try { fs.closeSync(job.fd); } catch (_) {}
+      const hit = listed.find((a) => a.name === job.name);
+      if (hit && hit.size === job.size && /^(uploaded|starter)$/.test(hit.state || 'uploaded')) {
+        ok(`${job.name} 已上传（${(hit.size / 1024 / 1024).toFixed(1)} MB，state=${hit.state})`);
         uploaded++;
       } else {
-        fail(`${name} 上传失败：${line || up.status}`);
-        warn(`补救：curl -X POST https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)} \\`);
-        console.log(`        -H "Authorization: token $TOKEN" -H "Content-Type: application/octet-stream" --data-binary @${file}`);
+        fail(`${job.name} 上传未确认（${hit ? `size ${hit.size}≠${job.size} state=${hit.state}` : 'Release 里没有这个资产'}）`);
+        warn(`补救：curl -X POST https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(job.name)} -H "Authorization: token $TOKEN" --data-binary @<file>`);
       }
     }
     if (uploaded === releaseAssets.length) mark('release asset');
