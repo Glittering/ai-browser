@@ -1,7 +1,7 @@
 {
   "name": "@glittering0717/ai-browser",
   "version": "3.0.0",
-  "description": "Persistent, visible browser for local AI agents. Semantic-first MCP control, with human sign-in and verification in the same session.",
+  "description": "Persistent, visible browser for local AI agents. Semantic MCP control; you sign in once.",
   "main": "src/main/index.js",
   "bin": {
     "ai-browser": "bin/ai-browser.cjs"

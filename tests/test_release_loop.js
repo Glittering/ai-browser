@@ -23,7 +23,7 @@ const releaseScript = readFileSync(path.join(root, 'scripts', 'release.cjs'), 'u
 describe('release metadata stays aligned across registries', () => {
   it('npm and MCP Registry use the same current product description', () => {
     expect(pkg.description).toBe(
-      'Persistent, visible browser for local AI agents. Semantic-first MCP control, with human sign-in and verification in the same session.',
+      'Persistent, visible browser for local AI agents. Semantic MCP control; you sign in once.',
     );
     expect(server.description).toBe(pkg.description);
     expect(pkg.keywords).toContain('web-automation');
