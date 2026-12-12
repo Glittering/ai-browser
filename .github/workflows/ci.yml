@@ -9,20 +9,31 @@ on:
 jobs:
   unit:
     name: Unit tests (vitest)
-    # 单测会 import 直接依赖 Electron 运行时的源码模块，在与开发环境一致的
-    # macOS 上跑最稳；Electron e2e 套件需要真实桌面会话，不在 CI 内运行。
-    runs-on: macos-14
-    timeout-minutes: 20
+    # 为什么是 ubuntu 而不是 macos（2026-12-12 实测）：
+    # 原来写 macos-14，但 job 每次都在排队阶段被取消（runner_name 空、0 steps、
+    # 连日志都没有），push 触发和 workflow_dispatch 手动触发都一样 —— 也就是这个
+    # CI 从来没真跑过，绿和红都是空信号。ubuntu-latest 能正常拿到 runner。
+    #
+    # 单测会 import 依赖 Electron 运行时的模块（vitest 会去取 Electron 二进制），
+    # Linux 上没有 X server 会立刻报 "Missing X server or $DISPLAY" 并退出 ——
+    # 所以必须套 xvfb-run。实测：115 个测试文件通过 / 1 skipped，55s。
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # 依赖里有若干包声明 engines.node >= 22.12（@electron/asar 等）。
+          # node 20 只是 warn，但没必要和开发环境不一致。
+          node-version: 22
           cache: npm
 
       - name: Install dependencies (downloads Electron)
         run: npm ci
 
       - name: Run unit tests
-        run: npm test
+        # set -o pipefail：`npm test | tail` 的退出码是 tail 的，失败会被吞成绿。
+        run: |
+          set -o pipefail
+          xvfb-run -a npm test 2>&1 | tail -40
