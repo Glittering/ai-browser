@@ -477,10 +477,14 @@ if (!releaseAssets.length) {
     warn(`补救：gh release upload v${to} ${ASSET_STAGE}/* --clobber`);
   } else {
     const token = (() => { try { return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim(); } catch { return ''; } })();
-    // 并行上传：上行带宽是瓶颈（实测单连接 85KB/s，四个平台近 560MB，
-    // 串行要将近两小时）。并发多个连接能把总吞吐拉起来，且每个文件仍然
-    // 各自有进度文件，失败也能逐个看出来。
-    const jobs = [];
+    // 并行上传：上行带宽是瓶颈，四个平台近 560MB。
+    // ⚠️ 并行必须交给 shell 的 `&` + `wait`，不能在 Node 里 spawn 多个子进程再
+    // 用 Atomics.wait 轮询 —— 那样主线程被占住，Node 永远不会收到子进程的 exit
+    // 事件，`child.exitCode` 一直是 null，循环永远不退出（2026-12-12 实测：
+    // 四个资产其实早就 uploaded 了，脚本还卡在 while 里）。同理也不能靠读
+    // 子进程 stdout 判断结果：事件同样不会被处理。
+    // 所以：传输交给一个 sh 脚本，结论只认传输完之后的 Release 资产列表。
+    const lines = [];
     for (const file of releaseAssets) {
       const name = path.basename(file);
       const size = fs.statSync(file).size;
@@ -492,39 +496,45 @@ if (!releaseAssets.length) {
       } catch { /* 删不掉就让上传去报 422，不静默 */ }
 
       const progPath = `/tmp/aib-upload-${name}.log`;
-      const fd = fs.openSync(progPath, 'w');
       console.log(`    → ${name}（${(size / 1024 / 1024).toFixed(1)} MB，进度见 ${progPath}）`);
-      const child = spawn('curl', [
-        '-sS', '-X', 'POST',
-        `https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`,
-        '-H', `Authorization: token ${token}`,
-        '-H', 'Content-Type: application/octet-stream',
-        '-H', `Content-Length: ${size}`,
-        '--data-binary', `@${file}`,
-        '-o', process.platform === 'win32' ? 'NUL' : '/dev/null',
+      // 单引号包裹 + 内部单引号转义：文件名里有空格（AI Browser），必须引住。
+      const q = (x) => `'${String(x).replace(/'/g, `'\\''`)}'`;
+      lines.push([
+        'curl', '-sS', '-X', 'POST',
+        q(`https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`),
+        '-H', q(`Authorization: token ${token}`),
+        '-H', q('Content-Type: application/octet-stream'),
+        '-H', q(`Content-Length: ${size}`),
+        '--data-binary', q(`@${file}`),
+        '-o', q('/dev/null'),
         '--progress-bar',
-      ], { cwd: ROOT, stdio: ['ignore', 'ignore', fd] });
-      jobs.push({ name, size, child, fd });
+        `2>${q(progPath)}`,
+        '&',
+      ].join(' '));
     }
-    // 同步等待（发版脚本全程是同步风格，这里只等不做事，进度看 /tmp 里的文件）。
-    // 注意：这里不去读子进程 stdout —— 在同步等待里事件不会被处理，
-    // 结论只认"上传完再查一次 Release 资产列表"，那是官方事实，不是 curl 的自述。
-    while (jobs.some((j) => j.child.exitCode === null && j.child.signalCode === null)) sleepSync(1000);
+    lines.push('wait', '');
+    const shPath = path.join(ASSET_STAGE, 'upload.sh');
+    fs.writeFileSync(shPath, lines.join('\n'));
+    const sh = spawnSync('/bin/sh', [shPath], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'inherit', 'inherit'] });
+    if (sh.status !== 0) warn(`上传脚本退出码 ${sh.status}（以资产列表为准确认）`);
+    // 进度文件只在 tty 下才有内容；没有进度时用资产列表判断"传完了没有"，
+    // state 从 starter 变 uploaded 就是完成。
 
     const listed = (() => {
       const r = spawnSync('gh', ['api', `repos/${slug}/releases/${releaseId}/assets?per_page=100`], { cwd: ROOT, encoding: 'utf8' });
       try { return JSON.parse(r.stdout || '[]'); } catch { return []; }
     })();
     let uploaded = 0;
-    for (const job of jobs) {
-      try { fs.closeSync(job.fd); } catch (_) {}
-      const hit = listed.find((a) => a.name === job.name);
-      if (hit && hit.size === job.size && /^(uploaded|starter)$/.test(hit.state || 'uploaded')) {
-        ok(`${job.name} 已上传（${(hit.size / 1024 / 1024).toFixed(1)} MB，state=${hit.state})`);
+    for (const file of releaseAssets) {
+      const name = path.basename(file);
+      const size = fs.statSync(file).size;
+      const hit = listed.find((a) => a.name === name);
+      if (hit && hit.size === size && hit.state === 'uploaded') {
+        ok(`${name} 已上传（${(hit.size / 1024 / 1024).toFixed(1)} MB）`);
         uploaded++;
       } else {
-        fail(`${job.name} 上传未确认（${hit ? `size ${hit.size}≠${job.size} state=${hit.state}` : 'Release 里没有这个资产'}）`);
-        warn(`补救：curl -X POST https://uploads.github.com/repos/${slug}/releases/${releaseId}/assets?name=${encodeURIComponent(job.name)} -H "Authorization: token $TOKEN" --data-binary @<file>`);
+        fail(`${name} 上传未确认（${hit ? `size ${hit.size}≠${size} state=${hit.state}` : 'Release 里没有这个资产'}）`);
+        warn(`补救：gh release upload v${to} "${file}" --clobber`);
       }
     }
     if (uploaded === releaseAssets.length) mark('release asset');
