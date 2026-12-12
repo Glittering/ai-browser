@@ -4,12 +4,15 @@ on:
 jobs:
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test 2>&1 | tail -5
+      # set -o pipefail：不加的话 `npm test | tail` 永远返回 0，红灯会变绿。
+      - run: |
+          set -o pipefail
+          xvfb-run -a npm test 2>&1 | tail -25
