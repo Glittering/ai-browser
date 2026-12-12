@@ -40,15 +40,21 @@ describe('Bug 5 — 关 tab 的清理必须走那张登记表，不许再退回�
     ].join('\n')).toMatch(/tabState\s*\.\s*clearPerTab\(\s*this\s*,\s*tabId\s*\)/);
   });
 
-  it('BUG5-2: 必须**先**清纯数据，再碰有副作用的步骤（detach 可能抛）', () => {
+  it('BUG5-2: 必须**先**清纯数据，再交给有副作用的 _retireCdpEntry；且不得回归直接 detach', () => {
     const clearAt = body.indexOf('clearPerTab');
-    const detachAt = body.indexOf('debugger.detach');
+    const retireAt = body.indexOf('_retireCdpEntry');
     expect(clearAt, '没有 clearPerTab').toBeGreaterThanOrEqual(0);
-    expect(detachAt, '没有 debugger.detach（结构变了？）').toBeGreaterThanOrEqual(0);
+    expect(retireAt, '没有 _retireCdpEntry（结构变了？）').toBeGreaterThanOrEqual(0);
     expect(
       clearAt,
-      '先 detach 再清纯数据：一旦 detach 抛异常，tabId 会带着上一任的状态被复用'
-    ).toBeLessThan(detachAt);
+      '先 retire 再清纯数据：一旦退休事务抛异常，tabId 会带着上一任的状态被复用'
+    ).toBeLessThan(retireAt);
+    // 已接受的 ER-010B 架构只在退休事务内 detach owned attachment；
+    // 清理函数本身若又直接 detach，就会绕过 owned/pending 判定。
+    expect(
+      body,
+      '清理又回归直接 debugger.detach()：detach 必须只发生在 _retireCdpEntry 内'
+    ).not.toMatch(/debugger\s*\.\s*detach\s*\(/);
   });
 
   it('BUG5-3: 函数体里不许再出现逐字段的 this._xxx.delete(tabId)（两处清单必然分叉）', () => {

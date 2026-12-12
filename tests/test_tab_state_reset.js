@@ -132,8 +132,13 @@ describe('tab_state — 完整性闸门：新增 per-tab 容器必须登记', ()
 
   // 只认字面量 `new Map()` / `new Set()` —— 这正是"新增一个 per-tab 容器"
   // 最常见的写法；把它抓全，闸门才有意义。
+  // 先剔除整行 `//` 注释：注释里的伪代码（例如 `this._x = new Set()`）不是字段声明。
+  const pmCodeOnly = pmSrc
+    .split('\n')
+    .filter((line) => !/^\s*\/\//.test(line))
+    .join('\n');
   const declared = [...new Set(
-    [...pmSrc.matchAll(/this\.(_[A-Za-z0-9]+)\s*=\s*new\s+(?:Map|Set)\(\)/g)].map((m) => m[1])
+    [...pmCodeOnly.matchAll(/this\.(_[A-Za-z0-9]+)\s*=\s*new\s+(?:Map|Set)\(\)/g)].map((m) => m[1])
   )];
 
   it('TS-10: 解析到了容器字段（阳性对照：抓不到就说明正则失效，闸门是假的）', () => {

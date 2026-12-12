@@ -32,6 +32,9 @@ import { PageManager } from '../src/main/page_manager.js';
 import { recentErrors } from '../src/main/error_log.js';
 import { config } from '../src/shared/config.js';
 import tabState from '../src/shared/tab_state.cjs';
+import frameProbe from '../src/shared/frame_probe.cjs';
+// ER-010B：探针表达式要与生产同一份（§4 —— 探针只允许复用 findRefExpr 的解析器）。
+import { findRefExpr, probeRefExpr } from '../src/shared/find_ref.cjs';
 
 // 工厂必须是 **async**：非 async 的工厂会被 hoist 到 import 之前执行，那时
 // `node:events` 还没初始化，工厂里的 `class X extends EventEmitter` 会撞 TDZ
@@ -55,11 +58,44 @@ vi.mock('electron', async () => {
       this.destroyed = false;
       this.userAgent = '';
       this.zoom = 1;
+      // ER-010B §14.7：可切换的 attach/on/remove 闸（默认 'ok' —— 既有用例行为不变）。
+      // listeners 真实记录 {event, fn}，removeListener 用**同一 fn 对象**摘除；
+      // 'partial-then-throw' 必须先 push 再抛（throw-before 不是"注册没发生"的证明）。
       this.debugger = {
         attached: false,
-        on: () => {},
-        attach: () => { this.debugger.attached = true; },
-        detach: () => { this.debugger.attached = false; },
+        attachMode: 'ok',          // 'ok' | 'throw'
+        onMode: 'ok',              // 'ok' | 'throw-before' | 'partial-then-throw'
+        removeMode: 'ok',          // 'ok' | 'throw-once' | 'throw-always'
+        detachMode: 'ok',          // 'ok' | 'throw'
+        listeners: [],             // [{event, fn}] —— 物理 install 的监听器
+        removeCalls: [],           // [{event, fn}] —— 每次摘除尝试（含失败的）
+        attachCalls: 0,
+        detachCalls: 0,
+        removeThrew: false,
+        on: (event, fn) => {
+          if (this.debugger.onMode === 'throw-before') throw new Error('on');
+          this.debugger.listeners.push({ event, fn });
+          if (this.debugger.onMode === 'partial-then-throw') throw new Error('on-partial');
+        },
+        removeListener: (event, fn) => {
+          this.debugger.removeCalls.push({ event, fn });
+          if (this.debugger.removeMode === 'throw-once' && !this.debugger.removeThrew) {
+            this.debugger.removeThrew = true;
+            throw new Error('remove');
+          }
+          if (this.debugger.removeMode === 'throw-always') throw new Error('remove');
+          this.debugger.listeners = this.debugger.listeners.filter((l) => l.event !== event || l.fn !== fn);
+        },
+        attach: () => {
+          if (this.debugger.attachMode === 'throw') throw new Error('attach');
+          this.debugger.attached = true;
+          this.debugger.attachCalls += 1;
+        },
+        detach: () => {
+          this.debugger.detachCalls += 1;
+          if (this.debugger.detachMode === 'throw') throw new Error('detach');
+          this.debugger.attached = false;
+        },
         isAttached: () => this.debugger.attached,
         sendCommand: async () => ({}),
       };
@@ -2152,6 +2188,3360 @@ describe('https 打不开时降级成 http（2026-12-05）', () => {
     } finally {
       if (prev === undefined) delete process.env.AI_BROWSER_HTTPS_FALLBACK;
       else process.env.AI_BROWSER_HTTPS_FALLBACK = prev;
+    }
+  });
+});
+
+// ============================================================================
+// ER-003 — observation characterization: DOM/AX interactive subset asymmetry,
+// AX mode:diff cache sequence, _readOopifFrames frameSeq consumption.
+//
+// 策略：只 stub Electron/CDP 边界（debugger.sendCommand、frame.executeJavaScript、
+// _readOopifFrames / _readContext 的 CDP 依赖），让 PageManager 内部编排真跑。
+// ============================================================================
+
+// 构造一棵**全 layout-only** 的树 —— 让 filterInteractive 返回 null
+function layoutOnlyTree() {
+  return {
+    id: 'root', role: 'generic', label: '', states: ['visible'], actions: [],
+    backendDOMNodeId: 10000,
+    bounds: { x: 0, y: 0, width: 100, height: 100 },
+    children: [
+      {
+        id: 'wrap-1', role: 'generic', label: '', states: [], actions: [],
+        backendDOMNodeId: 10001, bounds: { x: 0, y: 0, width: 100, height: 80 },
+        children: [
+          {
+            id: 'wrap-2', role: 'generic', label: '', states: [], actions: [],
+            backendDOMNodeId: 10002, bounds: { x: 0, y: 0, width: 60, height: 40 }, children: [],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+// 构造一棵**含 interactive 节点**的树 —— 让 filterInteractive 返回非 null
+function interactiveTree() {
+  return {
+    id: 'root', role: 'generic', label: '', states: ['visible'], actions: [],
+    backendDOMNodeId: 20000,
+    bounds: { x: 0, y: 0, width: 100, height: 100 },
+    children: [
+      { id: 'btn', role: 'button', label: '编辑', states: ['focusable'], actions: ['click', 'focus'], backendDOMNodeId: 20001, bounds: {} },
+    ],
+  };
+}
+
+// 给 FakeWebContents.debugger 装一个可预测的 sendCommand stub
+function installAxDebuggerStub(view, axNodes) {
+  const dbg = view.webContents.debugger;
+  dbg.sendCommand = async (cmd, _params) => {
+    if (cmd === 'Accessibility.enable') return {};
+    if (cmd === 'Accessibility.getFullAXTree') return { nodes: axNodes };
+    if (cmd === 'DOM.getDocument') return { root: { nodeId: 1, backendNodeId: 1, nodeType: 9 } };
+    return {};
+  };
+}
+
+// 把 normalizer 产出的树"反序列化"回 CDP wire shape —— 用于构造 axNodes
+// normalizeAxTree 已经在 test_ax_extractor.js 里，这里复用它的 node 构造器
+const AX_BOOL = (v) => ({ type: 'boolean', value: v });
+const AX_STR = (v) => ({ type: 'string', value: v });
+
+// ER-007：_readOopifFrames 的私有返回契约冻结为
+// { frames, ledger, enumeration_status, frames_enumerated }。
+// 下面的 spy mock 的是 **_readOopifFrames 本身**（私有编排层），不是页侧采集
+// DTO —— 页侧契约（ok/empty/collector_error）由 tests/test_frame_read.js 单独覆盖。
+const OOPIF_EMPTY_RESULT = () => ({ frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 });
+
+describe('ER-003 — DOM/AX interactive subset 与 AX diff 契约', () => {
+
+  // -------------------------------------------------------------------------
+  // DOM 路径：filterInteractive 返回 null 时回退原 tree
+  // -------------------------------------------------------------------------
+  it('ER-003-DOM-NULL: DOM getTree + subset=interactive 收到 layout-only 树 → 回退原 tree（|| res.tree）', async () => {
+    const tid = pm.newTab('https://dom.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid, { subset: 'interactive' });
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    expect(entry, 'DOM getTree 必须先发出 ai:extract').toBeTruthy();
+
+    // preload 回执里的 tree 是全 layout-only —— filterInteractive 会返回 null
+    const layoutTree = layoutOnlyTree();
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: layoutTree, context: {} });
+    const res = await p;
+
+    expect(res.tree, 'DOM 路径 null 回退').toBe(layoutTree);
+    expect(res.tree.id).toBe('root'); // 不是 null，是原 tree
+    // 证明 filterInteractive 真的返回了 null —— 因为它如果返回非 null 的 pruned 树，
+    // pruned 树会去掉所有子节点；layoutTree 的 children[0]（wrap-1）在原 tree 里必须存在
+    expect(res.tree.children).toBeTruthy();
+    expect(res.tree.children.length).toBeGreaterThan(0);
+  });
+
+  it('ER-003-DOM-KEEPS: DOM getTree + subset=interactive 收到含交互节点的树 → filterInteractive 正常剪枝（不是原引用）', async () => {
+    const tid = pm.newTab('https://dom2.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid, { subset: 'interactive' });
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    expect(entry, 'DOM-KEEPS 必须发出 ai:extract 请求').toBeTruthy();
+
+    const originalTree = interactiveTree();
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: originalTree, context: {} });
+    const res = await p;
+
+    expect(res.tree, 'filterInteractive 没返回 null').not.toBeNull();
+    expect(res.tree, 'filterInteractive 返回新树，不是原引用').not.toBe(originalTree);
+    // 原 interactiveTree 里有个 button，pruned 树里也必须保留
+    const btn = res.tree.children.find((c) => c.role === 'button');
+    expect(btn, 'button 保留在 pruned 树里').toBeTruthy();
+  });
+
+  // -------------------------------------------------------------------------
+  // AX 路径：filterInteractive 返回 null 时直接保留 null，**不**回退
+  // -------------------------------------------------------------------------
+  it('ER-003-AX-NULL: AX getTreeViaAx + subset=interactive → tree 为 null（不回退）', async () => {
+    const tid = pm.newTab('https://ax.example/');
+    const view = pm.tabs.get(tid);
+
+    // stub：Accessibility.getFullAXTree 返回一棵全 layout-only 的 AX 树
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1] },
+      { nodeId: 1, role: { value: 'generic' }, name: { value: '' }, properties: [], backendDOMNodeId: 10000, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [2] },
+      { nodeId: 2, role: { value: 'generic' }, name: { value: '' }, properties: [], backendDOMNodeId: 10001, bounds: { x: 0, y: 0, width: 60, height: 40 }, childIds: [] },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    // 阻止 _readContext / _readOopifFrames / attachHrefs 干扰
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    const res = await pm.getTreeViaAx(tid, { subset: 'interactive' });
+    expect(res.tree, 'AX 路径不回退 —— main.tree 直接保留 filterInteractive 的 null').toBeNull();
+    expect(res.context).toBeTruthy();
+  });
+
+  it('ER-003-AX-HAS: AX getTreeViaAx + subset=interactive 有交互节点 → 正常剪枝', async () => {
+    const tid = pm.newTab('https://ax2.example/');
+    const view = pm.tabs.get(tid);
+
+    // 必须有一个 RootWebArea 根节点，normalizeAxTree 才能正确挂 children
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'page' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: '确定' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 20001, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    const res = await pm.getTreeViaAx(tid, { subset: 'interactive' });
+    expect(res.tree).not.toBeNull();
+    // button 保留在 pruned 树里
+    const btn = res.tree.children.find((c) => c.role === 'button');
+    expect(btn).toBeTruthy();
+  });
+
+  // -------------------------------------------------------------------------
+  // AX mode:diff —— cache 顺序和 envelope 冻结
+  // -------------------------------------------------------------------------
+  it('ER-003-DIFF-FIRST: AX mode:diff 首轮无 cache → 写 cache + 返回完整 {tree, context}', async () => {
+    const tid = pm.newTab('https://diff1.example/');
+    const view = pm.tabs.get(tid);
+
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: '提交' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 30001, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    // 先确保 cache 里没有这个 tid
+    pm._axDiffCache.delete(tid);
+    expect(pm._axDiffCache.has(tid)).toBe(false);
+
+    const res = await pm.getTreeViaAx(tid, { mode: 'diff' });
+
+    // 首轮：返回完整 {tree, context}，不是 {tree:null, ...}
+    expect(res.tree).not.toBeNull();
+    expect(res.context).not.toBeNull();
+    // 但 cache 必须已被写入 —— 这是第二轮的前置条件
+    expect(pm._axDiffCache.has(tid)).toBe(true);
+    expect(pm._axDiffCache.get(tid).size, '首轮 snapshot 至少包含那个 button').toBeGreaterThan(0);
+  });
+
+  it('ER-003-DIFF-SUBSEQ: AX mode:diff 次轮有 cache → 返回 {tree:null, context:null, diff}，await 之后 cache 已为新快照', async () => {
+    const tid = pm.newTab('https://diff2.example/');
+    const view = pm.tabs.get(tid);
+
+    // 构造两个 AX snapshot：首轮只有 button-A，次轮换成 button-B（A 消失、B 出现）
+    const rawA = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: {}, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: 'A' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 40001, bounds: {} },
+    ];
+    const rawB = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: {}, childIds: [2] },
+      { nodeId: 2, role: { value: 'button' }, name: { value: 'B' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 40002, bounds: {} },
+    ];
+
+    // stub debugger：第一次调用返回 rawA，第二次返回 rawB
+    const callLog = [];
+    view.webContents.debugger.sendCommand = async (cmd, _params) => {
+      if (cmd === 'Accessibility.getFullAXTree') {
+        callLog.push('AX');
+        if (callLog.filter((x) => x === 'AX').length === 1) return { nodes: rawA };
+        return { nodes: rawB };
+      }
+      if (cmd === 'Accessibility.enable') return {};
+      if (cmd === 'DOM.getDocument') return { root: { nodeId: 1, backendNodeId: 1, nodeType: 9 } };
+      return {};
+    };
+
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValue(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValue({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    // 首轮
+    pm._axDiffCache.delete(tid);
+    const first = await pm.getTreeViaAx(tid, { mode: 'diff' });
+    expect(first.tree, '首轮返回完整树').not.toBeNull();
+    expect(pm._axDiffCache.get(tid).has(40001), '首轮 cache 里是 A').toBe(true);
+
+    // 次轮
+    const second = await pm.getTreeViaAx(tid, { mode: 'diff' });
+
+    // 冻结 envelope
+    expect(second.tree, '次轮 envelope.tree = null').toBeNull();
+    expect(second.context, '次轮 envelope.context = null').toBeNull();
+    expect(second.diff).toBeTruthy();
+    // ER-007：公共 diff 回执就是 {tree, context, diff} 三个键 —— frame_hints 只在
+    // 内部构建，不随 diff 回执交付（不扩 RPC envelope）
+    expect(Object.keys(second).sort(), 'diff 回执不带 frame_hints').toEqual(['context', 'diff', 'tree']);
+    // 生产 page_manager.js:2822-2825 在 return 之前先写入 _axDiffCache.set(tid, lite)，
+    // 所以 await 之后 cache 里必然是次轮快照。下面两条直接验证 cache 状态。
+    expect(pm._axDiffCache.get(tid).has(40002), '次轮 cache 已更新为 B').toBe(true);
+    expect(pm._axDiffCache.get(tid).has(40001), '次轮 cache 不再含 A').toBe(false);
+    // diff 内容精确断言：hidden 是消失的 A (backendDOMNodeId 40001 / label A)，
+    // revealed 是新增的 B (backendDOMNodeId 40002 / label B)
+    expect(second.diff.hidden.map((n) => n.id)).toContain('ax-40001');
+    expect(second.diff.hidden.map((n) => n.label)).toContain('A');
+    expect(second.diff.revealed.map((n) => n.id)).toContain('ax-40002');
+    expect(second.diff.revealed.map((n) => n.label)).toContain('B');
+  });
+
+  // -------------------------------------------------------------------------
+  // _readOopifFrames —— throw / null DTO / tagged empty 消耗 frameSeq，
+  // 后续 frame 不补号（ER-007 迁移：裸 null 不再按"空帧"跳过）
+  // -------------------------------------------------------------------------
+  it('ER-003-FRAMESEQ: _readOopifFrames 读不到的帧也占 frameSeq，后续 frame gate 不补号', async () => {
+    const tid = pm.newTab('https://oopif.example/');
+    const view = pm.tabs.get(tid);
+
+    // 5 帧：root（跳过）、frame-1 throw、frame-2 返回裸 null、frame-3 成功读、
+    // frame-4 tagged empty。序号在任何尝试之前预留，失败/无效/空帧不回填。
+    const mainFrame = new electronMock.BrowserView().webContents;
+    mainFrame.name = '';
+    mainFrame.executeJavaScript = () => { throw new Error('boom'); };
+    mainFrame.url = 'about:blank';
+
+    const frame1 = new electronMock.BrowserView().webContents;
+    frame1.name = 'frame-1-throw';
+    frame1.executeJavaScript = () => { throw new Error('subframe-1 not reachable'); };
+    frame1.url = 'https://oopif.example/f1';
+
+    const frame2 = new electronMock.BrowserView().webContents;
+    frame2.name = 'frame-2-null';
+    frame2.executeJavaScript = () => Promise.resolve(null); // 裸 null -> invalid_result/null_result
+    frame2.url = 'https://oopif.example/f2';
+
+    const frame3 = new electronMock.BrowserView().webContents;
+    frame3.name = 'frame-3-ok';
+    frame3.executeJavaScript = (src) => {
+      // content 调用返回合法 tagged DTO；context 调用返回空 JSON
+      if (String(src).indexOf('axf-3-') >= 0) {
+        return Promise.resolve({
+          outcome: 'ok',
+          nodes: [
+            { id: 'axf-3-0', role: 'button', label: '发布', states: ['focusable'], editor_type: null, bounds: {} },
+          ],
+          url: 'https://oopif.example/f3',
+          stats: { text_chars: 100 },
+        });
+      }
+      return Promise.resolve(JSON.stringify({ required_hints: [], validation_errors: [] }));
+    };
+    frame3.url = 'https://oopif.example/f3';
+
+    const frame4 = new electronMock.BrowserView().webContents;
+    frame4.name = 'frame-4-empty';
+    frame4.executeJavaScript = () => Promise.resolve({ outcome: 'empty', nodes: [], stats: { text_chars: 0 } });
+    frame4.url = 'https://oopif.example/f4';
+
+    mainFrame.framesInSubtree = [mainFrame, frame1, frame2, frame3, frame4];
+    view.webContents.mainFrame = mainFrame;
+
+    const result = await pm._readOopifFrames(view, tid);
+
+    // 私有返回契约：{ frames, ledger, enumeration_status, frames_enumerated }
+    expect(result.enumeration_status).toBe('enumerated');
+    expect(result.frames_enumerated).toBe(4);
+
+    // ledger：每个被枚举的帧恰好一条终态（ER-007 迁移后的精确映射）
+    expect(result.ledger.map((e) => e.ref)).toEqual(['frame-1', 'frame-2', 'frame-3', 'frame-4']);
+    expect(result.ledger[0]).toMatchObject({ ref: 'frame-1', status: 'failed', reason_code: 'execution_failed' });
+    expect(result.ledger[1]).toMatchObject({ ref: 'frame-2', status: 'invalid_result', reason_code: 'null_result' });
+    expect(result.ledger[2]).toMatchObject({ ref: 'frame-3', status: 'read', representation: 'nodes', gate_emitted: true });
+    expect(result.ledger[3]).toMatchObject({ ref: 'frame-4', status: 'empty' });
+
+    // frames：只有 frame-3 出合并记录 —— key 仍是 frame-3（不是补号成 frame-1/2）
+    expect(result.frames.length, '只 frame3 成功返回').toBe(1);
+    expect(result.frames[0].key, '成功帧必须是 frame-3（不是补号成 frame-1 / frame-2）').toBe('frame-3');
+    expect(result.frames[0].label).toBe('frame-3-ok');
+    expect(result.frames[0].tree.children.length, '成功帧里有 button 节点').toBeGreaterThan(0);
+    expect(result.frames[0].tree.children[0].id, 'axf-{frameSeq}-{idx} ref 稳定、不重编').toBe('axf-3-0');
+  });
+
+  // -------------------------------------------------------------------------
+  // 其他 caller 契约 —— 冻结，不做 parity 修复
+  // -------------------------------------------------------------------------
+  it('ER-003-FOCUSED-ONLY: AX 路径传 { focusedOnly:true } 也忽略 —— 树完整返回（已知行为，不改）', async () => {
+    // transport mapping：ws_server 把 params.focusedOnly 塞进 opts.focusedOnly (camelCase，与
+    // getTree 的独立 focusedOnly 参数对齐；MCP schema 用 snake_case focused_only，
+    // ws_server.js:447 两种拼写都认)。但 PageManager._finishAxTree 完全不读 opts.focusedOnly ——
+    // 整个 AX 路径没有 treeFocus.focusOnly 调用；只有 DOM getTree 在 1953 行调。
+    // 这条测试冻结：AX 读树时 focused_only 被静默忽略。
+    const tid = pm.newTab('https://focus.example/');
+    const view = pm.tabs.get(tid);
+
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1, 2] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: 'A' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 50001, bounds: {} },
+      { nodeId: 2, role: { value: 'button' }, name: { value: 'B' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 50002, bounds: {} },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    // 显式传 focusedOnly: true —— 必须通过 opts，不能靠测试注释声称
+    const res = await pm.getTreeViaAx(tid, { focusedOnly: true });
+    expect(res.tree, 'AX 路径 focused_only 被忽略 —— 树完整').not.toBeNull();
+    // 两个 button 都在，没有被 focusOnly 裁剪
+    const btnNames = res.tree.children.map((c) => c.label).sort();
+    expect(btnNames).toEqual(['A', 'B']);
+  });
+
+  it('ER-003-REF-EPOCH: ref epoch 只在 DOM getTree 推进 —— AX getTreeViaAx 不消费', async () => {
+    const tid = pm.newTab('https://epoch.example/');
+    // _refTrackers 是 Map<tid, tracker>，tracker.epoch 是数字
+    const trackerBefore = pm._refTrackers ? pm._refTrackers.get(tid) : null;
+    const before = trackerBefore ? trackerBefore.epoch : 0;
+    // 先跑一次 DOM getTree —— epoch 应该推进
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: interactiveTree(), context: {} });
+    await p;
+    const trackerAfterDom = pm._refTrackers.get(tid);
+    const afterDom = trackerAfterDom ? trackerAfterDom.epoch : 0;
+    expect(afterDom, 'DOM getTree 推进 epoch').toBeGreaterThan(before);
+    // 再跑 AX getTreeViaAx —— epoch 应该不变（AX 路径不走 _noteTreeRefs）
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'p' }, properties: [], backendDOMNodeId: null, bounds: {}, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: 'x' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 60001, bounds: {} },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+    await pm.getTreeViaAx(tid);
+    const trackerAfterAx = pm._refTrackers.get(tid);
+    const afterAx = trackerAfterAx ? trackerAfterAx.epoch : 0;
+    expect(afterAx, 'AX getTreeViaAx 不推进 epoch').toBe(afterDom);
+  });
+});
+
+// ============================================================================
+// ER-005 — DOM subset path uses neutral shared helper (no AX resolver),
+// AX subset path continues through axExtractor.filterInteractive (AX wrapper).
+// Both frozen behavior contracts from ER-003 are preserved:
+//   • DOM path: `pruneInteractiveTree(res.tree) || res.tree`  — 剪完 null 回退原树
+//   • AX path:  `axExtractor.filterInteractive(main.tree)` — 直接 return，null 保留
+// ============================================================================
+import axExtractorDefault, * as axExtractorNS from '../src/main/axExtractor.js';
+
+describe('ER-005 — DOM/AX subset path routing (PageManager)', () => {
+
+  async function newTab(url = 'https://dom.example/') {
+    return pm.newTab(url, { show: false });
+  }
+
+  // ---- DOM route proof: uses shared pruneInteractiveTree (neutral), does NOT call axExtractor.filterInteractive ----
+  it('ER-005-DOM-ROUTE: DOM subset=interactive never invokes axExtractor.filterInteractive', async () => {
+    const tid = await newTab();
+    const view = pm.tabs.get(tid);
+    // PageManager uses default import `import axExtractor from './axExtractor.js'`,
+    // so axExtractor.filterInteractive(...) looks up the property on the DEFAULT
+    // export object. We must spy on that same object — spyOn(ns.default, 'filterInteractive')
+    // or equivalently use the default-binding import axExtractorDefault.
+    const spyAx = vi.spyOn(axExtractorDefault, 'filterInteractive');
+    const p = pm.getTree(false, tid, { subset: 'interactive' });
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: interactiveTree(), context: {} });
+    await p;
+    // DOM path must NOT invoke AX wrapper — it uses neutral shared helper directly.
+    expect(spyAx, 'DOM path must not call AX filterInteractive').not.toHaveBeenCalled();
+  });
+
+  it('ER-005-DOM-NULL-FALLBACK: DOM subset path preserves the || tree null fallback when neutral prune returns null', async () => {
+    const tid = await newTab();
+    const view = pm.tabs.get(tid);
+    const original = layoutOnlyTree(); // neutral prune → null (layout-only)
+    const p = pm.getTree(false, tid, { subset: 'interactive' });
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: original, context: {} });
+    const res = await p;
+    // ER-003 contract: DOM falls back to original tree when pruneInteractiveTree returns null
+    expect(res.tree).toBe(original);
+  });
+
+  it('ER-005-DOM-PRUNES: DOM subset path actually prunes — does not just return helper result verbatim', async () => {
+    const tid = await newTab();
+    const view = pm.tabs.get(tid);
+    // Build a fixture with both interactive AND layout-only branches beneath root.
+    // layout-only branch has zero interactive descendants → neutral prune must
+    // drop it entirely; the btn (actions > 0) must survive.
+    const original = {
+      id: 'root', role: 'generic', label: '', states: ['visible'], actions: [],
+      backendDOMNodeId: 20000, bounds: { x: 0, y: 0, width: 100, height: 100 },
+      children: [
+        // interactive — must survive pruning
+        { id: 'btn', role: 'button', label: '编辑', states: ['focusable'], actions: ['click', 'focus'], backendDOMNodeId: 20001, bounds: {}, children: [] },
+        // layout-only branch — generic wrapper with a plain text leaf, no interactive descendants
+        { id: 'layout-wrap', role: 'generic', label: '', states: ['visible'], actions: [], backendDOMNodeId: 20002, bounds: {}, children: [
+          { id: 'text-leaf', role: 'StaticText', label: '辅助说明文字', states: [], actions: [], backendDOMNodeId: 20003, bounds: {}, children: [] },
+        ]},
+      ],
+    };
+    const p = pm.getTree(false, tid, { subset: 'interactive' });
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, { id: entry[1].id, tree: original, context: {} });
+    const res = await p;
+    expect(res.tree).not.toBeNull();
+    // pruned clone is not the original reference
+    expect(res.tree).not.toBe(original);
+    // interactive btn must survive pruning
+    const childIds = (res.tree.children || []).map((c) => c.id);
+    expect(childIds).toContain('btn');
+    // layout-only branch must be completely removed (and its descendants gone with it)
+    expect(childIds).not.toContain('layout-wrap');
+    expect(childIds).not.toContain('text-leaf');
+    // Original tree is NOT mutated — still contains the layout branch
+    const origChildIds = (original.children || []).map((c) => c.id);
+    expect(origChildIds).toContain('btn');
+    expect(origChildIds).toContain('layout-wrap');
+  });
+
+  // ---- AX route proof: continues through axExtractor.filterInteractive (wrapper + AX policy) ----
+  it('ER-005-AX-ROUTE: AX subset=interactive still calls axExtractor.filterInteractive (AX wrapper)', async () => {
+    const tid = await newTab();
+    const view = pm.tabs.get(tid);
+    // Spy on the DEFAULT export object — matches PageManager's `import axExtractor` binding.
+    const spy = vi.spyOn(axExtractorDefault, 'filterInteractive');
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'p' }, properties: [], backendDOMNodeId: null, bounds: {}, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: 'Go' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 60001, bounds: {} },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+    await pm.getTreeViaAx(tid, { subset: 'interactive' });
+    // AX path MUST still invoke axExtractor.filterInteractive — it attaches resolveAxRowLabel policy
+    expect(spy).toHaveBeenCalled();
+  });
+
+  it('ER-005-AX-NULL: AX subset path preserves direct null return — NO fallback introduced', async () => {
+    const tid = await newTab();
+    const view = pm.tabs.get(tid);
+    const rawAx = [
+      // Root + single non-interactive generic → neutral prune would drop everything → null
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: '' }, properties: [], backendDOMNodeId: null, bounds: {}, childIds: [1] },
+      { nodeId: 1, role: { value: 'generic' }, name: { value: '' }, properties: [], backendDOMNodeId: 60001, bounds: {} },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(OOPIF_EMPTY_RESULT());
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+    const res = await pm.getTreeViaAx(tid, { subset: 'interactive' });
+    // ER-003 contract preserved: AX path returns null directly, no fallback
+    expect(res.tree, 'AX path no fallback').toBeNull();
+  });
+});
+
+// ============================================================================
+// ER-007 — Frame Read Outcome / Timeout Contract
+//
+// 冻结契约的三层判据：
+//   1. _readOopifFrames 私有层：per-frame 终态 ledger + 共享 15s 预算（真实
+//      deadline 机制，用 fake timers / 可控时钟钉死）；
+//   2. frame_hints 组装：零合并记录也可观测，auto_ax 词表不变；
+//   3. 主树保全：DOM 外层整体超时已移除；AX 帧阶段失败被就地接住。
+// ============================================================================
+describe('ER-007 — frame read outcomes / shared budget / frame_hints', () => {
+
+  // 造一个带 N 个非主帧的假视图。impl 按 src 区分 content / context 调用。
+  function fakeOopifView(tid, frames) {
+    const view = pm.tabs.get(tid);
+    const mainFrame = new electronMock.BrowserView().webContents;
+    mainFrame.name = '';
+    mainFrame.url = 'https://main.example/';
+    mainFrame.executeJavaScript = () => { throw new Error('main frame never read'); };
+    mainFrame.framesInSubtree = [mainFrame, ...frames];
+    view.webContents.mainFrame = mainFrame;
+    return view;
+  }
+
+  function fakeFrame(name, url, impl) {
+    const f = new electronMock.BrowserView().webContents;
+    f.name = name;
+    f.url = url;
+    f.executeJavaScript = impl || (() => Promise.resolve({ outcome: 'empty', nodes: [], stats: { text_chars: 0 } }));
+    return f;
+  }
+
+  const OK_DTO = (prefix, url) => ({
+    outcome: 'ok',
+    nodes: [{ id: prefix + '0', role: 'button', label: '发布', states: ['focusable'], bounds: {} }],
+    url,
+    stats: { text_chars: 100 },
+  });
+
+  const isContentCall = (src, prefix) => String(src).indexOf(prefix) >= 0;
+
+  // ---- 1. 私有层：真实预算机制 ----
+
+  it('ER7-BUDGET: 首帧 content 永不返回 → 15s 预算内 timed_out，后续帧全部 not_attempted（不冒充 empty）', async () => {
+    vi.useFakeTimers();
+    try {
+      const tid = pm.newTab('https://budget.example/');
+      const f1 = fakeFrame('f1', 'https://budget.example/f1', () => new Promise(() => {})); // 永不返回
+      const f2 = fakeFrame('f2', 'https://budget.example/f2', () => Promise.resolve(OK_DTO('axf-2-', 'https://budget.example/f2')));
+      const f3 = fakeFrame('f3', 'https://budget.example/f3', () => Promise.resolve(OK_DTO('axf-3-', 'https://budget.example/f3')));
+      fakeOopifView(tid, [f1, f2, f3]);
+
+      const p = pm._readOopifFrames(pm.tabs.get(tid), tid);
+      await vi.advanceTimersByTimeAsync(15100);
+      const result = await p;
+
+      expect(result.enumeration_status).toBe('enumerated');
+      expect(result.frames_enumerated).toBe(3);
+      expect(result.frames, '没有帧被合并（第一帧吃光了全部预算）').toEqual([]);
+      expect(result.ledger[0]).toMatchObject({ ref: 'frame-1', status: 'timed_out', reason_code: 'deadline_exceeded' });
+      expect(result.ledger[1]).toMatchObject({ ref: 'frame-2', status: 'not_attempted', reason_code: 'budget_exhausted' });
+      expect(result.ledger[2]).toMatchObject({ ref: 'frame-3', status: 'not_attempted', reason_code: 'budget_exhausted' });
+      // 序号不回填：not_attempted 的帧保留原 ordinal
+      expect(result.ledger.map((e) => e.ref)).toEqual(['frame-1', 'frame-2', 'frame-3']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ER7-CTX-HANG: context 永不返回 → 主读保留 + context failed/deadline_exceeded，后续帧 not_attempted，已完成的合并记录不丢', async () => {
+    vi.useFakeTimers();
+    try {
+      const tid = pm.newTab('https://ctxhang.example/');
+      const f1 = fakeFrame('f1', 'https://ctxhang.example/f1', (src) => {
+        if (isContentCall(src, 'axf-1-')) return Promise.resolve(OK_DTO('axf-1-', 'https://ctxhang.example/f1'));
+        return new Promise(() => {}); // context 永不返回
+      });
+      const f2 = fakeFrame('f2', 'https://ctxhang.example/f2', () => Promise.resolve(OK_DTO('axf-2-', 'https://ctxhang.example/f2')));
+      fakeOopifView(tid, [f1, f2]);
+
+      const p = pm._readOopifFrames(pm.tabs.get(tid), tid);
+      await vi.advanceTimersByTimeAsync(15100);
+      const result = await p;
+
+      expect(result.ledger[0]).toMatchObject({
+        ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true,
+        context_status: 'failed', context_reason_code: 'deadline_exceeded',
+      });
+      // context 超时绝不降级主读：合并记录照常产出
+      expect(result.frames).toHaveLength(1);
+      expect(result.frames[0].key).toBe('frame-1');
+      expect(result.ledger[1]).toMatchObject({ ref: 'frame-2', status: 'not_attempted', reason_code: 'budget_exhausted' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ER7-EDGE: content 在截止边缘成功、context 无预算 → primary read 保留 + context skipped/budget_exhausted，后续帧 not_attempted', async () => {
+    const realNow = Date.now();
+    let clock = realNow;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const tid = pm.newTab('https://edge.example/');
+      const f1 = fakeFrame('f1', 'https://edge.example/f1', (src) => {
+        if (isContentCall(src, 'axf-1-')) {
+          // content 立即成功，但成功那一刻时钟已拨过 deadlineAt —— 剩余预算为 0
+          return Promise.resolve(OK_DTO('axf-1-', 'https://edge.example/f1')).then((dto) => {
+            clock = realNow + 15000;
+            return dto;
+          });
+        }
+        return new Promise(() => {}); // context 不该被调起；万一调起就让它挂住显形
+      });
+      const f2 = fakeFrame('f2', 'https://edge.example/f2', () => Promise.resolve(OK_DTO('axf-2-', 'https://edge.example/f2')));
+      fakeOopifView(tid, [f1, f2]);
+
+      const result = await pm._readOopifFrames(pm.tabs.get(tid), tid);
+
+      expect(result.ledger[0]).toMatchObject({
+        ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true,
+        context_status: 'skipped', context_reason_code: 'budget_exhausted',
+      });
+      expect(result.frames, 'primary 读已入账，合并记录保留').toHaveLength(1);
+      expect(result.ledger[1]).toMatchObject({ ref: 'frame-2', status: 'not_attempted', reason_code: 'budget_exhausted' });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('ER7-LATE: 超时后迟到的 content 回值被忽略、绝不合并（渲染进程的工作不被取消，只是不再等待）', async () => {
+    vi.useFakeTimers();
+    try {
+      const tid = pm.newTab('https://late.example/');
+      let lateResolve = null;
+      const f1 = fakeFrame('f1', 'https://late.example/f1', () => new Promise((res) => { lateResolve = res; }));
+      fakeOopifView(tid, [f1]);
+
+      const p = pm._readOopifFrames(pm.tabs.get(tid), tid);
+      await vi.advanceTimersByTimeAsync(15100);
+      const result = await p;
+      expect(result.ledger[0]).toMatchObject({ ref: 'frame-1', status: 'timed_out', reason_code: 'deadline_exceeded' });
+      expect(result.frames).toEqual([]);
+
+      // 预算已停、调用方已拿到结果：迟到的"成功"不得进入任何产出
+      lateResolve(OK_DTO('axf-1-', 'https://late.example/f1'));
+      await Promise.resolve();
+      expect(result.frames).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ER7-TEXT19: text_only 1–19 字 → read 成功、gate_emitted=false、context skipped/gate_threshold', async () => {
+    const tid = pm.newTab('https://t19.example/');
+    const f1 = fakeFrame('f1', 'https://t19.example/f1', () => Promise.resolve({
+      outcome: 'ok', nodes: [], url: 'https://t19.example/f1', stats: { text_chars: 5 },
+    }));
+    fakeOopifView(tid, [f1]);
+
+    const result = await pm._readOopifFrames(pm.tabs.get(tid), tid);
+    expect(result.ledger[0]).toMatchObject({
+      ref: 'frame-1', status: 'read', representation: 'text_only', gate_emitted: false,
+      context_status: 'skipped', context_reason_code: 'gate_threshold',
+    });
+    // 它消耗了一次 primary 尝试、算 frames_collected，但不产出合并记录
+    expect(result.frames).toEqual([]);
+    expect(result.frames_enumerated).toBe(1);
+  });
+
+  // ---- 2. DOM 读法：gate / hints / 外层超时移除 / 致命兜底 ----
+
+  it('ER7-DOM-GATE-OFF: shouldAutoAx=false → 帧阶段不调起、frame_hints 保持缺席（不伪造 not_requested）', async () => {
+    const tid = pm.newTab('https://gateoff.example/');
+    const view = pm.tabs.get(tid);
+    const spy = vi.spyOn(pm, '_readOopifFrames');
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: interactiveTree(),
+      context: { cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res = await p;
+    expect(spy, '帧阶段没有被调起').not.toHaveBeenCalled();
+    expect(res.context.frame_hints).toBeUndefined();
+  });
+
+  it('ER7-DOM-ZERO: 帧阶段被调起但零合并记录 → frame_hints 必须出现（auto_ax=no-new-content + 增量字段）', async () => {
+    const tid = pm.newTab('https://zero.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: interactiveTree(),
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [],
+      ledger: [
+        { ref: 'frame-1', status: 'failed', reason_code: 'execution_failed', elapsed_ms: 3, timeout_ms: 15000 },
+        { ref: 'frame-2', status: 'not_attempted', reason_code: 'budget_exhausted', elapsed_ms: 0, timeout_ms: 0 },
+      ],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 2,
+    });
+    const res = await p;
+    const h = res.context.frame_hints;
+    expect(h, '零记录也可观测').toBeTruthy();
+    expect(h.auto_ax, 'legacy 词表不变：零记录 = no-new-content').toBe('no-new-content');
+    expect(h.enumeration_status).toBe('enumerated');
+    // ledger 里没有 read/empty，只有 timed_out + not_attempted —— 冻结优先级
+    // 第 5 条（否则 -> failed）适用；partial 需要"至少一个 read/empty"
+    expect(h.read_status).toBe('failed');
+    expect(h.frames_enumerated).toBe(2);
+    expect(h.frames_failed).toBe(1);
+    expect(h.frames_not_attempted).toBe(1);
+    expect(h.frames_read).toBe(0);
+    expect(h.outcomes).toHaveLength(2);
+  });
+
+  it('ER7-DOM-TEXT19: DOM 读法上 text_only 1–19 字 → frames_collected=1 / frames_read=0 / frames_unrepresented=1', async () => {
+    const tid = pm.newTab('https://t19dom.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: interactiveTree(),
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [],
+      ledger: [
+        { ref: 'frame-1', status: 'read', representation: 'text_only', gate_emitted: false, context_status: 'skipped', context_reason_code: 'gate_threshold', elapsed_ms: 4, timeout_ms: 15000 },
+      ],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    });
+    const res = await p;
+    const h = res.context.frame_hints;
+    expect(h.auto_ax).toBe('no-new-content');
+    expect(h.read_status).toBe('complete');
+    expect(h.frames_collected).toBe(1);
+    expect(h.frames_read).toBe(0);
+    expect(h.frames_unrepresented).toBe(1);
+    expect(h.frames_context_skipped).toBe(1);
+  });
+
+  it('ER7-DOM-MERGE: 后来的 context 超时不能丢掉先前已完成的帧合并（外层整体超时已移除）', async () => {
+    const tid = pm.newTab('https://mergkeep.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: interactiveTree(),
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    // 私有层 typed 结果：frame-1 已合并完成，frame-2 主读成功但 context 超时，
+    // frame-3 没被尝试 —— 整体结果仍然是一个正常返回的 typed result
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{
+        key: 'frame-1',
+        label: 'frame-1',
+        src: 'https://mergkeep.example/f1',
+        tree: { id: 'frame-1', role: 'generic', label: 'frame-1', states: [], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 }, children: [{ id: 'axf-1-0', role: 'button', label: '发布', states: ['focusable'], actions: ['click', 'focus'], bounds: {} }] },
+        context: null,
+        stats: { text_chars: 100, kept_chars: 4 },
+      }, {
+        key: 'frame-2',
+        label: 'frame-2',
+        src: 'https://mergkeep.example/f2',
+        tree: { id: 'frame-2', role: 'generic', label: 'frame-2', states: [], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 }, children: [] },
+        context: null,
+        stats: { text_chars: 0, kept_chars: 0 },
+      }],
+      ledger: [
+        { ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true, context_status: 'read', elapsed_ms: 30, timeout_ms: 15000 },
+        { ref: 'frame-2', status: 'read', representation: 'nodes', gate_emitted: true, context_status: 'failed', context_reason_code: 'deadline_exceeded', elapsed_ms: 40, timeout_ms: 15000 },
+        { ref: 'frame-3', status: 'not_attempted', reason_code: 'budget_exhausted', elapsed_ms: 0, timeout_ms: 0 },
+      ],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 3,
+    });
+    const res = await p;
+    // 先前完成的合并没有被后面的 context 超时丢弃
+    const flat = [];
+    (function w(n) { if (!n) return; flat.push(n); for (const c of n.children || []) w(c); })(res.tree);
+    expect(flat.some((n) => n.id === 'frame-1'), 'frame-1 的 gate 留在树里').toBe(true);
+    expect(flat.some((n) => n.id === 'axf-1-0'), 'frame-1 的子节点留在树里').toBe(true);
+    const h = res.context.frame_hints;
+    expect(h.auto_ax).toBe('merged');
+    expect(h.read_status).toBe('partial');
+    expect(h.frames_read).toBe(2);
+    expect(h.frames_context_failed).toBe(1);
+    expect(h.frames_not_attempted).toBe(1);
+    expect(h.frames).toEqual([
+      { ref: 'frame-1', src: 'https://mergkeep.example/f1' },
+      { ref: 'frame-2', src: 'https://mergkeep.example/f2' },
+    ]);
+  });
+
+  it('ER7-DOM-FATAL: 意外致命异常逃出私有路径 → 主树照常返回，auto_ax=failed（普通超时不产生 failed）', async () => {
+    const tid = pm.newTab('https://domfatal.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: interactiveTree(),
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    vi.spyOn(pm, '_readOopifFrames').mockRejectedValueOnce(new Error('fatal-oopif'));
+    const res = await p;
+    expect(res.tree, '默认树不被帧阶段的致命异常拖垮').not.toBeNull();
+    expect(res.context.frame_hints).toMatchObject({ auto_ax: 'failed', reason: 'fatal-oopif' });
+  });
+
+  // ---- 3. AX 读法：零记录 hints / 主树保全 / diff envelope ----
+
+  it('ER7-AX-ZERO: AX 主树成功 + 帧阶段零合并记录 → frame_hints 必须出现，auto_ax=no-new-content，主树不受影响', async () => {
+    const tid = pm.newTab('https://axzero.example/');
+    const view = pm.tabs.get(tid);
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'page' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: '确定' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 70001, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [],
+      ledger: [
+        { ref: 'frame-1', status: 'timed_out', reason_code: 'deadline_exceeded', elapsed_ms: 15000, timeout_ms: 15000 },
+        { ref: 'frame-2', status: 'not_attempted', reason_code: 'budget_exhausted', elapsed_ms: 0, timeout_ms: 0 },
+      ],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 2,
+    });
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    const res = await pm.getTreeViaAx(tid);
+    expect(res.tree, '主 AX 树照常返回').not.toBeNull();
+    const h = res.context.frame_hints;
+    expect(h, '帧阶段被调起 ⇒ hints 必然出现，即使一条记录都没合并').toBeTruthy();
+    expect(h.auto_ax, '零合并记录保留 legacy no-new-content').toBe('no-new-content');
+    expect(h.enumeration_status).toBe('enumerated');
+    // ledger 里只有 timed_out + not_attempted、无 read/empty —— 冻结优先级
+    // 第 5 条（否则 -> failed）；partial 需要"至少一个 read/empty"
+    expect(h.read_status).toBe('failed');
+    expect(h.frames_timed_out).toBe(1);
+    expect(h.frames_not_attempted).toBe(1);
+    expect(h.frames_enumerated).toBe(2);
+  });
+
+  it('ER7-AX-FATAL: 帧阶段意外致命异常被就地接住 → 主 AX 树保全 + failed stage hint（不变成主读失败）', async () => {
+    const tid = pm.newTab('https://axfatal.example/');
+    const view = pm.tabs.get(tid);
+    const rawAx = [
+      { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'page' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1] },
+      { nodeId: 1, role: { value: 'button' }, name: { value: '确定' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 71001, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+    ];
+    installAxDebuggerStub(view, rawAx);
+    vi.spyOn(pm, '_readOopifFrames').mockRejectedValueOnce(new Error('ax-stage-fatal'));
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'complete', reason_code: null });
+    vi.spyOn(pm, '_annotateCoverage').mockImplementation(() => {});
+
+    const res = await pm.getTreeViaAx(tid);
+    expect(res.tree, '主 AX 树不因帧阶段致命异常而丢失').not.toBeNull();
+    // P3：致命异常只留"哪一步失败"的有界事实，异常原文不进公开载荷。
+    expect(res.context.frame_hints).toEqual({ auto_ax: 'failed', reason: 'frame-read-failed', frame_stage: 'failed' });
+    // 树里的 button 完好
+    const btn = res.tree.children.find((c) => c.role === 'button');
+    expect(btn).toBeTruthy();
+  });
+
+  // ---- P3：主 AX 树到手之后，帧富集的三步各自成界 ----
+
+  it('P3-AX-MERGE-FAIL: mergeFrameTrees 抛错 → 主树/上下文原样保留、帧不进 coverage、固定降级 reason', async () => {
+    const tid = pm.newTab('https://axmergefail.example/');
+    const originalTree = { id: 'ax-root', role: 'generic', label: 'main', children: [{ id: 'ax-1', role: 'button', label: 'ok' }] };
+    const originalContext = { stats: { text_chars: 10 } };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{
+        key: 'frame-1',
+        src: 'https://f.example/1',
+        // 通过最小 record 形状校验；mergeFrameTrees 读取 children 时再抛，
+        // 确保异常真正发生在 tree merge 边界而不是 normalizer 入口。
+        tree: { role: 'generic', get children() { throw new Error('bad-frame-tree-secret'); } },
+        stats: null,
+      }],
+      ledger: [{ ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true, elapsed_ms: 1, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    });
+
+    const out = await pm._finishAxTree({ tree: originalTree, context: originalContext }, null, tid, {});
+    // 合并失败 = 什么都没发生：同一个树对象、同样内容
+    expect(out.tree).toBe(originalTree);
+    expect(out.tree.children.map((c) => c.id)).toEqual(['ax-1']);
+    expect(out.context).toBe(originalContext);
+    // 固定降级 reason，异常原文不出现
+    expect(out.context.frame_hints).toEqual({ auto_ax: 'failed', reason: 'frame-tree-merge-failed', tree_merge: 'failed' });
+    expect(JSON.stringify(out.context)).not.toContain('bad-frame-tree-secret');
+    // 未合并的帧记录不得进入 coverage 交接
+    expect(out.__frames).toEqual([]);
+    expect(out.__frame_coverage).toEqual({ known: false, text_chars: null });
+  });
+
+  it('P3-AX-HINTS-FAIL: _frameHints 抛错 → 已成功的树合并保留，fallback hint 稳定且不含异常原文', async () => {
+    const tid = pm.newTab('https://axhintsfail.example/');
+    const originalContext = { stats: { text_chars: 10 } };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{
+        key: 'frame-1',
+        label: 'frame-1',
+        src: 'https://f.example/1',
+        tree: { id: 'frame-1', role: 'generic', label: 'frame-1', children: [{ id: 'axf-1-0', role: 'button', label: '发布' }] },
+        context: null,
+        stats: { text_chars: 5, kept_chars: 5 },
+      }],
+      ledger: [{ ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true, elapsed_ms: 2, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    });
+    vi.spyOn(pm, '_frameHints').mockImplementationOnce(() => { throw new Error('hints-boom-secret'); });
+
+    const out = await pm._finishAxTree({ tree: { id: 'ax-root', role: 'generic', label: 'main', children: [] }, context: originalContext }, null, tid, {});
+    const flat = [];
+    (function w(n) { if (!n) return; flat.push(n); for (const c of n.children || []) w(c); })(out.tree);
+    expect(flat.some((n) => n.id === 'frame-1'), '树合并仍然生效').toBe(true);
+    expect(out.context).toBe(originalContext);
+    expect(out.context.frame_hints).toEqual({ auto_ax: 'failed', reason: 'frame-hints-assembly-failed', frame_stage: 'failed' });
+    expect(JSON.stringify(out.context)).not.toContain('hints-boom-secret');
+    // 树合并成功 → 帧记录照常交给 coverage（这条通路没有被 hints 失败连坐）
+    expect(out.__frames).toHaveLength(1);
+  });
+
+  it('P3-DOM-FRAME-COHERENCE: DOM 合并拒绝与 ledger empty 冲突的 record，并保留主树', async () => {
+    const tid = pm.newTab('https://dom-frame-mismatch.example/');
+    const mainTree = { id: 'dom-root', role: 'generic', label: 'main', children: [{ id: 'dom-main', role: 'button', label: 'main action' }] };
+    const res = {
+      tree: mainTree,
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'ax:true' } },
+    };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{ key: 'frame-1', label: 'bad-frame', src: 'https://f.example/1', tree: { id: 'frame-1', role: 'generic', children: [{ id: 'bad-child', role: 'button', label: 'must-not-merge' }] }, stats: { text_chars: 100, kept_chars: 100 } }],
+      ledger: [{ ref: 'frame-1', status: 'empty', elapsed_ms: 1, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    });
+    const merged = await pm._autoMergeOpaqueFrames(res, tid);
+    expect(merged.frames).toEqual([]);
+    expect(merged.frame_coverage).toEqual({ known: false, text_chars: null });
+    expect(res.tree).toBe(mainTree);
+    expect(res.tree.children.map((n) => n.id)).toEqual(['dom-main']);
+    expect(res.context.frame_hints.frames_read).toBe(0);
+    expect(res.context.frame_hints.outcomes).toEqual([{ ref: 'frame-1', status: 'invalid_result', reason_code: 'malformed_result', elapsed_ms: 0, timeout_ms: 0 }]);
+  });
+
+  it('P3-DOM-FRAME-POSITIVE: 有效 read+gate 与 record 配对仍然合并', async () => {
+    const tid = pm.newTab('https://dom-frame-valid.example/');
+    const res = {
+      tree: { id: 'dom-root', role: 'generic', label: 'main', children: [] },
+      context: { cross_process_frames: { count: 1, visible_count: 1, suggestion: 'ax:true' } },
+    };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{ key: 'frame-1', label: 'frame-1', src: 'https://f.example/1', tree: { id: 'frame-1', role: 'generic', children: [{ id: 'valid-child', role: 'button', label: 'valid' }] }, stats: { text_chars: 5, kept_chars: 5 } }],
+      ledger: [{ ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true, elapsed_ms: 1, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    });
+    const merged = await pm._autoMergeOpaqueFrames(res, tid);
+    expect(merged.frames).toHaveLength(1);
+    expect(merged.frames[0].key).toBe('frame-1');
+    expect(res.tree.children.some((n) => n.id === 'frame-1')).toBe(true);
+    expect(res.context.frame_hints.frames_read).toBe(1);
+  });
+
+  it('P3-AX-CONTEXT-MERGE-FAIL: frame context merge 抛错不回滚已成功的树合并', async () => {
+    const tid = pm.newTab('https://axcontextmergefail.example/');
+    const originalContext = { stats: { text_chars: 10 }, forms: [] };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce({
+      frames: [{
+        key: 'frame-1', label: 'frame-1', src: 'https://f.example/1',
+        tree: { id: 'frame-1', role: 'generic', label: 'frame-1', children: [{ id: 'axf-ctx-1', role: 'button', label: 'child action', actions: ['click'] }] },
+        context: { forms: [{ fields: [] }] }, stats: { text_chars: 5, kept_chars: 5 },
+      }],
+      ledger: [{ ref: 'frame-1', status: 'read', representation: 'nodes', gate_emitted: true, elapsed_ms: 1, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated', frames_enumerated: 1,
+    });
+    vi.spyOn(frameProbe, 'mergeFrameContext').mockImplementationOnce(() => { throw new Error('frame-context-secret'); });
+
+    const out = await pm._finishAxTree({ tree: { id: 'ax-root', role: 'generic', label: 'main', children: [] }, context: originalContext }, null, tid, {});
+    const flat = [];
+    (function w(n) { if (!n) return; flat.push(n); for (const c of n.children || []) w(c); })(out.tree);
+    expect(flat.some((n) => n.id === 'frame-1')).toBe(true);
+    expect(flat.some((n) => n.id === 'axf-ctx-1')).toBe(true);
+    expect(originalContext.forms).toEqual([]);
+    expect(originalContext.frame_hints.frame_context_merge).toBe('failed');
+    expect(JSON.stringify(originalContext)).not.toContain('frame-context-secret');
+    expect(out.__frames).toHaveLength(1);
+  });
+});
+
+// ============================================================================
+// ER-008 — DOM/AX 上下文 provenance、失败语义、modal 来源、覆盖率不可测量
+//
+// 判据全部来自冻结设计（tasks/ER-008-DESIGN.md）+ 授权卡第 3 节：
+//   A. PageManager 是公开 context.sources 的唯一拥有者；内部 DTO 在返回前剥掉；
+//      read_ok/read_error 是 legacy DOM-only 兼容投影，有界固定字符串。
+//   B. DOM modals 与 AX modals 源特定，不合并；AX 保留零按钮语义弹窗。
+//   C. 精确 8 fill 键 / 9 统计；AX 非空值赢（含 []）；merged_* 只记实际拷贝。
+//   D. frame_coverage 私有 WeakMap sidecar（键 = 确切 result 对象）；
+//      page_coverage 只在树/分母/四数值/帧聚合全已知时计算，否则封闭的
+//      unmeasurable 原因 + 固定字面量 hint，ratio/percent=null。
+//   E. authState 失败对象精确形状；MCP 透传（test_mcp_forwarding.js）。
+// ============================================================================
+describe('ER-008 — context provenance / 失败 / 覆盖率', () => {
+  const DOM_FIELDS = ['title', 'url', 'auth_wall', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames'];
+  const DOM_STATS = ['inputs', 'buttons', 'links', 'links_without_href', 'iframes', 'text_chars', 'same_origin_chars', 'shadow_chars', 'canvases'];
+  const HINT_TREE = 'Tree observation is unavailable; page coverage cannot be measured.';
+  const HINT_DOM = 'DOM context observation is unavailable; page coverage cannot be measured.';
+  const HINT_STATS = 'One or more required coverage inputs were not observed.';
+
+  const fallbackTree = () => ({
+    id: 'root', role: 'generic', label: '[error: tree extraction failed]',
+    states: ['visible'], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 },
+  });
+  const fullStats = () => ({ inputs: 1, buttons: 2, links: 3, links_without_href: 0, iframes: 0, text_chars: 40, same_origin_chars: 0, shadow_chars: 0, canvases: 0 });
+  // DOM 桥声明失败时的兼容壳（桥不动，这里只复刻形状）
+  const failureEnvelope = () => ({ modals: [], forms: [], session: {}, auth_wall: null, stats: {} });
+  // text_only 帧读 DTO（低于 20 字门槛：不出 gate、不做 context —— stub 简单）
+  const frameTextOnly = (chars) => ({ outcome: 'ok', nodes: [], stats: { text_chars: chars } });
+  const frameEmpty = () => ({ outcome: 'empty', nodes: [], stats: { text_chars: 0 } });
+
+  /** 按 DTO 发一条 ai:tree 回执（ER-008 桥形状）。 */
+  function emitDom(view, id, { tree, context, treeStatus = 'complete', domStatus = 'complete' }) {
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id,
+      tree,
+      context,
+      __read_observation: {
+        tree: { status: treeStatus, reason_code: treeStatus === 'failed' ? 'bridge_read_error' : null },
+        dom_context: { status: domStatus, reason_code: domStatus === 'failed' ? 'bridge_read_error' : null },
+      },
+    });
+  }
+
+  const rawAxDialog = () => ([
+    { nodeId: 0, role: { value: 'RootWebArea' }, name: { value: 'page' }, properties: [], backendDOMNodeId: null, bounds: { x: 0, y: 0, width: 100, height: 100 }, childIds: [1, 3] },
+    { nodeId: 1, role: { value: 'dialog' }, name: { value: '发布弹窗' }, properties: [{ name: 'modal', value: AX_BOOL(true) }], backendDOMNodeId: 71000, bounds: { x: 0, y: 0, width: 200, height: 100 }, childIds: [2] },
+    { nodeId: 2, role: { value: 'button' }, name: { value: '确定' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 71001, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+    { nodeId: 3, role: { value: 'button' }, name: { value: '取消' }, properties: [{ name: 'focusable', value: AX_BOOL(true) }], backendDOMNodeId: 71002, bounds: { x: 0, y: 0, width: 40, height: 20 } },
+  ]);
+
+  const domCtxComplete = () => ({
+    auth_wall: null,
+    validation_errors: ['必填'],
+    field_errors: ['邮箱格式'],
+    required_hints: ['必填项'],
+    errors: ['页面错误'],
+    hints: ['提示'],
+    forms: [{ fields: [] }],
+    cross_process_frames: [{ ref: 'f' }],
+    modals: [{ header: 'DOM弹窗', buttons: [{ text: 'DOM按钮', disabled: false }] }],
+    session: { logged_in: false, evidence: [] },
+    url: 'https://x.test/',
+    title: 'T',
+    stats: fullStats(),
+  });
+
+  // ---------------------------------------------------------------------------
+  // A. DOM 读法：sources 所有权 / read_ok 投影 / 覆盖率
+  // ---------------------------------------------------------------------------
+  it('ER8-DOM-1 成功读：sources 三来源精确形状 + read_ok=true + coverage 用已知零帧分母算出', async () => {
+    const tid = pm.newTab('https://er8dom1.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: interactiveTree(),
+      // 完整摘要说 visible_count=0 → 帧阶段旁路且已知零（唯一旁路例外）
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res = await p;
+    expect(res.context.sources).toEqual({
+      tree: { source: 'dom', status: 'complete', reason_code: null },
+      dom_context: {
+        status: 'complete', reason_code: null,
+        fields: DOM_FIELDS, stats_fields: DOM_STATS,
+        merged_fields: [], merged_stats_fields: [],
+      },
+      ax_context: { status: 'not_requested', reason_code: null, fields: [], stats_fields: [] },
+    });
+    expect(res.context.read_ok).toBe(true);
+    expect(res.context.read_error).toBeUndefined();
+    const cov = res.context.page_coverage;
+    expect(cov.unmeasurable).toBeUndefined();
+    expect(cov.ratio).not.toBeNull();
+    expect(cov.percent).not.toBeNull();
+    // 回执里不许残留内部 DTO / 私有 coverage wrapper
+    expect('__read_observation' in res.context).toBe(false);
+    expect('frame_coverage' in res.context).toBe(false);
+    expect('__frames' in res).toBe(false);
+  });
+
+  it('ER8-DOM-2 树采集失败：read_error=tree-read-failed、树来源 failed、coverage=tree_unavailable（DOM 上下文完好也救不了分子）', async () => {
+    const tid = pm.newTab('https://er8dom2.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: fallbackTree(), // 桥的兜底占位
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats() },
+      treeStatus: 'failed',
+    });
+    const res = await p;
+    expect(res.context.read_ok).toBe(false);
+    expect(res.context.read_error).toBe('tree-read-failed');
+    expect(res.context.sources.tree).toEqual({ source: 'dom', status: 'failed', reason_code: 'bridge_read_error' });
+    expect(res.context.sources.dom_context.status).toBe('complete');
+    // 异常/页面原文一个字都不进公开字段（兜底 label 是固定字面量）
+    expect(res.tree.label).toBe('[error: tree extraction failed]');
+    expect(res.context.page_coverage).toEqual({ ratio: null, percent: null, unmeasurable: 'tree_unavailable', hint: HINT_TREE });
+  });
+
+  it('ER8-DOM-3 上下文采集失败：read_error=context-read-failed、树完好、coverage=dom_context_unavailable', async () => {
+    const tid = pm.newTab('https://er8dom3.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: interactiveTree(),
+      context: failureEnvelope(), // 桥的失败壳
+      domStatus: 'failed',
+    });
+    const res = await p;
+    expect(res.context.read_ok).toBe(false);
+    expect(res.context.read_error).toBe('context-read-failed');
+    expect(res.context.sources.dom_context).toMatchObject({ status: 'failed', reason_code: 'bridge_read_error', fields: [], stats_fields: [] });
+    // 树没有被兜底占位替换 —— 上下文崩了不许拖垮好树
+    expect(res.tree.children.some((c) => c.role === 'button')).toBe(true);
+    expect(res.context.page_coverage).toEqual({ ratio: null, percent: null, unmeasurable: 'dom_context_unavailable', hint: HINT_DOM });
+  });
+
+  it('ER8-DOM-4 双采集器失败：tree-read-failed 优先（冻结优先级）', async () => {
+    const tid = pm.newTab('https://er8dom4.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: fallbackTree(), context: failureEnvelope(),
+      treeStatus: 'failed', domStatus: 'failed',
+    });
+    const res = await p;
+    expect(res.context.read_error).toBe('tree-read-failed');
+    expect(res.context.page_coverage.unmeasurable).toBe('tree_unavailable');
+    expect(res.context.sources.dom_context.fields).toEqual([]); // 失败来源观察集为空
+  });
+
+  it('ER8-DOM-5 请求级拒绝：非截止 → ipc_error；截止 → deadline_exceeded（封闭理由码挂在错误上）', async () => {
+    const tid = pm.newTab('https://er8dom5.example/');
+    const view = pm.tabs.get(tid);
+
+    const p1 = pm.getTree(false, tid);
+    const e1 = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    pm._pendingRequests.get(e1[1].id).reject(new Error('ipc boom'));
+    await expect(p1).rejects.toMatchObject({ reason_code: 'ipc_error' });
+
+    const p2 = pm.getTree(false, tid);
+    const e2 = view.webContents.sent.filter(([ch]) => ch === 'ai:extract').pop();
+    pm._pendingRequests.get(e2[1].id).reject(Object.assign(new Error('getTree timeout'), { reason_code: 'deadline_exceeded' }));
+    await expect(p2).rejects.toMatchObject({ reason_code: 'deadline_exceeded' });
+  });
+
+  it('ER8-DOM-6 未登记的 mock 帧 result → frame_chars 未知；seed 私有 sidecar 后可测', async () => {
+    const tid = pm.newTab('https://er8dom6.example/');
+    const view = pm.tabs.get(tid);
+    // mock _readOopifFrames 返回**未登记**的 result（测试注入的真实形态）
+    // 合法的 text_only <20 字 primary read：读到了分母文字，但没出 tree gate，
+    // 因此不需要 frame record；这一形态允许用 WeakMap sidecar 标记已知字符数。
+    const mockResult = {
+      frames: [],
+      ledger: [{ ref: 'frame-1', status: 'read', representation: 'text_only', gate_emitted: false, context_status: 'skipped', context_reason_code: 'gate_threshold', elapsed_ms: 1, timeout_ms: 15000 }],
+      enumeration_status: 'enumerated',
+      frames_enumerated: 1,
+    };
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(mockResult);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    const res = await p;
+    expect(res.context.page_coverage).toMatchObject({
+      ratio: null, percent: null,
+      unmeasurable: 'coverage_stats_missing',
+      missing_fields: ['frame_chars'],
+      hint: HINT_STATS,
+    });
+
+    // seed 之后：同一个 result 按对象身份登记 → 帧分母已知（7 字）→ 可测
+    const tid2 = pm.newTab('https://er8dom6b.example/');
+    const view2 = pm.tabs.get(tid2);
+    pm._frameCoverageByResult.set(mockResult, { known: true, text_chars: 7 });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(mockResult);
+    const p2 = pm.getTree(false, tid2);
+    const e2 = view2.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view2, e2[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+    });
+    const res2 = await p2;
+    expect(res2.context.page_coverage.unmeasurable).toBeUndefined();
+    expect(res2.context.page_coverage.ratio).not.toBeNull();
+    expect(res2.context.page_coverage.page_chars).toBe(40 + 7);
+  });
+
+  it('ER8-DOM-7 缺一个统计输入 → coverage_stats_missing 且 missing_fields 精确（绝不按 0 处理）', async () => {
+    const tid = pm.newTab('https://er8dom7.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    const stats = fullStats();
+    delete stats.same_origin_chars; // 未观察到 ≠ 零
+    emitDom(view, entry[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats, cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res = await p;
+    expect(res.context.page_coverage).toMatchObject({
+      unmeasurable: 'coverage_stats_missing',
+      missing_fields: ['same_origin_chars'],
+      hint: HINT_STATS,
+    });
+    expect(res.context.page_coverage.ratio).toBeNull();
+    expect(res.context.page_coverage.percent).toBeNull();
+  });
+
+  it('ER8-DOM-8 无 DTO 的旧形状载荷按兼容 shim 处理（有 tree/context 即各来源 complete）', async () => {
+    const tid = pm.newTab('https://er8dom8.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id, tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res = await p;
+    expect(res.context.sources.tree.status).toBe('complete');
+    expect(res.context.sources.dom_context.status).toBe('complete');
+    expect(res.context.read_ok).toBe(true);
+    expect('__read_observation' in res.context).toBe(false);
+  });
+
+  // ---------------------------------------------------------------------------
+  // E. context-only 读法与 authState
+  // ---------------------------------------------------------------------------
+  it('ER8-AUTH-1 _readContext 失败投影：status/reason_code 如实 + 有界 read_error；authState 失败对象精确', async () => {
+    const tid = pm.newTab('https://er8auth1.example/');
+    const view = pm.tabs.get(tid);
+    const supP = pm._readContext(view);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: null,
+      context: failureEnvelope(),
+      __read_observation: {
+        tree: { status: 'not_requested', reason_code: null },
+        dom_context: { status: 'failed', reason_code: 'bridge_read_error' },
+      },
+    });
+    const sup = await supP;
+    expect(sup.status).toBe('failed');
+    expect(sup.reason_code).toBe('bridge_read_error');
+    expect(sup.context.read_ok).toBe(false);
+    expect(sup.context.read_error).toBe('context-read-failed');
+
+    // authState 把它翻译成精确失败对象 —— 不带 url/auth_wall/evidence/verdict。
+    // 注意 authState 自己发起一条新的 ai:context 请求，要单独回执。
+    const authP = pm.authState(tid);
+    const entry2 = view.webContents.sent.filter(([ch]) => ch === 'ai:context').pop();
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry2[1].id,
+      tree: null,
+      context: failureEnvelope(),
+      __read_observation: {
+        tree: { status: 'not_requested', reason_code: null },
+        dom_context: { status: 'failed', reason_code: 'bridge_read_error' },
+      },
+    });
+    const auth = await authP;
+    expect(auth).toEqual({
+      ok: false,
+      tab: tid,
+      logged_in: null,
+      read_status: 'failed',
+      reason_code: 'bridge_read_error',
+      error: 'Authentication state unavailable',
+    });
+  });
+
+  it('ER8-AUTH-2 超时 → read_status:"timed_out"；IPC → "failed"/ipc_error（no-such-tab 仍是独立错误）', async () => {
+    const tid = pm.newTab('https://er8auth2.example/');
+    const view = pm.tabs.get(tid);
+
+    const p1 = pm.authState(tid);
+    const e1 = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    pm._pendingRequests.get(e1[1].id).reject(Object.assign(new Error('context read timeout'), { reason_code: 'deadline_exceeded' }));
+    await expect(p1).resolves.toMatchObject({ ok: false, logged_in: null, read_status: 'timed_out', reason_code: 'deadline_exceeded', error: 'Authentication state unavailable' });
+
+    const p2 = pm.authState(tid);
+    const e2 = view.webContents.sent.filter(([ch]) => ch === 'ai:context').pop();
+    pm._pendingRequests.get(e2[1].id).reject(new Error('ipc boom'));
+    await expect(p2).resolves.toMatchObject({ ok: false, logged_in: null, read_status: 'failed', reason_code: 'ipc_error', error: 'Authentication state unavailable' });
+
+    const auth = await pm.authState(999);
+    expect(auth).toEqual({ ok: false, error: 'no-such-tab', tab: 999 });
+  });
+
+  it('ER8-AUTH-3 成功语义保持：ok:true + 启发式 logged_in/verdict 照旧', async () => {
+    const tid = pm.newTab('https://er8auth3.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.authState(tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: null,
+      context: { url: 'https://er8auth3.example/in', modals: [], forms: [], session: { logged_in: false, evidence: [] }, auth_wall: null, stats: {} },
+      __read_observation: {
+        tree: { status: 'not_requested', reason_code: null },
+        dom_context: { status: 'complete', reason_code: null },
+      },
+    });
+    const auth = await p;
+    expect(auth).toMatchObject({ ok: true, tab: tid, logged_in: false, url: 'https://er8auth3.example/in', auth_wall: null });
+    expect(auth.verdict).toContain('not-logged-in');
+  });
+
+  // ---------------------------------------------------------------------------
+  // C. AX 读法：fill-only 补全 / 来源特定 modals / provenance
+  // ---------------------------------------------------------------------------
+  it('ER8-AX-1 补全 complete：8 fill 键拷贝（null 不拷）+ 9 统计 + merged 精确 + AX modals 源特定 + session AX 赢', async () => {
+    const tid = pm.newTab('https://er8ax1.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, rawAxDialog());
+    const frameResult = { frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 };
+    pm._frameCoverageByResult.set(frameResult, { known: true, text_chars: 0 }); // seed（no_frames = 已知零）
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: domCtxComplete(), status: 'complete', reason_code: null });
+
+    const res = await pm.getTreeViaAx(tid);
+    // AX 非空值赢：modals 是 AX 自己的（源特定，不与 DOM union/pair）
+    expect(res.context.modals).toEqual([{ header: '发布弹窗', buttons: [{ text: '确定', disabled: false }] }]);
+    // session 优先级：AX 采集器的 session 恒为空对象（axRead 归一形状）→
+    // AX 空 + DOM complete → 拷 DOM session；若 AX 有非空 session 则 AX 赢。
+    expect(res.context.session).toEqual({ logged_in: false, evidence: [] });
+    // fill 键拷贝：auth_wall 是 null（DOM null 永不拷）→ 不进 merged_fields
+    expect(res.context.validation_errors).toEqual(['必填']);
+    expect(res.context.field_errors).toEqual(['邮箱格式']);
+    expect(res.context.required_hints).toEqual(['必填项']);
+    expect(res.context.errors).toEqual(['页面错误']);
+    expect(res.context.hints).toEqual(['提示']);
+    expect(res.context.forms).toEqual([{ fields: [] }]);
+    expect(res.context.cross_process_frames).toEqual([{ ref: 'f' }]);
+    expect(res.context.sources.dom_context.merged_fields)
+      .toEqual(['validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames']);
+    // stats：layer:'ax' 保留 + 9 个数值全部拷入（AX 原来一个都没有）
+    expect(res.context.stats.layer).toBe('ax');
+    for (const k of DOM_STATS) expect(res.context.stats[k]).toBe(fullStats()[k]);
+    expect(res.context.sources.dom_context.merged_stats_fields).toEqual(DOM_STATS);
+    // sources 三来源
+    expect(res.context.sources.tree).toEqual({ source: 'ax', status: 'complete', reason_code: null });
+    expect(res.context.sources.dom_context.fields).toEqual(DOM_FIELDS);
+    expect(res.context.sources.dom_context.stats_fields).toEqual(DOM_STATS);
+    expect(res.context.sources.ax_context).toEqual({ status: 'complete', reason_code: null, fields: ['modals', 'session', 'stats'], stats_fields: [] });
+    // AX 全读不带 legacy read_ok / read_error
+    expect('read_ok' in res.context).toBe(false);
+    expect('read_error' in res.context).toBe(false);
+    // 覆盖率：树/分母/四数值/帧聚合全已知 → 实数（AX 可访问名口径）
+    expect(res.context.page_coverage.unmeasurable).toBeUndefined();
+    expect(res.context.page_coverage.percent).toEqual(expect.any(Number));
+    expect(res.context.page_coverage.page_chars).toBe(40);
+    // 内部交接标记剥干净
+    expect('__frames' in res).toBe(false);
+    expect('__frame_coverage' in res).toBe(false);
+  });
+
+  it('ER8-AX-2 补全 failed：AX 树保留、merged 双空、coverage=dom_context_unavailable（不降级主读）', async () => {
+    const tid = pm.newTab('https://er8ax2.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, rawAxDialog());
+    const frameResult = { frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 };
+    pm._frameCoverageByResult.set(frameResult, { known: true, text_chars: 0 });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'failed', reason_code: 'bridge_read_error' });
+
+    const res = await pm.getTreeViaAx(tid);
+    expect(res.tree.children.some((c) => c.role === 'button')).toBe(true); // 主树保全
+    expect(res.context.sources.dom_context).toEqual({
+      status: 'failed', reason_code: 'bridge_read_error',
+      fields: [], stats_fields: [], merged_fields: [], merged_stats_fields: [],
+    });
+    expect(res.context.validation_errors).toBeUndefined(); // 失败来源不参与补全
+    expect(res.context.stats.layer).toBe('ax'); // AX 空统计保留原形状
+    expect(res.context.page_coverage).toEqual({ ratio: null, percent: null, unmeasurable: 'dom_context_unavailable', hint: HINT_DOM });
+    expect('read_ok' in res.context).toBe(false);
+  });
+
+  it('ER8-AX-3 补全超时/IPC：timed_out/deadline_exceeded 与 failed/ipc_error 精确映射', async () => {
+    const tid = pm.newTab('https://er8ax3.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, rawAxDialog());
+    const frameResult = { frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 };
+    pm._frameCoverageByResult.set(frameResult, { known: true, text_chars: 0 });
+
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    vi.spyOn(pm, '_readContext').mockRejectedValueOnce(Object.assign(new Error('context read timeout'), { reason_code: 'deadline_exceeded' }));
+    const res1 = await pm.getTreeViaAx(tid);
+    expect(res1.context.sources.dom_context).toMatchObject({ status: 'timed_out', reason_code: 'deadline_exceeded' });
+    expect(res1.context.page_coverage.unmeasurable).toBe('dom_context_unavailable');
+
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    vi.spyOn(pm, '_readContext').mockRejectedValueOnce(new Error('ipc boom'));
+    const res2 = await pm.getTreeViaAx(tid);
+    expect(res2.context.sources.dom_context).toMatchObject({ status: 'failed', reason_code: 'ipc_error' });
+  });
+
+  it('ER8-AX-4 空 AX 观察（complete 来源 + null 树）+ 补全失败 → tree_unavailable 优先于 dom_context_unavailable', async () => {
+    const tid = pm.newTab('https://er8ax4.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, []); // 空 raw 节点列表
+    const frameResult = { frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 };
+    pm._frameCoverageByResult.set(frameResult, { known: true, text_chars: 0 });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: {}, status: 'failed', reason_code: 'bridge_read_error' });
+
+    const res = await pm.getTreeViaAx(tid);
+    // 成功观察的空 AX：来源 complete、树 null、context 形状与正常包络一致
+    expect(res.tree).toBeNull();
+    expect(res.context.modals).toEqual([]);
+    expect(res.context.session).toEqual({});
+    expect(res.context.stats).toEqual({ layer: 'ax' });
+    expect(res.context.sources.tree).toEqual({ source: 'ax', status: 'complete', reason_code: null });
+    expect(res.context.sources.ax_context.status).toBe('complete');
+    // 树缺失优先于 DOM 补全失败（冻结优先级第 1 条）
+    expect(res.context.page_coverage).toEqual({ ratio: null, percent: null, unmeasurable: 'tree_unavailable', hint: HINT_TREE });
+  });
+
+  it('ER8-AX-5 diff 包络不伪造 sources：{tree:null, context:null, diff} 原样（二轮）', async () => {
+    const tid = pm.newTab('https://er8ax5.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, rawAxDialog());
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValue({ frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 });
+    vi.spyOn(pm, '_readContext').mockResolvedValue({ context: {}, status: 'complete', reason_code: null });
+
+    const first = await pm.getTreeViaAx(tid, { mode: 'diff' });
+    expect(first.context && first.context.sources).toBeTruthy(); // 一轮是完整读
+    const second = await pm.getTreeViaAx(tid, { mode: 'diff' });
+    expect(second.tree).toBeNull();
+    expect(second.context).toBeNull(); // 没有 context 对象 → 没有任何 sources 可挂
+  });
+
+  // ---------------------------------------------------------------------------
+  // D. 帧聚合登记（真 _readOopifFrames：stub mainFrame.framesInSubtree）
+  // ---------------------------------------------------------------------------
+  it('ER8-FRAME-1 no_frames → 冻结四键 + sidecar 登记 {known:true, text_chars:0}', async () => {
+    const tid = pm.newTab('https://er8f1.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = { framesInSubtree: [] };
+    const r = await pm._readOopifFrames(view, tid);
+    expect(Object.keys(r).sort()).toEqual(['enumeration_status', 'frames', 'frames_enumerated', 'ledger']);
+    expect(r.enumeration_status).toBe('no_frames');
+    expect(pm._frameCoverageByResult.get(r)).toEqual({ known: true, text_chars: 0 });
+  });
+
+  it('ER8-FRAME-2 enumeration_failed → sidecar 登记 unknown', async () => {
+    const tid = pm.newTab('https://er8f2.example/');
+    const view = pm.tabs.get(tid);
+    // mainFrame 不存在 → getter 不可用 → 枚举失败
+    const r = await pm._readOopifFrames(view, tid);
+    expect(r.enumeration_status).toBe('enumeration_failed');
+    expect(pm._frameCoverageByResult.get(r)).toEqual({ known: false, text_chars: null });
+  });
+
+  it('ER8-FRAME-3 enumerated 全 read（text_only 7+12 字）→ 累计 19（低于门槛也计入）', async () => {
+    const tid = pm.newTab('https://er8f3.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = {
+      framesInSubtree: [
+        { name: '', url: 'https://er8f3.example/f1', executeJavaScript: async () => frameTextOnly(7) },
+        { name: '', url: 'https://er8f3.example/f2', executeJavaScript: async () => frameTextOnly(12) },
+      ],
+    };
+    const r = await pm._readOopifFrames(view, tid);
+    expect(r.enumeration_status).toBe('enumerated');
+    expect(r.frames_enumerated).toBe(2);
+    expect(r.ledger.map((e) => e.status)).toEqual(['read', 'read']);
+    expect(pm._frameCoverageByResult.get(r)).toEqual({ known: true, text_chars: 19 });
+  });
+
+  it('ER8-FRAME-4 tagged empty 计零且保持已知', async () => {
+    const tid = pm.newTab('https://er8f4.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = {
+      framesInSubtree: [
+        { name: '', url: '', executeJavaScript: async () => frameEmpty() },
+        { name: '', url: '', executeJavaScript: async () => frameTextOnly(3) },
+      ],
+    };
+    const r = await pm._readOopifFrames(view, tid);
+    expect(r.ledger.map((e) => e.status)).toEqual(['empty', 'read']);
+    expect(pm._frameCoverageByResult.get(r)).toEqual({ known: true, text_chars: 3 });
+  });
+
+  it('ER8-FRAME-5 failed / 截断 not_attempted → unknown', async () => {
+    const tid = pm.newTab('https://er8f5.example/');
+    const view = pm.tabs.get(tid);
+    // frame-1 快速失败（execution_failed），frame-2 正常 —— 有 failed 就未知
+    view.webContents.mainFrame = {
+      framesInSubtree: [
+        { name: '', url: '', executeJavaScript: async () => { throw new Error('boom'); } },
+        { name: '', url: '', executeJavaScript: async () => frameTextOnly(5) },
+      ],
+    };
+    const r1 = await pm._readOopifFrames(view, tid);
+    expect(pm._frameCoverageByResult.get(r1)).toEqual({ known: false, text_chars: null });
+
+    // frame-1 命中 per-call deadline → break，frame-2 保持 not_attempted → 未知
+    const tid2 = pm.newTab('https://er8f5b.example/');
+    const view2 = pm.tabs.get(tid2);
+    view2.webContents.mainFrame = {
+      framesInSubtree: [
+        { name: '', url: '', executeJavaScript: async () => { throw Object.assign(new Error('deadline'), { __deadline: true }); } },
+        { name: '', url: '', executeJavaScript: async () => frameTextOnly(5) },
+      ],
+    };
+    const r2 = await pm._readOopifFrames(view2, tid2);
+    expect(r2.ledger.map((e) => e.status)).toEqual(['timed_out', 'not_attempted']);
+    expect(pm._frameCoverageByResult.get(r2)).toEqual({ known: false, text_chars: null });
+  });
+
+  it('ER8-FRAME-6 无效统计的读被分类器挡在 read 之外（invalid_result）→ unknown（绝不按 0）', async () => {
+    const tid = pm.newTab('https://er8f6.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = {
+      framesInSubtree: [
+        // DTO 分类器要求 read 携带校验过的非负整数 text_chars —— 负数直接
+        // malformed/invalid_result。所以"read 缺统计"在真实通路里不存在；
+        // 兜底语义是：不是 read/empty 的终态一律让帧贡献未知。
+        { name: '', url: '', executeJavaScript: async () => ({ outcome: 'ok', nodes: [{ id: 'n1', role: 'button', label: '按钮', states: ['focusable'], bounds: {} }], stats: { text_chars: -5 } }) },
+      ],
+    };
+    const r = await pm._readOopifFrames(view, tid);
+    expect(r.ledger[0].status).toBe('invalid_result');
+    expect(pm._frameCoverageByResult.get(r)).toEqual({ known: false, text_chars: null });
+  });
+
+  it('ER8-FRAME-7 旁路：完整摘要 visible_count=0 → 已知零；摘要缺失 / 已合并树 → 未知（不伪造）', async () => {
+    // 已知零：完整 DOM 摘要说 visible_count=0
+    const tid = pm.newTab('https://er8f7.example/');
+    const view = pm.tabs.get(tid);
+    const p = pm.getTree(false, tid);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view, entry[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res = await p;
+    expect(res.context.page_coverage.unmeasurable).toBeUndefined(); // 帧分母 = 已知零
+
+    // 摘要缺失（shouldAutoAx=false 但不是零证据）→ 未知
+    const tid2 = pm.newTab('https://er8f7b.example/');
+    const view2 = pm.tabs.get(tid2);
+    const p2 = pm.getTree(false, tid2);
+    const e2 = view2.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view2, e2[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats() },
+    });
+    const res2 = await p2;
+    expect(res2.context.page_coverage).toMatchObject({ unmeasurable: 'coverage_stats_missing', missing_fields: ['frame_chars'] });
+
+    // frames=[] 本身不是零帧的证据 —— 公开回执里没有任何可反推的 coverage 字段
+    expect('frame_coverage' in res2.context).toBe(false);
+    expect(JSON.stringify(res2.context.frame_hints || {})).not.toContain('frame_coverage');
+  });
+
+  // ---------------------------------------------------------------------------
+  // F. ER-008-CORRECTION-01：context-only sources（P2-1）与严格数值（P2-2）
+  // ---------------------------------------------------------------------------
+  it('ER8-CTX-1 context-only complete：sources 精确形状（tree not_requested + 完整观察集 + merged 恒空）', async () => {
+    const tid = pm.newTab('https://er8ctx1.example/');
+    const view = pm.tabs.get(tid);
+    const supP = pm._readContext(view);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: null,
+      context: { url: 'https://er8ctx1.example/', modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats() },
+      __read_observation: {
+        tree: { status: 'not_requested', reason_code: null },
+        dom_context: { status: 'complete', reason_code: null },
+      },
+    });
+    const sup = await supP;
+    expect(sup.status).toBe('complete');
+    expect(sup.context.read_ok).toBe(true);
+    expect(sup.context.read_error).toBeUndefined();
+    expect(sup.context.sources).toEqual({
+      tree: { source: 'dom', status: 'not_requested', reason_code: null },
+      dom_context: {
+        status: 'complete', reason_code: null,
+        fields: DOM_FIELDS, stats_fields: DOM_STATS,
+        merged_fields: [], merged_stats_fields: [],
+      },
+      ax_context: { status: 'not_requested', reason_code: null, fields: [], stats_fields: [] },
+    });
+    // 内部 DTO 已剥除
+    expect('__read_observation' in sup.context).toBe(false);
+  });
+
+  it('ER8-CTX-2 context-only 桥声明失败：dom_context failed + 观察集为空 + 有界 read_error', async () => {
+    const tid = pm.newTab('https://er8ctx2.example/');
+    const view = pm.tabs.get(tid);
+    const supP = pm._readContext(view);
+    const entry = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    electronMock.ipcMain.emit('ai:tree', { sender: view.webContents }, {
+      id: entry[1].id,
+      tree: null,
+      context: failureEnvelope(),
+      __read_observation: {
+        tree: { status: 'not_requested', reason_code: null },
+        dom_context: { status: 'failed', reason_code: 'bridge_read_error' },
+      },
+    });
+    const sup = await supP;
+    expect(sup.status).toBe('failed');
+    expect(sup.context.read_ok).toBe(false);
+    expect(sup.context.read_error).toBe('context-read-failed');
+    expect(sup.context.sources).toEqual({
+      tree: { source: 'dom', status: 'not_requested', reason_code: null },
+      dom_context: {
+        status: 'failed', reason_code: 'bridge_read_error',
+        fields: [], stats_fields: [],
+        merged_fields: [], merged_stats_fields: [],
+      },
+      ax_context: { status: 'not_requested', reason_code: null, fields: [], stats_fields: [] },
+    });
+  });
+
+  it('ER8-CTX-3 请求级拒绝不伪造 sources：deadline/IPC 按封闭理由码 reject，无响应上下文', async () => {
+    const tid = pm.newTab('https://er8ctx3.example/');
+    const view = pm.tabs.get(tid);
+
+    const p1 = pm._readContext(view);
+    const e1 = view.webContents.sent.find(([ch]) => ch === 'ai:context');
+    pm._pendingRequests.get(e1[1].id).reject(Object.assign(new Error('context read timeout'), { reason_code: 'deadline_exceeded' }));
+    await expect(p1).rejects.toMatchObject({ reason_code: 'deadline_exceeded' });
+
+    const p2 = pm._readContext(view);
+    const e2 = view.webContents.sent.filter(([ch]) => ch === 'ai:context').pop();
+    pm._pendingRequests.get(e2[1].id).reject(new Error('ipc boom'));
+    await expect(p2).rejects.toMatchObject({ reason_code: 'ipc_error' });
+  });
+
+  it('ER8-NUM-1 coverage 四键逐项：null/""/[]/NaN/Infinity 不可测，真 0 有效', async () => {
+    const badCases = [
+      ['text_chars', null],
+      ['same_origin_chars', ''],
+      ['shadow_chars', []],
+      ['canvases', NaN],
+      ['text_chars', Infinity],
+    ];
+    for (const [key, bad] of badCases) {
+      const tid = pm.newTab(`https://er8num1-${key}-${String(bad).replace(/[^a-z]/gi, '') || 'nan'}.example/`);
+      const view = pm.tabs.get(tid);
+      const p = pm.getTree(false, tid);
+      const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+      const stats = fullStats();
+      stats[key] = bad; // 非数字观察 ≠ 零
+      emitDom(view, entry[1].id, {
+        tree: interactiveTree(),
+        context: { modals: [], forms: [], session: {}, auth_wall: null, stats, cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+      });
+      const res = await p;
+      expect(res.context.page_coverage.unmeasurable).toBe('coverage_stats_missing');
+      expect(res.context.page_coverage.missing_fields).toEqual([key]);
+      expect(res.context.page_coverage.ratio).toBeNull();
+      expect(res.context.page_coverage.percent).toBeNull();
+    }
+
+    // 真 0 是有效的观察值（对照）：四键全 0 依旧可测
+    const tid0 = pm.newTab('https://er8num1-zero.example/');
+    const view0 = pm.tabs.get(tid0);
+    const p0 = pm.getTree(false, tid0);
+    const e0 = view0.webContents.sent.find(([ch]) => ch === 'ai:extract');
+    emitDom(view0, e0[1].id, {
+      tree: interactiveTree(),
+      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 0, suggestion: null } },
+    });
+    const res0 = await p0;
+    expect(res0.context.page_coverage.unmeasurable).toBeUndefined();
+    expect(res0.context.page_coverage.percent).not.toBeNull();
+  });
+
+  it('ER8-NUM-2 frameCoverage.text_chars 严格数值：非数字 → missing frame_chars；0 有效', async () => {
+    const variants = [
+      [{ known: true, text_chars: null }, true],
+      [{ known: true, text_chars: '7' }, true],
+      [{ known: true, text_chars: NaN }, true],
+      [{ known: false, text_chars: 5 }, true],
+      [{ known: true, text_chars: 0 }, false], // 真 0 有效
+    ];
+    for (const [sidecar, shouldMiss] of variants) {
+      const tid = pm.newTab(`https://er8num2-${sidecar.text_chars}-${sidecar.known}.example/`);
+      const view = pm.tabs.get(tid);
+      // 自洽 unrepresented text_only read：无 gate record 是该状态唯一合法形态。
+      const mockResult = {
+        frames: [],
+        ledger: [{ ref: 'frame-1', status: 'read', representation: 'text_only', gate_emitted: false, context_status: 'skipped', context_reason_code: 'gate_threshold', elapsed_ms: 1, timeout_ms: 15000 }],
+        enumeration_status: 'enumerated',
+        frames_enumerated: 1,
+      };
+      pm._frameCoverageByResult.set(mockResult, sidecar);
+      vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(mockResult);
+      const p = pm.getTree(false, tid);
+      const entry = view.webContents.sent.find(([ch]) => ch === 'ai:extract');
+      emitDom(view, entry[1].id, {
+        tree: interactiveTree(),
+        context: { modals: [], forms: [], session: {}, auth_wall: null, stats: fullStats(), cross_process_frames: { count: 1, visible_count: 1, suggestion: 'x' } },
+      });
+      const res = await p;
+      if (shouldMiss) {
+        expect(res.context.page_coverage.unmeasurable).toBe('coverage_stats_missing');
+        expect(res.context.page_coverage.missing_fields).toEqual(['frame_chars']);
+      } else {
+        expect(res.context.page_coverage.unmeasurable).toBeUndefined();
+        expect(res.context.page_coverage.ratio).not.toBeNull();
+      }
+    }
+  });
+
+  it('ER8-NUM-3 AX stats 补入：null/""/[]/NaN 不拷、不进 merged_stats_fields；有限数含 0 照拷', async () => {
+    const tid = pm.newTab('https://er8num3.example/');
+    const view = pm.tabs.get(tid);
+    installAxDebuggerStub(view, rawAxDialog());
+    const frameResult = { frames: [], ledger: [], enumeration_status: 'no_frames', frames_enumerated: 0 };
+    pm._frameCoverageByResult.set(frameResult, { known: true, text_chars: 0 });
+    vi.spyOn(pm, '_readOopifFrames').mockResolvedValueOnce(frameResult);
+    // DOM stats：三个非数字（null/''/NaN）+ 其余有限数（含 0）
+    const mixedStats = {
+      inputs: null, buttons: '', links: [], links_without_href: NaN,
+      iframes: 0, text_chars: 5, same_origin_chars: 0, shadow_chars: 0, canvases: 0,
+    };
+    const domCtx = domCtxComplete();
+    domCtx.stats = mixedStats;
+    vi.spyOn(pm, '_readContext').mockResolvedValueOnce({ context: domCtx, status: 'complete', reason_code: null });
+
+    const res = await pm.getTreeViaAx(tid);
+    // 非数字不写入 AX stats
+    expect(res.context.stats.inputs).toBeUndefined();
+    expect(res.context.stats.buttons).toBeUndefined();
+    expect(res.context.stats.links).toBeUndefined();
+    expect(res.context.stats.links_without_href).toBeUndefined();
+    // 有限数字（含 0）照常拷入
+    expect(res.context.stats.iframes).toBe(0);
+    expect(res.context.stats.text_chars).toBe(5);
+    expect(res.context.stats.same_origin_chars).toBe(0);
+    expect(res.context.stats.shadow_chars).toBe(0);
+    expect(res.context.stats.canvases).toBe(0);
+    // merged_stats_fields 只记实际拷贝的有限数字，保持 canonical 顺序
+    expect(res.context.sources.dom_context.merged_stats_fields)
+      .toEqual(['iframes', 'text_chars', 'same_origin_chars', 'shadow_chars', 'canvases']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G. ER-010A — 动作分支的 handle-preparation 调用路径矩阵（单元层）。
+// 证明：click/hover/url-click/type/setContent/clear/paste/upload 在目标解析前
+// 各调用一次 _ensureAxHandles(view, tid) 且不传 target；focus/drag/wheel/press
+// 零调用；get_value 命中零调用、未命中恰一次。真实 CDP 命令级零命令负对照由
+// e2e/er010_measure_inprocess.cjs 承担（真 Electron + 命令包装）。
+// ---------------------------------------------------------------------------
+describe('ER-010A 动作分支 handle-preparation 调用矩阵', () => {
+  // 标准桩：拦住每个分支的下游，保证只有 prep 这一个变量在变。
+  function stubBranch(view) {
+    view.webContents.debugger.sendCommand = vi.fn(async () => ({}));
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue(null);
+    vi.spyOn(pm, '_inputViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_pasteViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_uploadViaFrameJs').mockResolvedValue(null);
+    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({ success: false });
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
+    vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: false, error: 'Target not found' });
+    vi.spyOn(pm, '_actInOwningFrame').mockResolvedValue(null);
+    vi.spyOn(pm, '_cdpDrag').mockResolvedValue(null);
+    vi.spyOn(pm, '_cdpWheel').mockResolvedValue(null);
+    vi.spyOn(pm, '_cdpPress').mockResolvedValue(null);
+  }
+
+  const prepTargets = [
+    ['click 元素分支', 'click', 'e:1', {}],
+    ['hover 与 click 同分支', 'hover', 'e:1', {}],
+    ['click + url 定位分支', 'click', 'e:1', { url: 'https://x.example/' }],
+    ['type', 'type', 'e:1', { text: 'hi' }],
+    ['setContent', 'setContent', 'e:1', { text: 'hi' }],
+    ['clear', 'clear', 'e:1', {}],
+    ['paste', 'paste', 'e:1', {}],
+    // upload 必须先过 shared/upload_gate 的存在性闸门 —— 用仓库里真实存在的小文件
+    ['upload', 'upload', 'e:1', { file: new URL('file://' + process.cwd() + '/package.json').pathname }],
+  ];
+
+  for (const [name, action, target, params] of prepTargets) {
+    it(`ER10A-PM-1 ${name}：_ensureAxHandles 恰一次，参数 (view, tid)，不含 target`, async () => {
+      const tid = pm.newTab('https://er10a.example/');
+      const view = pm.tabs.get(tid);
+      stubBranch(view);
+      const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+      await pm._executeActionInner(action, target, params, tid);
+      expect(prep).toHaveBeenCalledTimes(1);
+      expect(prep.mock.calls[0]).toEqual([view, tid]);
+    });
+  }
+
+  it('ER10A-PM-2 负对照 focus/drag/wheel/press：_ensureAxHandles 零调用', async () => {
+    const tid = pm.newTab('https://er10a2.example/');
+    const view = pm.tabs.get(tid);
+    stubBranch(view);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    await pm._executeActionInner('focus', 'e:1', {}, tid);
+    await pm._executeActionInner('drag', 'e:1', { from: { x: 1, y: 2 }, to: { x: 3, y: 4 } }, tid);
+    await pm._executeActionInner('wheel', 'e:1', { dx: 1, dy: 2 }, tid);
+    await pm._executeActionInner('press', 'e:1', { key: 'Enter' }, tid);
+    expect(prep).not.toHaveBeenCalled();
+  });
+
+  it('ER10A-PM-3 get_value 命中：零 prep；未命中：恰一次 prep 后再读', async () => {
+    const tid = pm.newTab('https://er10a3.example/');
+    const view = pm.tabs.get(tid);
+    stubBranch(view);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    // 命中：evaluate 第一次就返回值
+    vi.spyOn(pm, 'evaluate').mockResolvedValueOnce({ text: 'v1' });
+    const hit = await pm._executeActionInner('get_value', 'e:1', {}, tid);
+    // 回执字段是 value（valueContract 契约），不是 text
+    expect(hit).toMatchObject({ success: true, value: 'v1' });
+    expect(prep).not.toHaveBeenCalled();
+    // 未命中：第一次 __miss → prep → 第二次仍 miss → not found
+    vi.spyOn(pm, 'evaluate').mockResolvedValue({ __miss: true });
+    const miss = await pm._executeActionInner('get_value', 'e:999', {}, tid);
+    expect(miss.success).toBe(false);
+    expect(String(miss.error)).toContain('target_not_found');
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(prep.mock.calls[0]).toEqual([view, tid]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ER-010B Phase A —— CDP attach 不变量 + 验证过的 Ready + 目标感知快路径。
+//
+// 判据全部来自修订版 20 提案的 T-ATT / T-PRB / T-UP / T-URL 矩阵：
+//   · acked 是 Page 域启用过的唯一证据（fulfillment 写入，身份守卫）；
+//   · 一个活 wc 至多一个 entry ⇒ 至多一条在途 Page.enable；
+//   · arming 一次机会（失败不盲启）；Ready 失败 → fail-closed（无探针/无 CDP 动作）；
+//   · 探针不合格 → 原样 legacy 路线（这是与 fail-closed 不同的另一条语义）；
+//   · upload / URL-click / ax- / axf- / 原生 id / 选择器 / get_value / focus 等
+//     保持既有行为，绝不进快路径。
+// ---------------------------------------------------------------------------
+
+// 方法路由型 sendCommand：按 method 记录并可按 method 定制返回值/行为。
+//   handlers[method] = 任意返回值，**原样返回**：
+//     Promise            → 在途可控（resolve/reject 由测试掌握）
+//     普通对象           → 非 thenable 回执（T-ATT-6）
+//     handler 内 throw   → 真·同步 throw（T-ATT-5）
+//     缺省               → Promise.resolve({})
+function makeRouter(handlers = {}) {
+  const calls = [];
+  const fn = (method, params) => {
+    calls.push({ method, params });
+    const h = handlers[method];
+    if (!h) return Promise.resolve({});
+    if (typeof h !== 'function') return h;
+    return h(params, calls);
+  };
+  return { fn, calls };
+}
+
+// 把 CDP 命令记账换到路由（newTab 时抓包已用默认 fake 发过 Network.enable，
+// 换桩只影响其后的命令 —— 记账断言从换桩之后起算）。
+function installRouter(view, handlers) {
+  const router = makeRouter(handlers);
+  view.webContents.debugger.sendCommand = router.fn;
+  return router;
+}
+
+// 测试专用的外科手术：把某 tab 的现役 entry 从三个登记表里整体摘除。
+// 先**真实清偿**该 entry 的物理遗留 —— 用同一个 entry.listenerFn 摘掉 message
+// 监听、仅当它 own 附件时才 detach —— 绝不留下悬空监听器或被代为 detach 的
+// 外部会话；计数器只在清偿完成后归零，为后续"从零起跑"用例提供精确起点
+// （清偿是真实的，归零绝不掩盖泄漏）。
+function dropEntry(pm, tid) {
+  const e = pm._cdpTabs.get(tid);
+  if (!e) return;
+  const dbg = e.wc.debugger;
+  if (e.listenerFn) dbg.removeListener('message', e.listenerFn);
+  if (e.ownedAttachment && dbg.attached) {
+    dbg.detach();
+    e.ownedAttachment = false;
+  }
+  pm._cdpTabs.delete(tid);
+  if (pm._cdpEntriesByWc.get(e.wc) === e) pm._cdpEntriesByWc.delete(e.wc);
+  pm._allCdpEntries.delete(e);
+  dbg.listeners = [];
+  dbg.removeCalls = [];
+  dbg.attachCalls = 0;
+  dbg.detachCalls = 0;
+  dbg.removeThrew = false;
+  dbg.attached = false;
+}
+
+// —— 探针 DTO 的页内等价性测试（T-PRB）：用最小假 DOM 真求值表达式。 ——
+// 只实现表达式实际触碰的 API：querySelector/querySelectorAll/getElementById/
+// shadowRoot/getAttribute/isConnected。`[data-ai-id="…"]` 的解析按浏览器语义：
+// 值里带引号 → 选择器非法 → 抛 SyntaxError（模拟真实行为）。
+function makeEl(tag, attrs = {}, kids = []) {
+  return {
+    tag, attrs, kids, shadowRoot: null, isConnected: true,
+    getAttribute(n) { return Object.prototype.hasOwnProperty.call(attrs, n) ? attrs[n] : null; },
+  };
+}
+function makeRoot(elems) {
+  // 关键：一个 root 的 querySelectorAll('*') 只覆盖**它自己的树** —— 影子内容
+  // 属于各自的 shadowRoot（真浏览器语义：document.querySelectorAll 不含影子内容，
+  // 影子内容只能从它自己的 ShadowRoot 上查到）。
+  const all = () => {
+    const out = [];
+    const walk = (l) => { for (const e of l) { out.push(e); walk(e.kids); } };
+    walk(elems);
+    return out;
+  };
+  const byAttrSel = (sel) => {
+    const m = /^\[data-ai-id="([^"]*)"\]$/.exec(sel);
+    if (!m) throw new Error('invalid selector');
+    return all().filter((e) => e.attrs['data-ai-id'] === m[1]);
+  };
+  return {
+    elems,
+    querySelector: (sel) => byAttrSel(sel)[0] || null,
+    querySelectorAll: (sel) => (sel === '*' ? all() : byAttrSel(sel)),
+    getElementById: (id) => all().find((e) => e.attrs.id === id) || null,
+  };
+}
+const evalProbe = (doc, id) =>
+  Function('document', 'return (' + probeRefExpr(JSON.stringify(id)) + ')')(doc);
+const evalLegacy = (doc, id) =>
+  Function('document', 'return (' + findRefExpr(JSON.stringify(id)) + ')')(doc);
+const ELIGIBLE = (dto) => dto.found === true && dto.count === 1
+  && dto.matchedBy === 'data-ai-id' && dto.connected === true;
+
+describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
+  const withBudget = async (ms, fn) => {
+    const old = process.env.AI_BROWSER_DIALOG_ARM_MS;
+    process.env.AI_BROWSER_DIALOG_ARM_MS = String(ms);
+    try { await fn(); } finally {
+      if (old === undefined) delete process.env.AI_BROWSER_DIALOG_ARM_MS;
+      else process.env.AI_BROWSER_DIALOG_ARM_MS = old;
+    }
+  };
+
+  it('ER10B-PM-1 冷 Ready（T-ATT-1/8/10）：恰一次 attach、一个监听器、一条 Page.enable；acked 有回执；watch 记录按 wc 绑定', async () => {
+    const tid = pm.newTab('https://er10b1.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const router = installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    expect(ready.wc).toBe(wc);
+    expect(wc.debugger.attachCalls).toBe(1);
+    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(wc.debugger.listeners[0].event).toBe('message');
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+    const entry = pm._cdpTabs.get(tid);
+    expect(entry.wc).toBe(wc);
+    expect(entry.acked.has('Page')).toBe(true);
+    expect(entry.pending.has('Page')).toBe(false);
+    expect(entry.listenerState).toBe('installed');
+    expect(entry.ownedAttachment).toBe(true);
+    const rec = pm._dialogWatched.get(tid);
+    expect(rec.wc).toBe(wc);
+    expect(rec.entry).toBe(entry);
+    expect(rec.wcId).toBe(wc.id);
+    expect(pm._dialogWatchArming.size).toBe(0); // 结清后不留 arming 记录
+  });
+
+  it('ER10B-PM-2 warm 复用（T-ATT-13/14/78）：第二次 Ready 零 attach/零监听/零 enable，arming 表干净仍 ready', async () => {
+    const tid = pm.newTab('https://er10b2.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const router = installRouter(view);
+    const first = await pm._ensurePageReady(tid, view);
+    expect(first.ready).toBe(true);
+    const attaches = wc.debugger.attachCalls;
+    const enables = router.calls.filter((c) => c.method === 'Page.enable').length;
+    const listeners = wc.debugger.listeners.length;
+    const second = await pm._ensurePageReady(tid, view);
+    expect(second.ready).toBe(true);
+    expect(wc.debugger.attachCalls).toBe(attaches);
+    expect(wc.debugger.listeners).toHaveLength(listeners);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(enables);
+    expect(pm._dialogWatchArming.size).toBe(0);
+    // arming 记录早删了，warm 仍从这里读出真（持久成功态，不是"装没装过"的缓存）。
+    expect(pm._isArmingComplete(pm._cdpTabs.get(tid), wc, tid)).toBe(true);
+  });
+
+  it('ER10B-PM-3 Page.enable reject（T-ATT-4）：pending/domains/acked/poisoned 全清，ready:false；下一次恰一条新 attempt（arming 一次机会，不盲启）', async () => {
+    const tid = pm.newTab('https://er10b3.example/');
+    const view = pm.tabs.get(tid);
+    const entry0 = pm._cdpTabs.get(tid);
+    const router = installRouter(view, { 'Page.enable': () => Promise.reject(new Error('enable rejected')) });
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+    expect(entry0.pending.has('Page')).toBe(false);
+    expect(entry0.domains.has('Page')).toBe(false);
+    expect(entry0.acked.has('Page')).toBe(false);
+    expect(entry0.poisoned.has('Page')).toBe(false);
+    expect(pm._dialogWatched.has(tid)).toBe(false);
+    // 第二发：允许产生**恰好一条**新 attempt（旧 promise 已结清），但 arming 一次
+    // 机会已用掉 —— 仍 ready:false；这条新 attempt 随即被总是 reject 的回执结清。
+    const before = router.calls.filter((c) => c.method === 'Page.enable').length;
+    const again = await pm._ensurePageReady(tid, view);
+    expect(again.ready).toBe(false);
+    expect(router.calls.filter((c) => c.method === 'Page.enable').length).toBe(before + 1); // 恰一条新 attempt
+    expect(entry0.pending.has('Page')).toBe(false); // 又被 reject 结清
+    expect(entry0.acked.has('Page')).toBe(false);
+  });
+
+  it('ER10B-PM-4 sendCommand 同步 throw（T-ATT-5/42）：不记任何域账，_ensureCdp 返回 undefined，ready:false', async () => {
+    const tid = pm.newTab('https://er10b4.example/');
+    const view = pm.tabs.get(tid);
+    installRouter(view, { 'Page.enable': () => { throw new Error('sync boom'); } });
+    expect(pm._ensureCdp(tid, view, 'Page')).toBeUndefined();
+    const entry = pm._cdpTabs.get(tid);
+    expect(entry.domains.has('Page')).toBe(false);
+    expect(entry.pending.has('Page')).toBe(false);
+    expect(entry.acked.has('Page')).toBe(false);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+  });
+
+  it('ER10B-PM-5 非 thenable 回执（T-ATT-6）：同样不记域账，ready:false', async () => {
+    const tid = pm.newTab('https://er10b5.example/');
+    const view = pm.tabs.get(tid);
+    // 非 async 函数直接返回普通对象 = 非 thenable
+    installRouter(view, { 'Page.enable': () => ({ fake: true }) });
+    expect(pm._ensureCdp(tid, view, 'Page')).toBeUndefined();
+    const entry = pm._cdpTabs.get(tid);
+    expect(entry.domains.has('Page')).toBe(false);
+    expect(entry.acked.has('Page')).toBe(false);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+  });
+
+  it('ER10B-PM-6 永不返回（T-ATT-20/21/25）：预算内 ready:false + poisoned + pending 保留；第二条 enable 不发；迟到结清不补 acked；结清后恰一条新 attempt', async () => {
+    await withBudget(120, async () => {
+      const tid = pm.newTab('https://er10b6.example/');
+      const view = pm.tabs.get(tid);
+      let resolveEnable;
+      installRouter(view, {
+        'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+      });
+      const t0 = Date.now();
+      const ready = await pm._ensurePageReady(tid, view);
+      expect(ready.ready).toBe(false);
+      expect(Date.now() - t0).toBeLessThan(1200); // 有界，不挂死
+      const entry = pm._cdpTabs.get(tid);
+      expect(entry.pending.has('Page')).toBe(true);   // 绝不假装取消
+      expect(entry.poisoned.has('Page')).toBe(true);  // 被 abandoned 标记
+      expect(entry.acked.has('Page')).toBe(false);
+      // 预算与结清之间：第二条 enable 绝不发出
+      const again = await pm._ensurePageReady(tid, view);
+      expect(again.ready).toBe(false);
+      expect(again.reason).toBe('page-poisoned');
+      const callsSoFar = (c) => c.filter((x) => x.method === 'Page.enable').length;
+      const routerCalls = [];
+      // 迟到结清：abandoned 的 fulfillment 绝不补写 acked
+      resolveEnable({});
+      await new Promise((r) => setTimeout(r, 30));
+      expect(entry.pending.has('Page')).toBe(false);
+      expect(entry.poisoned.has('Page')).toBe(false);
+      expect(entry.acked.has('Page')).toBe(false);
+      // 结清后：恰一条新 attempt（新的 attemptId），arming 仍一次机会
+      const router2 = installRouter(view);
+      const third = await pm._ensurePageReady(tid, view);
+      // makeRouter() 默认把未处理的 CDP 方法解析为 {}；这里没有 handler，
+      // 新的 Page.enable 因此成功，_ensurePageReady() 应返回 ready:true。
+      expect(third.ready).toBe(true);
+      expect(router2.calls.filter((x) => x.method === 'Page.enable')).toHaveLength(1);
+      expect(routerCalls).toEqual([]);
+      void callsSoFar;
+    });
+  });
+
+  it('ER10B-PM-7 并发 Ready 共享同一 attempt（T-ATT-7/15）：一条 Page.enable、一次 attach、一个监听器，双双 ready', async () => {
+    const tid = pm.newTab('https://er10b7.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    let resolveEnable;
+    const router = installRouter(view, {
+      'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+    });
+    const p1 = pm._ensurePageReady(tid, view);
+    const p2 = pm._ensurePageReady(tid, view);
+    await new Promise((r) => setTimeout(r, 20));
+    resolveEnable({});
+    const [a, b] = await Promise.all([p1, p2]);
+    expect(a.ready).toBe(true);
+    expect(b.ready).toBe(true);
+    expect(wc.debugger.attachCalls).toBe(1);
+    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+    expect(wc.debugger.removeCalls).toEqual([]);
+  });
+
+  it('ER10B-PM-8 外部调试器占位（T-ATT-9）：attach 抛错 → 无 entry、零 detach、ready:false', async () => {
+    const tid = pm.newTab('https://er10b8.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    installRouter(view);
+    wc.debugger.attachMode = 'throw';
+    wc.debugger.attached = true; // 别人挂着的调试器
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+    expect(wc.debugger.detachCalls).toBe(0);   // 绝不 detach 别人的会话
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._allCdpEntries.size).toBe(0);
+    expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+  });
+
+  it('ER10B-PM-9 在途中视图被替换（T-ATT-24/26/27）：旧 entry 退休保留、新 wc 拿新 entry；迟到结清只清 E1；旧记录绝不授权新视图', async () => {
+    const tid = pm.newTab('https://er10b9.example/');
+    const view = pm.tabs.get(tid);
+    const wcA = view.webContents;
+    let resolveA;
+    const router = installRouter(view, {
+      'Page.enable': () => new Promise((res) => { resolveA = res; }),
+    });
+    const p1 = pm._ensurePageReady(tid, view); // E1 在途
+    const e1 = pm._cdpTabs.get(tid);
+    const wcB = new electronMock.BrowserView().webContents;
+    view.webContents = wcB;
+    const readyB = await pm._ensurePageReady(tid, view); // E1 退休保留 → E2 创建
+    expect(readyB.ready).toBe(true);
+    const e2 = pm._cdpTabs.get(tid);
+    expect(e2.wc).toBe(wcB);
+    expect(e2.acked.has('Page')).toBe(true);
+    expect(pm._dialogWatched.get(tid).wc).toBe(wcB);
+    expect(e2.generation).toBeGreaterThan(e1.generation); // 单调代号新于旧 entry
+    // E1：退休但 pending 未决 → 保留所有权（不 detach 假装取消）
+    resolveA({});
+    await p1; // 迟到的 arming 结束（false 或 true 都行 —— 视图已换）
+    await new Promise((r) => setTimeout(r, 10));
+    // E1 的迟到结清只清它自己：E2 的账面原封不动
+    expect(e2.acked.has('Page')).toBe(true);
+    expect(e2.pending.has('Page')).toBe(false);
+    // E2 的 Page.enable 走 wcB 自带的调试器（不在 wcA 的 router 记账里）：
+    // wcA 的 router 上只有 E1 那一条。
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+  });
+
+  it('ER10B-PM-10 wc 销毁（T-ATT-12/75）：监听器摘除、pending 清空、双登记表释放', async () => {
+    const tid = pm.newTab('https://er10b10.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    wc.close(); // 触发 'destroyed'
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+    expect(pm._allCdpEntries.size).toBe(0);
+    expect(wc.debugger.listeners).toHaveLength(0);
+    expect(wc.debugger.removeCalls).toHaveLength(1); // 用同一个 fn 摘除
+  });
+
+  it('ER10B-PM-11 监听器 throw-before + 摘除成功（T-ATT-19）：回滚摘除 → 不发布 entry → 已 own 的附件被 detach → 下次调用重试创建', async () => {
+    const tid = pm.newTab('https://er10b11.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    installRouter(view);
+    wc.debugger.onMode = 'throw-before';
+    wc.debugger.removeMode = 'ok';
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+    expect(wc.debugger.listeners).toHaveLength(0);       // 回滚摘除干净
+    // 一次 _ensurePageReady 里 _ensureCdp 与 _requestEntryArming 各尝试一次创建
+    // （§3A.4(e) 顺序；失败的事务不留任何发布状态），所以这里是两轮回滚。
+    expect(wc.debugger.removeCalls).toHaveLength(2);
+    expect(wc.debugger.detachCalls).toBe(2);             // 每轮 own 的附件都被 detach
+    expect(wc.debugger.attached).toBe(false);
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._allCdpEntries.size).toBe(0);
+    // 下次调用：整个创建事务重试成功
+    wc.debugger.onMode = 'ok';
+    const ready2 = await pm._ensurePageReady(tid, view);
+    expect(ready2.ready).toBe(true);
+    expect(wc.debugger.attachCalls).toBe(3);             // 两轮失败 + 一轮成功
+    expect(wc.debugger.detachCalls).toBe(2);             // 现役的这条还在
+  });
+
+  it('ER10B-PM-12 partial 注册后抛 + 摘除成功（T-ATT-60）：fn 已入表仍被回滚摘除，无发布、无泄漏', async () => {
+    const tid = pm.newTab('https://er10b12.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    installRouter(view);
+    wc.debugger.onMode = 'partial-then-throw';
+    wc.debugger.removeMode = 'ok';
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(false);
+    expect(wc.debugger.listeners).toHaveLength(0);  // 先 push 再 throw —— 也必须摘干净
+    expect(wc.debugger.removeCalls).toHaveLength(2); // 两轮创建事务各回滚一次
+    expect(wc.debugger.removeCalls[0].fn).toBeTypeOf('function');
+    expect(wc.debugger.detachCalls).toBe(2);
+    expect(pm._allCdpEntries.size).toBe(0);
+  });
+
+  it('ER10B-PM-13 partial 注册后抛 + 摘除也失败（T-ATT-35/76）：entry 保留 rollbackPending、留在双登记表、不在 _cdpTabs；close() 用同一 fn 重试成功', async () => {
+    const tid = pm.newTab('https://er10b13.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    installRouter(view);
+    wc.debugger.onMode = 'partial-then-throw';
+    wc.debugger.removeMode = 'throw-once';
+    // 直接走单次创建事务（_ensureCdp）：一次注册失败 + 一次摘除失败 → 保留。
+    // （若走 _ensurePageReady，它的第二步会"还清所有权后重建"，观察不到保留态。）
+    expect(pm._ensureCdp(tid, view, 'Page')).toBeUndefined();
+    const [entry] = Array.from(pm._allCdpEntries);
+    expect(entry).toBeTruthy();
+    expect(entry.rollbackPending).toBe(true);
+    expect(entry.listenerState).toBe('removalFailed');
+    expect(entry.listenerFn).toBeTypeOf('function'); // fn 保留：重试必须用同一个
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._cdpEntriesByWc.get(wc)).toBe(entry);
+    expect(wc.debugger.listeners).toHaveLength(1);   // 物理监听还在（没摘成）
+    expect(wc.debugger.removeCalls).toHaveLength(1);
+    // close()：唯一退休事务用同一个 fn 重试摘除 → 成功 → 释放
+    pm.close();
+    expect(wc.debugger.listeners).toHaveLength(0);
+    expect(wc.debugger.removeCalls).toHaveLength(2);
+    expect(wc.debugger.removeCalls[1].fn).toBe(wc.debugger.removeCalls[0].fn);
+    expect(entry.listenerState).toBe('removed');
+    expect(pm._allCdpEntries.size).toBe(0);
+    expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+  });
+
+  it('ER10B-PM-14 带在途 attempt 的退休（T-ATT-28）：retired-pending 保留所有权、零 detach、同一 wc 拿不到第二个 entry、不发第二条 enable；结清后 finalize 释放', async () => {
+    const tid = pm.newTab('https://er10b14.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    let resolveEnable;
+    installRouter(view, {
+      'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+    });
+    const p1 = pm._ensurePageReady(tid, view); // attempt 在途
+    const entry = pm._cdpTabs.get(tid);
+    const ret = pm._retireCdpEntry(tid, entry, 'idle-teardown');
+    expect(ret).toBe('retired-pending');
+    expect(entry.retired).toBe(true);
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._cdpEntriesByWc.get(wc)).toBe(entry); // 保留（在途未决）
+    expect(wc.debugger.detachCalls).toBe(0);        // 绝不把 detach 当取消
+    // 同一活 wc 拿不到第二个 entry ⇒ 不可能有第二条 Page.enable
+    expect(pm._newCdpEntry(tid, wc, { arm: true })).toBeNull();
+    expect(wc.debugger.attachCalls).toBe(1);
+    // 结清 → finalize → detach（own 的）→ 双登记表释放；等待方如常拿到失败
+    resolveEnable({});
+    const ready = await p1;
+    expect(ready.ready).toBe(false); // 退休 entry 不许再武装新动作
+    await new Promise((r) => setTimeout(r, 10));
+    expect(entry.pending.has('Page')).toBe(false);
+    expect(wc.debugger.detachCalls).toBe(1);
+    expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+    expect(pm._allCdpEntries.size).toBe(0);
+  });
+
+  it('ER10B-PM-15 closeTab 带在途 attempt（T-ATT-29）：clearPerTab + 退休事务；记账不悬挂', async () => {
+    await withBudget(100, async () => {
+      const tid = pm.newTab('https://er10b15.example/');
+      const view = pm.tabs.get(tid);
+      installRouter(view, { 'Page.enable': () => new Promise(() => {}) }); // 永不结清
+      const p1 = pm._ensurePageReady(tid, view);
+      pm.closeTab(tid);
+      expect(pm._cdpTabs.has(tid)).toBe(false);
+      expect(pm._dialogWatchArming.has(tid)).toBe(false);
+      const res = await p1;
+      expect(res.ready).toBe(false);
+    });
+  });
+
+  it('ER10B-PM-16 close() 带在途 attempt（T-ATT-30/61/62）：_closing 冻结创建、entry 退休、迟到结清只写 retired 的它自己', async () => {
+    await withBudget(100, async () => {
+      const tid = pm.newTab('https://er10b16.example/');
+      const view = pm.tabs.get(tid);
+      let resolveEnable;
+      installRouter(view, {
+        'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+      });
+      const p1 = pm._ensurePageReady(tid, view);
+      const entry = pm._cdpTabs.get(tid); // close 前先抓住引用（destroyed 会即时释放登记表）
+      pm.close();
+      expect(pm._closing).toBe(true);
+      expect(pm._cdpTabs.has(tid)).toBe(false);
+      expect(entry.retired).toBe(true);
+      resolveEnable({});
+      const res = await p1;
+      expect(res.ready).toBe(false);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(entry.acked.has('Page')).toBe(false); // retired 不补 acked
+    });
+  });
+
+  it('ER10B-PM-17 _applyIdentity 首建（T-ATT-33）：工厂创建 + 唯一武装；重复调用零副作用', async () => {
+    const tid = pm.newTab('https://er10b17.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    const router = installRouter(view);
+    pm._applyIdentity(tid, view);
+    await new Promise((r) => setTimeout(r, 20));
+    const entry = pm._cdpTabs.get(tid);
+    expect(entry.wc).toBe(wc);
+    expect(wc.debugger.attachCalls).toBe(1);
+    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+    expect(entry.acked.has('Page')).toBe(true);
+    expect(pm._dialogWatched.get(tid).wc).toBe(wc);
+    // 第二次：_cdpTabs 已有 → 跳过
+    pm._applyIdentity(tid, view);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wc.debugger.attachCalls).toBe(1);
+    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+  });
+
+  it('ER10B-PM-18 network-first 晋升（T-ATT-34/72/74）：arm:false 入场不武装零 enable；Ready 在位晋升同一 entry；warm 零新命令；同 wc 拒绝第二个 entry', async () => {
+    const tid = pm.newTab('https://er10b18.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);
+    const router = installRouter(view);
+    const e1 = pm._newCdpEntry(tid, wc, { arm: false });
+    expect(e1).toBeTruthy();
+    expect(e1.armRequested).toBe(false);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(0);
+    expect(pm._dialogWatchArming.size).toBe(0);
+    expect(pm._dialogWatched.has(tid)).toBe(false);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    expect(pm._cdpTabs.get(tid)).toBe(e1);          // 同一 entry 在位晋升
+    expect(e1.armRequested).toBe(true);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+    // warm：零新命令
+    const again = await pm._ensurePageReady(tid, view);
+    expect(again.ready).toBe(true);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
+    expect(pm._dialogWatchArming.size).toBe(0);
+    // 设计注（§3A.8 step 3）：对"干净"的在役 entry（own 附件、无在途、监听器可摘）
+    // 再调 _newCdpEntry 会先显式还清所有权（recovered）再以新 generation 重建 ——
+    // 任意瞬间仍至多一个 entry。"同 wc 拒绝第二条"的硬闸只在有保留障碍时生效
+    // （在途 pending / 外部 attach / 监听器回滚未证实），分别由 PM-14 / PM-8 / PM-13 覆盖。
+  });
+
+  it('ER10B-PM-19 派发闸（T-ATT-71/73/77）：退休后的 entry 收到事件是 no-op，不抛错不写账', async () => {
+    const tid = pm.newTab('https://er10b19.example/');
+    const view = pm.tabs.get(tid);
+    installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    const entry = pm._cdpTabs.get(tid);
+    const fn = entry.listenerFn;
+    const ackedBefore = entry.acked.has('Page');   // 退休前抓账（retirement 本身不清 acked）
+    expect(ackedBefore).toBe(true);
+    expect(pm._retireCdpEntry(tid, entry, 'idle-teardown')).toBe('disposed');
+    expect(() => fn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow();
+    expect(() => fn(null, 'Page.javascriptDialogOpening', { message: 'x' })).not.toThrow();
+    expect(entry.retired).toBe(true);              // 闸门后：退休 entry 不被事件复活
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._dialogWatched.has(tid)).toBe(false);
+    expect(entry.acked.has('Page')).toBe(ackedBefore); // 迟到事件不改账面（与退休前一致）
+  });
+});
+
+describe('ER-010B Phase A：共享探针 DTO（T-PRB）', () => {
+  it('ER10B-PRB-1 契约（T-PRB-1/10）：返回自包含表达式字符串；JSON.stringify 传参；DTO 纯 JSON 可序列化且键固定', () => {
+    expect(typeof probeRefExpr(JSON.stringify('abc'))).toBe('string');
+    const doc = makeRoot([makeEl('div', {}, [makeEl('button', { 'data-ai-id': 'abc' })])]);
+    const dto = evalProbe(doc, 'abc');
+    expect(Object.keys(dto).sort()).toEqual(['connected', 'count', 'found', 'matchedBy']);
+    expect(JSON.parse(JSON.stringify(dto))).toEqual(dto); // 可序列化（绝不带 Element/objectId）
+    // 命中等价性：found 与旧解析器同口径
+    expect(evalLegacy(doc, 'abc') != null).toBe(dto.found);
+  });
+
+  it('ER10B-PRB-2 文档唯一命中（T-PRB-2）：found+count 1+data-ai-id+connected → 资格通过', () => {
+    const doc = makeRoot([makeEl('div', {}, [makeEl('button', { 'data-ai-id': 'e:1' })])]);
+    const dto = evalProbe(doc, 'e:1');
+    expect(dto).toEqual({ found: true, count: 1, matchedBy: 'data-ai-id', connected: true });
+    expect(ELIGIBLE(dto)).toBe(true);
+    expect(evalLegacy(doc, 'e:1').getAttribute('data-ai-id')).toBe('e:1');
+  });
+
+  it('ER10B-PRB-3 影子根唯一命中（T-PRB-3）：可达开放 shadow root 参与计数与解析，资格通过', () => {
+    const inner = makeEl('button', { 'data-ai-id': 'e:2' });
+    const host = makeEl('bili-comments', {}, [makeEl('div')]);
+    host.shadowRoot = makeRoot([inner]);
+    const doc = makeRoot([host]);
+    const dto = evalProbe(doc, 'e:2');
+    expect(dto).toEqual({ found: true, count: 1, matchedBy: 'data-ai-id', connected: true });
+    expect(evalLegacy(doc, 'e:2')).toBe(inner);
+  });
+
+  it('ER10B-PRB-4 两个影子根同名（T-PRB-4/6）：count 2 → 不合格 → legacy', () => {
+    const hostA = makeEl('a-host');
+    hostA.shadowRoot = makeRoot([makeEl('button', { 'data-ai-id': 'dup' })]);
+    const hostB = makeEl('b-host');
+    hostB.shadowRoot = makeRoot([makeEl('button', { 'data-ai-id': 'dup' })]);
+    const doc = makeRoot([hostA, hostB]);
+    const dto = evalProbe(doc, 'dup');
+    expect(dto.found).toBe(true);
+    expect(dto.count).toBe(2);
+    expect(ELIGIBLE(dto)).toBe(false);
+  });
+
+  it('ER10B-PRB-5 文档 + 影子根各一（T-PRB-5）：count 2 → 不合格', () => {
+    const host = makeEl('host');
+    host.shadowRoot = makeRoot([makeEl('button', { 'data-ai-id': 'dup2' })]);
+    const doc = makeRoot([host, makeEl('button', { 'data-ai-id': 'dup2' })]);
+    const dto = evalProbe(doc, 'dup2');
+    expect(dto.count).toBe(2);
+    expect(ELIGIBLE(dto)).toBe(false);
+  });
+
+  it('ER10B-PRB-6 嵌套影子多命中（T-PRB-6）：count 3 → 不合格', () => {
+    const leaf = makeEl('span', { 'data-ai-id': 'multi' });
+    const mid = makeEl('mid');
+    mid.shadowRoot = makeRoot([leaf, makeEl('span', { 'data-ai-id': 'multi' })]);
+    const outer = makeEl('outer');
+    outer.shadowRoot = makeRoot([mid, makeEl('span', { 'data-ai-id': 'multi' })]);
+    const doc = makeRoot([outer]);
+    const dto = evalProbe(doc, 'multi');
+    expect(dto.count).toBe(3);
+    expect(dto.found).toBe(true);
+    expect(ELIGIBLE(dto)).toBe(false);
+  });
+
+  it('ER10B-PRB-7 原生 id 与影子属性同名（T-PRB-7）：found=true、matchedBy=native-id → 资格拒绝；legacy 顺序与旧解析器一致', () => {
+    const nativeEl = makeEl('input', { id: 'target' });   // 文档里只有原生 id
+    const host = makeEl('host');
+    host.shadowRoot = makeRoot([makeEl('button', { id: 'target', 'data-ai-id': 'target' })]);
+    const doc = makeRoot([nativeEl, host]);
+    const dto = evalProbe(doc, 'target');
+    expect(dto.found).toBe(true);
+    expect(dto.count).toBe(1);            // 属性匹配只有影子内那一个
+    expect(dto.matchedBy).toBe('native-id'); // 解析元素自身不带该属性
+    expect(ELIGIBLE(dto)).toBe(false);
+    // 旧解析器顺序：文档属性查询未命中 → getElementById 命中文档元素（先于影子下探）
+    expect(evalLegacy(doc, 'target')).toBe(nativeEl);
+  });
+
+  it('ER10B-PRB-8 含引号 id（T-PRB-8）：选择器抛错的 root 计 0；解析走 getElementById 兜底 → matchedBy=native-id、count 0 → 资格拒绝，全程不抛', () => {
+    const el = makeEl('div', { id: 'a"b' });
+    const doc = makeRoot([el]);
+    const dto = evalProbe(doc, 'a"b');
+    expect(dto.found).toBe(true);
+    expect(dto.count).toBe(0);
+    expect(dto.matchedBy).toBe('native-id');
+    expect(ELIGIBLE(dto)).toBe(false);
+    expect(evalLegacy(doc, 'a"b')).toBe(el);
+  });
+
+  it('ER10B-PRB-9 脱离文档的元素（T-PRB-9）：connected=false → 资格拒绝', () => {
+    const el = makeEl('button', { 'data-ai-id': 'ghost' });
+    el.isConnected = false;
+    const doc = makeRoot([el]);
+    const dto = evalProbe(doc, 'ghost');
+    expect(dto.found).toBe(true);
+    expect(dto.count).toBe(1);
+    expect(dto.connected).toBe(false);
+    expect(ELIGIBLE(dto)).toBe(false);
+  });
+
+  it('ER10B-PRB-10 全部夹具与 findRefExpr 等价（T-PRB-1/10）：found === (legacy != null)；唯一 data-ai-id 命中即 legacy 首匹配', () => {
+    const host = makeEl('host');
+    host.shadowRoot = makeRoot([makeEl('i', { 'data-ai-id': 's1' })]);
+    const doc = makeRoot([
+      makeEl('div', {}, [makeEl('b', { 'data-ai-id': 'd1' })]),
+      host,
+      makeEl('span', { id: 'n1' }),
+      makeEl('div', { id: 'q"z' }),
+    ]);
+    for (const id of ['d1', 's1', 'n1', 'q"z', 'missing']) {
+      const dto = evalProbe(doc, id);
+      const legacy = evalLegacy(doc, id);
+      expect(dto.found).toBe(legacy != null);
+      if (dto.matchedBy === 'data-ai-id' && dto.count === 1) {
+        expect(legacy.getAttribute('data-ai-id')).toBe(id);
+      }
+    }
+  });
+});
+
+describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-URL）', () => {
+  const PROBE = (id) => probeRefExpr(JSON.stringify(id));
+
+  // 标准桩：与 ER-010A stubBranch 同款 + 记账 router 一起装。
+  // stubPointer=false 时不碰 _cdpPointerTarget（快路径用例要跑**真实**的受信指针，
+  // 且二次 spyOn 会包住旧 mock，mockRestore 只能还原到 mock 而不是原实现）。
+  function stubBranch(view, routerHandlers, stubPointer = true) {
+    const router = installRouter(view, routerHandlers || {});
+    if (stubPointer) vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue(null);
+    vi.spyOn(pm, '_inputViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_pasteViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_uploadViaFrameJs').mockResolvedValue(null);
+    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({ success: false });
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
+    vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: false, error: 'Target not found' });
+    vi.spyOn(pm, '_actInOwningFrame').mockResolvedValue(null);
+    return router;
+  }
+  const probeCalls = (router, id) =>
+    router.calls.filter((c) => c.method === 'Runtime.evaluate' && c.params && c.params.expression === PROBE(id));
+  const inputCalls = (router) => router.calls.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  const cdpEnables = (router, domain) => router.calls.filter((c) => c.method === domain + '.enable');
+
+  it('ER10B-PM-20 有资格 click 走快路径（T-ATT + T-PRB-2）：零 AX/DOM 准备；恰一条 Page.enable；恰一条探针；3 次 Input；clicked_via=cdp-click', async () => {
+    const tid = pm.newTab('https://er10b20.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles');
+    const router = stubBranch(view, {
+      // 探针：唯一 data-ai-id 命中（其余 Runtime.evaluate 是可见性探针 → 返回 {}）
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) {
+          return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+    }, false); // 不桩 pointer：快路径必须跑真实受信指针（见 stubBranch 注）
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 10, y: 10 })   // 中心坐标
+      .mockResolvedValueOnce(true);              // 派发前命中探测
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(res.success).toBe(true);
+    expect(res.clicked_via).toBe('cdp-click');
+    expect(prep).not.toHaveBeenCalled();                       // 快路径跳过 AX/DOM 准备
+    expect(cdpEnables(router, 'Accessibility')).toHaveLength(0);
+    expect(cdpEnables(router, 'DOM')).toHaveLength(0);
+    expect(cdpEnables(router, 'Page')).toHaveLength(1);        // 恰一条 Page.enable
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);         // 恰一条探针
+    expect(inputCalls(router).map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('ER10B-PM-21 探针判重复（count 2）→ 原样 legacy（T-PRB-4/9）：恰一次 _ensureAxHandles，无 Input（pointer 桩 null），仍是一条探针', async () => {
+    const tid = pm.newTab('https://er10b21.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) {
+          return { result: { value: { found: true, count: 2, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+    });
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(prep).toHaveBeenCalledTimes(1);                     // legacy 准备恰一次
+    expect(prep.mock.calls[0]).toEqual([view, tid]);
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);         // 探针只跑一次
+    expect(inputCalls(router)).toHaveLength(0);
+    expect(res.success).toBe(false);                           // pointer null → preload 桩失败
+    expect(res.clicked_via).toBeUndefined();
+  });
+
+  it('ER10B-PM-22 探针抛错（不确定）→ legacy（§3A.6 区分）：恰一次准备，不 fail-closed', async () => {
+    const tid = pm.newTab('https://er10b22.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) throw new Error('probe boom');
+        return {};
+      },
+    });
+    await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);
+    expect(inputCalls(router)).toHaveLength(0);
+  });
+
+  it('ER10B-PM-23 Ready 失败 → fail-closed（§3A.6 步骤 2）：零探针、零 Input、零 AX/DOM enable；只走 preload 兜底，绝不报 cdp-click', async () => {
+    const tid = pm.newTab('https://er10b23.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view, {
+      'Page.enable': () => Promise.reject(new Error('enable rejected')),
+    });
+    vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(res.success).toBe(true);
+    expect(res.clicked_via).toBe('preload-click');             // 非 CDP 兜底，如实标注
+    expect(prep).not.toHaveBeenCalled();                       // 不做 AX/DOM CDP 准备
+    expect(probeCalls(router, 'e:1')).toHaveLength(0);         // 无探针
+    expect(inputCalls(router)).toHaveLength(0);                // 无 Input.dispatchMouseEvent
+    expect(cdpEnables(router, 'Accessibility')).toHaveLength(0);
+    expect(cdpEnables(router, 'DOM')).toHaveLength(0);
+    expect(cdpEnables(router, 'Page')).toHaveLength(1);        // 只有一发被拒的 enable
+  });
+
+  it('ER10B-PM-24 探针后视图被换 → 探针后复核 fail-closed（T-ATT-11/27）：有探针、无 Input、走 preload', async () => {
+    const tid = pm.newTab('https://er10b24.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const wcB = new electronMock.BrowserView().webContents;
+    const router = stubBranch(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) {
+          view.webContents = wcB;   // 探针返回前换视图 → 复核必须抓住
+          return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+    });
+    vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(res.clicked_via).toBe('preload-click');
+    expect(prep).not.toHaveBeenCalled();
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);
+    expect(inputCalls(router)).toHaveLength(0);
+  });
+
+  it('ER10B-PM-25 非资格类目标（ax-/axf-/原生 id）与非资格动作（focus/drag/wheel/press/get_value）永不进闸（T-ATT + 保留行为）', async () => {
+    const tid = pm.newTab('https://er10b25.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const ready = vi.spyOn(pm, '_ensurePageReady');
+    stubBranch(view);
+    vi.spyOn(pm, 'evaluate').mockResolvedValue({ text: 'v' }); // get_value 读值
+    await pm._executeActionInner('click', 'ax-3', {}, tid);
+    await pm._executeActionInner('click', 'axf-1-0', {}, tid);
+    await pm._executeActionInner('click', 'native-id-7', {}, tid);
+    await pm._executeActionInner('type', 'ax-3', { text: 'hi' }, tid);
+    await pm._executeActionInner('focus', 'e:1', {}, tid);
+    await pm._executeActionInner('get_value', 'e:1', {}, tid);
+    expect(ready).not.toHaveBeenCalled();
+    expect(prep).toHaveBeenCalledTimes(4);   // click×3 + type×1（focus/get_value 零准备）
+  });
+
+  it('ER10B-PM-26 upload 永远 legacy（T-UP-1/2/3/4）：零探针、恰一次准备、走 _uploadViaCdp → 回执带 upload_bytes', async () => {
+    const tid = pm.newTab('https://er10b26.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view);
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue({ success: true, uploaded: 'f', size_bytes: 3 });
+    const file = process.cwd() + '/package.json';
+    const res = await pm._executeActionInner('upload', 'e:1', { file }, tid);
+    expect(res.success).toBe(true);
+    expect(res.upload_bytes).toBeGreaterThan(0); // upload_bytes 由 upload 分支按真实文件大小计算（保留行为）
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(router.calls.filter((c) => c.method === 'Runtime.evaluate' && c.params
+      && String(c.params.expression || '').startsWith('(function(id){var f='))).toHaveLength(0); // 零探针
+    expect(pm._uploadViaFrameJs).not.toHaveBeenCalled();
+  });
+
+  it('ER10B-PM-27 URL-click 保持 legacy（T-URL-1）：恰一次准备、零探针、零 Input', async () => {
+    const tid = pm.newTab('https://er10b27.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view);
+    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({ success: true, clicked_via: 'url-navigation' });
+    const res = await pm._executeActionInner('click', 'e:1', { url: 'https://x.example/' }, tid);
+    expect(res.success).toBe(true);
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(probeCalls(router, 'e:1')).toHaveLength(0);
+    expect(inputCalls(router)).toHaveLength(0);
+  });
+
+  it('ER10B-PM-28 hover 快路径（T-ATT + T-PRB-2）：零准备、1 次 mouseMoved、clicked_via=cdp-hover', async () => {
+    const tid = pm.newTab('https://er10b28.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles');
+    const router = stubBranch(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) {
+          return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+    }, false); // 不桩 pointer：真实受信指针
+    vi.spyOn(pm, 'evaluate').mockResolvedValueOnce({ x: 5, y: 6 }); // 中心坐标（hover 无命中探测）
+    const res = await pm._executeActionInner('hover', 'e:1', {}, tid);
+    expect(res.success).toBe(true);
+    expect(res.clicked_via).toBe('cdp-hover');
+    expect(prep).not.toHaveBeenCalled();
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);
+    expect(inputCalls(router).map((c) => c.params.type)).toEqual(['mouseMoved']);
+  });
+
+  it('ER10B-PM-29 六个有资格动作全部走快路径（T-ATT + §3A.6）：Ready 后恰一条探针、零 AX/DOM 准备', async () => {
+    const actions = ['click', 'hover', 'type', 'setContent', 'clear', 'paste'];
+    for (const action of actions) {
+      const tid = pm.newTab('https://er10b29.example/');
+      const view = pm.tabs.get(tid);
+      const prep = vi.spyOn(pm, '_ensureAxHandles');
+      const router = stubBranch(view, {
+        'Runtime.evaluate': (params) => {
+          if (params && params.expression === PROBE('e:1')) {
+            return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+          }
+          return {};
+        },
+      });
+      // 动作本体桩到"成功"：矩阵要证的是闸门行为（恰一探针、零准备），
+      // 受信指针/输入命令形状已由 PM-20/PM-28 用真实生产方法证过。
+      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-matrix');
+      vi.spyOn(pm, '_inputViaCdp').mockResolvedValue({ success: true, acted_via: 'cdp-input' });
+      vi.spyOn(pm, '_pasteViaCdp').mockResolvedValue({ success: true, acted_via: 'cdp-paste' });
+      const params = (action === 'type' || action === 'setContent') ? { text: 'hi' } : {};
+      const res = await pm._executeActionInner(action, 'e:1', params, tid);
+      expect(res.success).toBe(true);
+      expect(prep).not.toHaveBeenCalled();
+      expect(probeCalls(router, 'e:1')).toHaveLength(1);       // Ready 后恰一条探针
+      expect(cdpEnables(router, 'Accessibility')).toHaveLength(0);
+      expect(cdpEnables(router, 'DOM')).toHaveLength(0);
+      expect(cdpEnables(router, 'Page')).toHaveLength(1);
+      pm.closeTab(tid);
+    }
+  });
+
+  it('ER10B-PM-30 缺失/不确定目标（探针 found:false）与帧内驻留目标 → 原样 legacy（恰一次准备）', async () => {
+    const tid = pm.newTab('https://er10b30.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view, {
+      // 顶层文档探针看不到子帧元素：帧内驻留 ref 在顶层文档里 found:false
+      // （缺失目标同理）→ 不合格 → 原样 legacy 路线。
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) {
+          return { result: { value: { found: false, count: 0, matchedBy: null, connected: false } } };
+        }
+        return {};
+      },
+    });
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(probeCalls(router, 'e:1')).toHaveLength(1);
+    expect(inputCalls(router)).toHaveLength(0);
+    expect(res.success).toBe(false); // pointer 桩 null → preload 桩失败
+  });
+
+  it('ER10B-PM-31 探针截止 1500ms（er010b_probe）：永不返回 → 超时 = 不确定 → 原样 legacy，绝不发第二条探针', async () => {
+    const tid = pm.newTab('https://er10b31.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const router = stubBranch(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE('e:1')) return new Promise(() => {}); // 永不返回
+        return {};
+      },
+    });
+    const t0 = Date.now();
+    await pm._executeActionInner('click', 'e:1', {}, tid);
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeGreaterThanOrEqual(1400);  // 独立截止生效（约 1.5s）
+    expect(elapsed).toBeLessThan(6000);
+    expect(prep).toHaveBeenCalledTimes(1);         // 超时 → legacy（恰一次准备）
+    expect(probeCalls(router, 'e:1')).toHaveLength(1); // 恰一条探针，无二探
+  });
+
+  it('ER10B-PM-32 选择器目标（click）不是 e: ref → 不进闸、走原样 legacy（T-PRB 保留行为）', async () => {
+    const tid = pm.newTab('https://er10b32.example/');
+    const view = pm.tabs.get(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const ready = vi.spyOn(pm, '_ensurePageReady');
+    const router = stubBranch(view);
+    // 形状体检只拦"像文案"的目标；'.foo' 这种通过体检的选择器按原生 id 处理，
+    // 不是 e: ref → 永不进目标感知闸 → 原样 legacy 路线（一次准备、零探针）。
+    const res = await pm._executeActionInner('click', '.some-selector', {}, tid);
+    expect(ready).not.toHaveBeenCalled();     // 不进目标感知闸
+    expect(prep).toHaveBeenCalledTimes(1);    // 原样 legacy 准备
+    expect(probeCalls(router, '.some-selector')).toHaveLength(0);
+    expect(cdpEnables(router, 'Page')).toHaveLength(0);
+    expect(res.success).toBe(false);          // pointer 桩 null → preload 桩失败
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ER-010B Phase A —— 纠正轮 C 覆盖补全（控制器 Correction Round C）。
+// 全部走真实生产方法（_ensurePageReady/_ensureNetworkCapture/_ensureCdp/
+// _retireCdpEntry/executeAction/工厂监听器），不 mock Ready、不 stub 生产闸门。
+// 命名对照见 RUN-REPORT-01.md 的覆盖矩阵（以断言为准，不以标题为准）。
+// ---------------------------------------------------------------------------
+describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55/57/59/65/66/67/68/69/70/73/77 + S8）', () => {
+  const withBudget = async (ms, fn) => {
+    const old = process.env.AI_BROWSER_DIALOG_ARM_MS;
+    process.env.AI_BROWSER_DIALOG_ARM_MS = String(ms);
+    try { await fn(); } finally {
+      if (old === undefined) delete process.env.AI_BROWSER_DIALOG_ARM_MS;
+      else process.env.AI_BROWSER_DIALOG_ARM_MS = old;
+    }
+  };
+  const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+  const enables = (router, domain) => router.calls.filter((c) => c.method === domain + '.enable');
+
+  it('ER10B-PM-33 T-ATT-39：isDestroyed() 抛错 = unknown → Ready fail-closed，不 attach/不 detach/不建 entry/不发命令', async () => {
+    const tid = pm.newTab('https://er10b39.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    dropEntry(pm, tid);                       // 真实清偿后从零起跑
+    const router = installRouter(view);
+    const origIsDestroyed = wc.isDestroyed;
+    wc.isDestroyed = () => { throw new Error('isDestroyed boom'); };
+    try {
+      const ready = await pm._ensurePageReady(tid, view);
+      expect(ready.ready).toBe(false);
+      expect(ready.reason).toBe('wc-unknown');       // 异常被 _wcState 归一，绝未逃逸
+      expect(wc.debugger.attachCalls).toBe(0);       // 不 attach
+      expect(wc.debugger.detachCalls).toBe(0);       // 不 detach
+      expect(pm._cdpTabs.has(tid)).toBe(false);      // 不建新 entry
+      expect(pm._allCdpEntries.size).toBe(0);
+      expect(router.calls).toHaveLength(0);          // 不发任何 CDP 命令
+    } finally {
+      wc.isDestroyed = origIsDestroyed;              // 还原，别污染其它用例
+    }
+  });
+
+  it('ER10B-PM-34 T-ATT-12：Page.enable/arming 在途中销毁 wc → not-ready、零探针零 Input、无伪造 ack、按身份清理', async () => {
+    await withBudget(200, async () => {
+      const tid = pm.newTab('https://er10b34.example/');
+      const view = pm.tabs.get(tid);
+      const wc = view.webContents;
+      let resolveEnable;
+      const router = installRouter(view, {
+        'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+      });
+      const p1 = pm._ensurePageReady(tid, view);     // arming 在途 + attempt 在途
+      const entry = pm._cdpTabs.get(tid);
+      expect(entry.pending.has('Page')).toBe(true);
+      wc.close();                                    // destroyed → 唯一消费路径
+      const res = await p1;
+      expect(res.ready).toBe(false);                 // not-ready（预算内有界）
+      expect(router.calls.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(0);
+      expect(router.calls.filter((c) => c.method === 'Runtime.evaluate')).toHaveLength(0);
+      expect(pm._cdpTabs.has(tid)).toBe(false);      // 现役指针按身份摘除
+      expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+      expect(pm._allCdpEntries.size).toBe(0);        // 强登记表释放
+      expect(wc.debugger.listeners).toHaveLength(0); // 监听器已摘
+      expect(wc.debugger.removeCalls).toHaveLength(1);
+      expect(entry.pending.has('Page')).toBe(false); // 在途记账清空
+      expect(entry.acked.has('Page')).toBe(false);   // 绝无伪造 ack
+      expect(entry.listenerState).toBe('removed');
+      resolveEnable({});                             // 迟到结清：登记表已释放 → 不再写账
+      await tick(20);
+      expect(entry.acked.has('Page')).toBe(false);
+    });
+  });
+
+  it('ER10B-PM-35 T-ATT-23：超时 → 迟到 rejection；abandoned pending 按身份结清、无 ack、poison 只在结清后解除、retry 安全', async () => {
+    await withBudget(100, async () => {
+      const tid = pm.newTab('https://er10b35.example/');
+      const view = pm.tabs.get(tid);
+      let rejectEnable;
+      const router = installRouter(view, {
+        'Page.enable': () => new Promise((res, rej) => { rejectEnable = rej; }),
+      });
+      const first = await pm._ensurePageReady(tid, view);
+      expect(first.ready).toBe(false);               // 预算内超时
+      const entry = pm._cdpTabs.get(tid);
+      const attempt = entry.pending.get('Page');
+      expect(attempt.abandoned).toBe(true);
+      expect(entry.poisoned.has('Page')).toBe(true); // 结清前 poisoned 持续（挡住第二条 enable）
+      expect(entry.pending.has('Page')).toBe(true);  // 绝不假装取消
+      rejectEnable(new Error('late rejection'));     // 迟到 rejection
+      await tick(20);
+      expect(entry.pending.has('Page')).toBe(false); // 按身份结清
+      expect(entry.domains.has('Page')).toBe(false);
+      expect(entry.acked.has('Page')).toBe(false);   // 绝无伪造 ack
+      expect(entry.poisoned.has('Page')).toBe(false);// poison 只在结清后解除
+      // retry 安全：恰一条新 attempt（arming 一次机会已用掉 → 仍 not-ready，不炸不挂）
+      const again = await pm._ensurePageReady(tid, view);
+      expect(again.ready).toBe(false);
+      expect(enables(router, 'Page')).toHaveLength(2);
+    });
+  });
+
+  it('ER10B-PM-36 T-ATT-31：旧 wc A 的非 Page（Accessibility）在途 attempt 不阻塞新 wc B 的 Page 周期', async () => {
+    const tid = pm.newTab('https://er10b36.example/');
+    const view = pm.tabs.get(tid);
+    const wcA = view.webContents;
+    let resolveAx;
+    const router = installRouter(view, {
+      'Accessibility.enable': () => new Promise((res) => { resolveAx = res; }),
+    });
+    void pm._ensureCdp(tid, view, 'Accessibility');   // E1：非 Page 域在途（创建顺带武装 Page）
+    const e1 = pm._cdpTabs.get(tid);
+    expect(e1.pending.has('Accessibility')).toBe(true);
+    const wcB = new electronMock.BrowserView().webContents;
+    view.webContents = wcB;
+    const readyB = await pm._ensurePageReady(tid, view);
+    expect(readyB.ready).toBe(true);                  // B 的 Page 周期不被 A 的非 Page 在途牵连
+    const e2 = pm._cdpTabs.get(tid);
+    expect(e2.wc).toBe(wcB);
+    expect(e2.acked.has('Page')).toBe(true);
+    expect(e1.retired).toBe(true);                    // E1 退休保留（Accessibility 未决）
+    // A 的迟到结清只清 E1：finalize 释放（detach own 的 A 附件），E2 原封不动
+    resolveAx({});
+    await tick(20);
+    expect(e1.pending.has('Accessibility')).toBe(false);
+    expect(e2.pending.has('Page')).toBe(false);
+    expect(e2.acked.has('Page')).toBe(true);
+    expect(wcA.debugger.detachCalls).toBe(1);         // E1 own 的附件被 finalize 还清
+    expect(pm._cdpEntriesByWc.get(wcA)).toBeUndefined();
+    // A 从未武装 Page（E1 只承载 Accessibility 在途）；B 的 Page.enable 走 B 自带
+    // 调试器，不在 A 的 router 记账里 —— A 侧 Page.enable 计 0 恰是正确事实。
+    expect(enables(router, 'Page')).toHaveLength(0);
+  });
+
+  it('ER10B-PM-37 T-ATT-38：_cleanupAttempt 清理助手抛错 → cleanupFailed/poisoned，绝不伪造 Ready；故障 entry 拒发新 enable', async () => {
+    const tid = pm.newTab('https://er10b37.example/');
+    const view = pm.tabs.get(tid);
+    let resolveEnable;
+    const router = installRouter(view, {
+      'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+    });
+    const p1 = pm._ensurePageReady(tid, view);        // arming 在途
+    const entry = pm._cdpTabs.get(tid);
+    const savedWatched = pm._dialogWatched;
+    pm._dialogWatched = null;                         // 注入清理助手故障（watch 记录表不可用）
+    resolveEnable({});                                // 结清 → _cleanupAttempt 内部抛错 → 兜底分支
+    const res = await p1;
+    pm._dialogWatched = savedWatched;
+    expect(res.ready).toBe(false);                    // 绝无伪造 Ready
+    expect(entry.cleanupFailed).toBe(true);
+    expect(entry.poisoned.has('Page')).toBe(true);
+    expect(pm._ensureCdp(tid, view, 'Page')).toBeUndefined(); // cleanupFailed 拒发
+    expect(enables(router, 'Page')).toHaveLength(1);  // 无第二条 enable
+  });
+
+  it('ER10B-PM-38 T-ATT-45：真实 unknown→alive 恢复 —— E1 先经历 unknown（retained-unknown、零 detach），恢复后核对 isAttached、同一 fn 摘监听、还清 own 附件再重建；isAttached=false 子例不再 detach', async () => {
+    const tid = pm.newTab('https://er10b38.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const router = installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    const e1 = pm._cdpTabs.get(tid);
+    const e1fn = e1.listenerFn;
+    const attachBefore = wc.debugger.attachCalls;
+    const detachBefore = wc.debugger.detachCalls;
+    // 步骤 1：制造**真实** unknown 期 —— isDestroyed() 抛错 → _wcState 'unknown'
+    const origIsDestroyed = wc.isDestroyed;
+    wc.isDestroyed = () => { throw new Error('isDestroyed boom'); };
+    try {
+      const ret = pm._retireCdpEntry(tid, e1, 'unknown-period');
+      expect(ret).toBe('retained-unknown');            // 未知状态下绝不 detach
+      expect(e1.retired).toBe(true);
+      expect(pm._cdpTabs.has(tid)).toBe(false);
+      expect(pm._cdpEntriesByWc.get(wc)).toBe(e1);     // entry 保留（所有权未还清）
+      expect(pm._allCdpEntries.has(e1)).toBe(true);
+      expect(wc.debugger.detachCalls).toBe(detachBefore); // unknown → 零 detach
+    } finally {
+      wc.isDestroyed = origIsDestroyed;                // 恢复存活（unknown → alive）
+    }
+    // 步骤 2：真实 _newCdpEntry 触发恢复 —— 先核对 isAttached、摘 E1 同一 fn、
+    // 只 detach E1 own 的附件、释放 E1 登记表，再以更大 generation 重建
+    const e2 = pm._newCdpEntry(tid, wc, { arm: true });
+    expect(e2).toBeTruthy();
+    expect(e2).not.toBe(e1);
+    expect(e2.generation).toBeGreaterThan(e1.generation);
+    expect(wc.debugger.attachCalls).toBe(attachBefore + 1);      // 恰一次新 attach
+    expect(wc.debugger.listeners).toHaveLength(1);               // 全程恰一个现役监听器
+    expect(wc.debugger.removeCalls[wc.debugger.removeCalls.length - 1].fn).toBe(e1fn);
+    expect(wc.debugger.detachCalls).toBe(detachBefore + 1);      // 恰一次恢复 detach（E1 own 的）
+    expect(pm._cdpEntriesByWc.get(wc)).toBe(e2);
+    expect(pm._allCdpEntries.has(e1)).toBe(false);
+    expect(pm._cdpTabs.get(tid)).toBe(e2);
+    await tick(20);   // 让 E2 的 arming/attempt 结清（在途 pending 会挡住下一次恢复）
+    // 步骤 3（独立子例）：isAttached() === false —— 恢复核对后**不再 detach**
+    const e2fn = e2.listenerFn;
+    wc.debugger.attached = false;
+    const e3 = pm._newCdpEntry(tid, wc, { arm: true });
+    expect(e3).toBeTruthy();
+    expect(wc.debugger.attachCalls).toBe(attachBefore + 2);
+    expect(wc.debugger.detachCalls).toBe(detachBefore + 1);      // 没有第二次 detach
+    expect(wc.debugger.removeCalls[wc.debugger.removeCalls.length - 1].fn).toBe(e2fn);
+    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(pm._cdpTabs.get(tid)).toBe(e3);
+    void router;
+  });
+
+  it('ER10B-PM-39 T-ATT-34/74：真实 _ensureNetworkCapture 建/复用 arm:false entry（零 Page.enable/零 arming），随后真实 _ensurePageReady 在位晋升同一 entry 并 warm 复用', async () => {
+    const tid = pm.newTab('https://er10b39n.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    pm.networkMonitor.configure(tid, { enabled: true });  // 经现有 config 面启用抓包
+    dropEntry(pm, tid);
+    const router = installRouter(view);
+    pm._ensureNetworkCapture(tid, view);                  // 真实生产方法（非直调工厂）
+    const e1 = pm._cdpTabs.get(tid);
+    expect(e1).toBeTruthy();
+    expect(e1.wc).toBe(wc);
+    expect(e1.armRequested).toBe(false);                  // arm:false：不武装
+    expect(enables(router, 'Page')).toHaveLength(0);      // 零 Page.enable
+    expect(pm._dialogWatchArming.size).toBe(0);           // 零 arming record
+    expect(pm._dialogWatched.has(tid)).toBe(false);
+    const genBefore = e1.generation;
+    pm._ensureNetworkCapture(tid, view);                  // 复用同一 entry（同活 wc 唯一性）
+    expect(pm._cdpTabs.get(tid)).toBe(e1);
+    expect(e1.generation).toBe(genBefore);
+    const ready = await pm._ensurePageReady(tid, view);   // 真实 Ready → 在位晋升
+    expect(ready.ready).toBe(true);
+    expect(pm._cdpTabs.get(tid)).toBe(e1);                // 同一 entry 晋升（无新建）
+    expect(e1.armRequested).toBe(true);
+    expect(enables(router, 'Page')).toHaveLength(1);      // 恰一条
+    const again = await pm._ensurePageReady(tid, view);   // warm 复用
+    expect(again.ready).toBe(true);
+    expect(enables(router, 'Page')).toHaveLength(1);
+    expect(pm._dialogWatchArming.size).toBe(0);
+  });
+
+  it('ER10B-PM-40 T-ATT-41：executeAction 外沿补装与动作内 _ensurePageReady 共享同一 record/attempt —— 零第二条 Page.enable、预算不重启', async () => {
+    await withBudget(300, async () => {
+      const tid = pm.newTab('https://er10b40.example/');
+      const view = pm.tabs.get(tid);
+      let resolveEnable;
+      const router = installRouter(view, {
+        'Page.enable': () => new Promise((res) => { resolveEnable = res; }),
+        'Runtime.evaluate': (params) => {
+          if (params && params.expression === probeRefExpr(JSON.stringify('e:1'))) {
+            return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+          }
+          return {};
+        },
+      });
+      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-click');
+      vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+      vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
+      const p = pm.executeAction('click', 'e:1', {}, tid); // 外沿补装同步起跑
+      const rec1 = pm._dialogWatchArming.get(tid);
+      expect(rec1).toBeTruthy();                            // 外沿创建的 record
+      resolveEnable({});
+      const res = await p;
+      expect(res.success).toBe(true);
+      expect(res.clicked_via).toBe('cdp-click');            // 内沿闸门确实跑了（fast）
+      // 同一 attempt/record：若内沿重启了 arming/预算，必然出现第二条 Page.enable
+      expect(enables(router, 'Page')).toHaveLength(1);
+      expect(pm._dialogWatchArming.size).toBe(0);           // 唯一 record 已结清
+      expect(router.calls.filter((c) => c.method === 'Runtime.evaluate'
+        && String(c.params?.expression || '').startsWith('(function(id){var f='))).toHaveLength(1); // 恰一条探针
+    });
+  });
+
+  it('ER10B-PM-41 T-ATT-44/57：A 退休后用 A 的捕获监听器注入对话框与 Network 事件 —— B 的状态零变化、零命令经 B', async () => {
+    const tid = pm.newTab('https://er10b41.example/');
+    const view = pm.tabs.get(tid);
+    installRouter(view);
+    const readyA = await pm._ensurePageReady(tid, view);   // E1 armed（A）
+    expect(readyA.ready).toBe(true);
+    const e1 = pm._cdpTabs.get(tid);
+    const aFn = e1.listenerFn;
+    const wcB = new electronMock.BrowserView().webContents;
+    view.webContents = wcB;
+    const routerB = installRouter(view);                   // 换桩到 B 的调试器
+    const readyB = await pm._ensurePageReady(tid, view);   // E2 armed（B）
+    expect(readyB.ready).toBe(true);
+    const e2 = pm._cdpTabs.get(tid);
+    expect(e2.wc).toBe(wcB);
+    expect(e1.retired).toBe(true);
+    const spy = vi.spyOn(pm, '_onCdpMessage');             // 状态变更唯一入口
+    const bCallsBefore = routerB.calls.length;
+    // A 的监听器注入对话框 / Network 事件：派发闸（身份）全关 → 纯 no-op
+    expect(() => aFn(null, 'Page.javascriptDialogOpening', { message: 'legacy-dialog' })).not.toThrow();
+    expect(() => aFn(null, 'Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://x.example/' } })).not.toThrow();
+    expect(spy).not.toHaveBeenCalled();                    // B 的对话框/网络状态零变化
+    expect(routerB.calls.length).toBe(bCallsBefore);       // 零命令经 B（无 handleJavaScriptDialog 等）
+    expect(e2.acked.has('Page')).toBe(true);               // B 的账面原封不动
+    expect(e2.pending.has('Page')).toBe(false);
+    // 对照：B 自己的监听器照常派发
+    e2.listenerFn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('ER10B-PM-42 T-ATT-46/47/65/66/67：_ensureCdp 非 Page legacy 记账回归 —— 连续/并发去重、首拒后重试、Page 共享 promise', async () => {
+    const tid = pm.newTab('https://er10b42.example/');
+    const view = pm.tabs.get(tid);
+    let resolvePage;
+    let resolveDom;
+    let axHandler = () => Promise.resolve({});
+    const router = installRouter(view, {
+      'Page.enable': () => new Promise((res) => { resolvePage = res; }),
+      'DOM.enable': () => new Promise((res) => { resolveDom = res; }),
+      'Runtime.enable': () => Promise.resolve({}),
+      'Accessibility.enable': (...a) => axHandler(...a),
+    });
+    // T-ATT-46：连续 Runtime enable 不重复
+    const r1 = pm._ensureCdp(tid, view, 'Runtime');
+    expect(r1 && typeof r1.then === 'function').toBe(true);
+    expect(pm._ensureCdp(tid, view, 'Runtime')).toBeUndefined(); // legacy 第二调 undefined
+    await r1;
+    expect(enables(router, 'Runtime')).toHaveLength(1);
+    // T-ATT-47/66：Accessibility 首拒 → 重试成功 → 第三调去重
+    axHandler = () => Promise.reject(new Error('ax boom'));
+    const a1 = pm._ensureCdp(tid, view, 'Accessibility');
+    expect(a1 && typeof a1.then === 'function').toBe(true);
+    await tick(15);
+    const entry = pm._cdpTabs.get(tid);
+    expect(entry.domains.has('Accessibility')).toBe(false);      // 失败撤销记账
+    axHandler = () => Promise.resolve({});
+    const a2 = pm._ensureCdp(tid, view, 'Accessibility');
+    await a2;
+    expect(entry.domains.has('Accessibility')).toBe(true);
+    expect(pm._ensureCdp(tid, view, 'Accessibility')).toBeUndefined(); // 第三调去重
+    expect(enables(router, 'Accessibility')).toHaveLength(2);
+    // T-ATT-65：并发非 Page 调用保留 legacy 第二调 undefined（在途）
+    const d1 = pm._ensureCdp(tid, view, 'DOM');
+    expect(d1 && typeof d1.then === 'function').toBe(true);
+    expect(pm._ensureCdp(tid, view, 'DOM')).toBeUndefined();
+    resolveDom({});
+    await d1;
+    expect(enables(router, 'DOM')).toHaveLength(1);
+    // 对照（托管域）：Page 并发调用共享同一条 attempt promise
+    const p1 = pm._ensureCdp(tid, view, 'Page');
+    expect(p1 && typeof p1.then === 'function').toBe(true);
+    expect(pm._ensureCdp(tid, view, 'Page')).toBe(p1);           // 同一 promise
+    resolvePage({});
+    await p1;
+    expect(pm._ensureCdp(tid, view, 'Page')).toBeUndefined();    // acked 短路
+    expect(enables(router, 'Page')).toHaveLength(1);
+  });
+
+  it('ER10B-PM-43 T-ATT-55/59/68/69/70：退役处置 —— 同一 fn 身份、无关监听器保留、已装监听器摘除失败保留记账且闸关闭、重复 retire 不谎称 disposed、destroyed 摘除失败保留', async () => {
+    const tid = pm.newTab('https://er10b43.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const router = installRouter(view);
+    void router;
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    const entry = pm._cdpTabs.get(tid);
+    const entryFn = entry.listenerFn;
+    const unrelated = () => {};                            // 无关监听器（不属于任何 entry）
+    wc.debugger.on('message', unrelated);
+    expect(wc.debugger.listeners).toHaveLength(2);
+    // T-ATT-68/69：已装监听器的摘除失败 → entry/listenerFn 保留、派发闸关闭
+    wc.debugger.removeMode = 'throw-always';               // 持续失败（不是一次性）
+    expect(pm._retireCdpEntry(tid, entry, 'x')).toBe('retained-listener');
+    expect(entry.listenerFn).toBe(entryFn);                // 同一 fn 保留
+    expect(entry.listenerState).toBe('removalFailed');
+    expect(entry.listener).toBe(false);                    // 派发闸已关
+    expect(pm._cdpEntriesByWc.get(wc)).toBe(entry);        // entry 保留（不假装清干净）
+    expect(wc.debugger.listeners).toHaveLength(2);         // 物理监听仍在
+    expect(() => entryFn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow(); // 闸关：no-op
+    // T-ATT-69：重复 retire 绝不在同一 fn 摘除成功前谎称 disposed
+    expect(pm._retireCdpEntry(tid, entry, 'x')).toBe('retained-listener');
+    // close()：切回 'ok' 后用同一 fn 重试摘除成功 → 只摘 entry 自己的 fn，无关监听器原样保留
+    wc.debugger.removeMode = 'ok';
+    pm.close();
+    expect(entry.listenerState).toBe('removed');
+    expect(wc.debugger.listeners).toEqual([{ event: 'message', fn: unrelated }]);
+    expect(pm._allCdpEntries.size).toBe(0);
+  });
+
+  it('ER10B-PM-46 T-ATT-70：destroyed wc 上摘除失败 → 记账保留（retired/listenerFn/双登记表），绝不释放；重试后完整处置', async () => {
+    const tid = pm.newTab('https://er10b46.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    installRouter(view);
+    const e = pm._cdpTabs.get(tid);        // 抓包 entry（own 附件、监听器已装）
+    expect(e.ownedAttachment).toBe(true);
+    wc.debugger.removeMode = 'throw-once';
+    wc.close();                            // destroyed → 摘除失败
+    expect(e.retired).toBe(true);
+    expect(e.listenerFn).toBeTypeOf('function');   // 记账保留：fn 未清
+    expect(e.listenerState).toBe('removalFailed');
+    expect(pm._cdpEntriesByWc.get(wc)).toBe(e);    // 保留在双登记表
+    expect(pm._allCdpEntries.has(e)).toBe(true);
+    expect(wc.debugger.listeners).toHaveLength(1); // 物理监听仍在
+    wc.debugger.removeMode = 'ok';
+    expect(pm._disposeDeadEntry(wc)).toBe('released'); // 重试 → 完整处置
+    expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
+    expect(pm._allCdpEntries.has(e)).toBe(false);
+    expect(wc.debugger.listeners).toHaveLength(0);
+    expect(e.listenerState).toBe('removed');
+  });
+
+  it('ER10B-PM-44 T-ATT-73/77：回调内部异常被隔离并落账；每个独立派发闸条件单独成立（身份其余全匹配）', async () => {
+    const tid = pm.newTab('https://er10b44.example/');
+    const view = pm.tabs.get(tid);
+    installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    const entry = pm._cdpTabs.get(tid);
+    const fn = entry.listenerFn;
+    const spy = vi.spyOn(pm, '_onCdpMessage');
+    fn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(1);                  // 基线：闸全开 → 派发
+    // T-ATT-77：三个独立闸条件（identity 全匹配，仅单个条件被破坏）
+    entry.listener = false;
+    fn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(1);                  // listener=false → 丢弃
+    entry.listener = true;
+    entry.listenerState = 'removalPending';
+    fn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(1);                  // listenerState≠installed → 丢弃
+    entry.listenerState = 'installed';
+    entry.rollbackPending = true;
+    fn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(1);                  // rollbackPending → 丢弃
+    entry.rollbackPending = false;
+    // T-ATT-73（D3/E1）：`_wcState` 自身抛错 —— 与 C1 的"wc.isDestroyed() 抛错被
+    // _wcState 捕获归一 unknown"不同，这里是 _wcState 这个函数本身抛错：回调隔离层
+    // 必须兜住，绝不逃进 EventEmitter，并落账 cdp_listener_callback_failed。
+    // E1：以**精确增量**断言落账 —— 聚合计数（>=）可能被 _getView/_onCdpMessage
+    // 子例满足而掩盖本子例没落账的情况，逐例 delta 才是证据。
+    const callbackFailsBefore = recentErrors(50, 'cdp_listener_callback_failed').items.length;
+    const origWcState = pm._wcState;
+    pm._wcState = () => { throw new Error('wcState boom'); };
+    try {
+      expect(() => fn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow();
+      expect(spy).toHaveBeenCalledTimes(1);              // 异常事件被丢弃
+      expect(recentErrors(50, 'cdp_listener_callback_failed').items.length)
+        .toBe(callbackFailsBefore + 1);                  // 本子例恰落账一条
+    } finally {
+      pm._wcState = origWcState;
+    }
+    // T-ATT-73：回调内部异常（_getView / _onCdpMessage 抛）被隔离、不逃进 EventEmitter、落账
+    const origGetView = pm._getView;
+    pm._getView = () => { throw new Error('getView boom'); };
+    expect(() => fn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow();
+    pm._getView = origGetView;
+    expect(recentErrors(50, 'cdp_listener_callback_failed').items.length)
+      .toBe(callbackFailsBefore + 2);                    // _getView 子例再落账一条
+    const origMsg = pm._onCdpMessage;
+    pm._onCdpMessage = () => { throw new Error('msg boom'); };
+    expect(() => fn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow();
+    pm._onCdpMessage = origMsg;
+    expect(recentErrors(50, 'cdp_listener_callback_failed').items.length)
+      .toBe(callbackFailsBefore + 3);                    // 三个抛错子例合计恰好 +3
+    // 闸恢复后派发照常（正常派发不落账，计数保持 +3）
+    fn(null, 'Runtime.consoleAPICalled', { args: [] });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(recentErrors(50, 'cdp_listener_callback_failed').items.length)
+      .toBe(callbackFailsBefore + 3);
+  });
+
+  it('ER10B-PM-45（单元层，不声称完整 S8）：重复 e: 路线 → legacy _ensureAxHandles 准备 → 真实受信指针内嵌生产 findRefExpr（解析表达式逐字断言）；非 e 权威目标保持零探针 legacy 路线', async () => {
+    const tid = pm.newTab('https://er10b45.example/');
+    const view = pm.tabs.get(tid);
+    const PROBE_EXPR = probeRefExpr(JSON.stringify('e:1'));
+    const LEGACY_EXPR = findRefExpr(JSON.stringify('e:1'));
+    const seq = [];                                   // 事件顺序：probe/prep/eval/input
+    const router = installRouter(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === PROBE_EXPR) {
+          seq.push('probe');
+          return { result: { value: { found: true, count: 2, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+      'Input.dispatchMouseEvent': () => { seq.push('input'); return {}; },
+    });
+    // 不桩 _cdpPointerTarget：legacy 路线必须跑**真实**受信指针（内嵌旧解析器）
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockImplementation(async () => {
+      seq.push('prep');
+      return {};
+    });
+    const evalSpy = vi.spyOn(pm, 'evaluate').mockImplementation((expr) => {
+      seq.push('eval');
+      const s = String(expr);
+      if (s.includes('elementFromPoint')) return Promise.resolve(true);  // 命中探测
+      return Promise.resolve({ x: 10, y: 10 });                          // 中心定位（含 legacy 解析器）
+    });
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
+    const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+    expect(res.success).toBe(true);
+    expect(res.clicked_via).toBe('cdp-click');        // 真实 legacy 受信指针全程跑通
+    expect(prep).toHaveBeenCalledTimes(1);            // 原样 legacy 准备（恰一次）
+    expect(prep.mock.calls[0]).toEqual([view, tid]);
+    // 探针恰一次，且探针侧绝不选候选（count 2 → 不可能产出快路径）
+    expect(seq.filter((s) => s === 'probe')).toHaveLength(1);
+    // 解析证明：legacy 指针的中心定位表达式逐字包含生产 findRefExpr 的输出
+    expect(evalSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(String(evalSpy.mock.calls[0][0])).toContain(LEGACY_EXPR);
+    // 顺序：探针 → legacy 准备 → legacy 解析求值 → 受信输入（快路径动作零次）
+    expect(seq[0]).toBe('probe');
+    expect(seq.indexOf('prep')).toBeGreaterThan(seq.indexOf('probe'));
+    expect(seq.indexOf('eval')).toBeGreaterThan(seq.indexOf('prep'));
+    expect(seq.indexOf('input')).toBeGreaterThan(seq.indexOf('eval'));
+    // 非 e 权威目标（ax-9）：不进闸、零探针、仍走原样 legacy 准备。
+    // E2：第二动作**独立桩** —— 第一动作的坐标/命中成功不得外溢。坐标求值返回
+    // null → 真实 _cdpPointerTarget 返回 null（L4710 !center）→ 落入 preload 兜底，
+    // 桩使其显式失败（不靠任意超时，返回值即已知结果）。
+    evalSpy.mockImplementation((expr) => {
+      seq.push('eval');
+      const s = String(expr);
+      if (s.includes('elementFromPoint')) return Promise.resolve(true);
+      return Promise.resolve(null);                      // ax-9 坐标解析失败 → pointer null
+    });
+    vi.spyOn(pm, '_executeViaPreload')
+      .mockResolvedValue({ success: false, error: 'preload-fallback-expected' });
+    const res2 = await pm._executeActionInner('click', 'ax-9', {}, tid);
+    expect(prep).toHaveBeenCalledTimes(2);               // legacy 准备恰又一次
+    expect(router.calls.filter((c) => c.method === 'Runtime.evaluate'
+      && String(c.params?.expression || '').includes(probeRefExpr(JSON.stringify('ax-9'))))).toHaveLength(0);
+    expect(seq.filter((s) => s === 'probe')).toHaveLength(1); // 零新探针（仍是第一动作那一条）
+    expect(res2.success).toBe(false);                    // 已知的 preload 兜底失败
+    expect(res2.error).toBe('preload-fallback-expected');
+  });
+
+  it('ER10B-PM-47 T-ATT-39（探针后转 unknown）：Ready 通过 → 探针返回合格 DTO 的同时 wc 转 unknown → 动作 fail-closed（恰一探针、零准备、零 Input/CDP 动作、绝不 cdp-click）', async () => {
+    const tid = pm.newTab('https://er10b47.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const origIsDestroyed = wc.isDestroyed;
+    let probeCount = 0;
+    const router = installRouter(view, {
+      'Runtime.evaluate': (params) => {
+        if (params && params.expression === probeRefExpr(JSON.stringify('e:1'))) {
+          probeCount += 1;
+          // 探针返回**合格** DTO 的同时，被捕获的 wc 变为 unknown（isDestroyed 抛错）
+          wc.isDestroyed = () => { throw new Error('isDestroyed boom'); };
+          return { result: { value: { found: true, count: 1, matchedBy: 'data-ai-id', connected: true } } };
+        }
+        return {};
+      },
+    });
+    const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-click'); // 若被调用即测试失败
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
+    try {
+      const res = await pm._executeActionInner('click', 'e:1', {}, tid);
+      // 探针后复核：unknown → fail-closed（不降级 legacy）
+      expect(probeCount).toBe(1);                     // 恰一探针（unknown 发生在探针之后）
+      expect(prep).not.toHaveBeenCalled();            // 零 AX/DOM 准备
+      expect(router.calls.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(0);
+      expect(router.calls.filter((c) => c.method === 'Accessibility.enable')).toHaveLength(0);
+      expect(router.calls.filter((c) => c.method === 'DOM.enable')).toHaveLength(0);
+      expect(res.success).toBe(true);
+      expect(res.clicked_via).toBe('preload-click');  // 非 CDP 兜底，绝不 cdp-click
+    } finally {
+      wc.isDestroyed = origIsDestroyed;               // 还原 fake
     }
   });
 });

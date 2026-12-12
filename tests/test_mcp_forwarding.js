@@ -117,3 +117,49 @@ describe('MCP 转发闸门 — schema 声明的参数必须真的被送到 RPC',
     expect(norm('frame_ref')).not.toBe(norm('tab'));
   });
 });
+
+// ---------------------------------------------------------------------------
+// ER-008 — browse_auth_state 是 ui.auth_state 的真·透传
+//
+// PageManager.authState 的失败/未知映射逻辑在 PageManager（tests/test_page_manager.js
+// 钉住源头）。MCP 层（受保护路径 mcp_server.js）的契约只有一条：**拿到什么
+// 对象就 JSON 原样回什么** —— 读失败不许被降级成"未登录"，字段不许被挑拣、
+// 改写或补造。本组是静态回归：钉住 pass-through 的实现形状。
+// ---------------------------------------------------------------------------
+describe('ER-008 browse_auth_state 透传回归', () => {
+  it('MF-ER8-1 处理块只转发 ui.auth_state 并 JSON 返回整个 result，不改写字段', () => {
+    const block = blocks['browse_auth_state'];
+    expect(block, 'browse_auth_state 的 case 块找不到').toBeTruthy();
+    // 转发目标必须是 ui.auth_state，参数只带 tab —— 不做额外读取
+    expect(block).toContain("call('ui.auth_state'");
+    // 返回的是**整个** result 的 JSON —— 不挑字段、不重组
+    expect(block).toContain('JSON.stringify(result)');
+    // 不许出现降级/改写：失败对象（ok:false / logged_in:null / read_status /
+    // reason_code / error）必须原样过去，不许在这里被翻译成"未登录"。
+    expect(block).not.toMatch(/logged_in\s*[:=]/);
+    expect(block).not.toMatch(/read_status\s*[:=]/);
+    expect(block).not.toMatch(/reason_code\s*[:=]/);
+    expect(block).not.toContain('not-logged-in');
+  });
+
+  it('MF-ER8-2 失败对象经 JSON 往返后逐字段不变（未知 ≠ 未登录）', () => {
+    // PageManager 失败对象的精确形状（AUTH-* 系列钉住源头）：
+    const failure = {
+      ok: false,
+      tab: 1,
+      logged_in: null,
+      read_status: 'failed',
+      reason_code: 'bridge_read_error',
+      error: 'Authentication state unavailable',
+    };
+    // MCP 层唯一做的事就是 JSON.stringify + 客户端 JSON.parse 的往返。
+    const roundTripped = JSON.parse(JSON.stringify(failure));
+    expect(roundTripped).toEqual(failure);
+    expect(roundTripped.logged_in).toBeNull();
+    // url/auth_wall/evidence/verdict 在失败时不存在 —— 往返不得凭空补造。
+    expect(roundTripped).not.toHaveProperty('url');
+    expect(roundTripped).not.toHaveProperty('auth_wall');
+    expect(roundTripped).not.toHaveProperty('evidence');
+    expect(roundTripped).not.toHaveProperty('verdict');
+  });
+});

@@ -279,3 +279,65 @@ describe('probeCapabilities — 只能看到自己这个 tab 的网络请求', (
     expect(r.endpoints).toEqual([]);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ER-008 — page_coverage 不可测量时的探针契约
+//
+// 读失败/输入缺失时 PageManager 会给出 {ratio:null, percent:null, unmeasurable,
+// hint} 的 page_coverage。探针必须**原样保留**这个对象：null 不是 0，不许把
+// "量不了"改写成任何百分比档位（"0-20%"、"低覆盖率"都不行）；完整观察的
+// 行为不变。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('probeCapabilities/recommend — percent=null 是 n/a，不是 0', () => {
+  const thin = (n, actionable) => Array.from({ length: n }, (_, i) => ({
+    role: i < actionable ? 'link' : 'generic',
+    actions: i < actionable ? ['click'] : [],
+  }));
+
+  it('CP-COV-1 probeCapabilities 原样保留不可测量的 page_coverage（null 不被改写成 0）', async () => {
+    const pm = fakePM();
+    const unmeasurable = {
+      ratio: null,
+      percent: null,
+      unmeasurable: 'dom_context_unavailable',
+      hint: 'DOM context observation is unavailable; page coverage cannot be measured.',
+    };
+    pm.getTree = async () => ({ tree: { role: 'root', label: '', children: [] }, context: { page_coverage: unmeasurable } });
+    const r = await probeCapabilities(pm, { tab: 7 });
+    expect(r.page_coverage).toEqual(unmeasurable);
+    expect(r.page_coverage.percent).toBeNull();
+    expect(r.page_coverage.ratio).toBeNull();
+  });
+
+  it('CP-COV-2 recommend() 在 percent=null 时不许产出任何百分比/档位断言', () => {
+    const coverage = {
+      ratio: null, percent: null,
+      unmeasurable: 'coverage_stats_missing',
+      missing_fields: ['text_chars', 'frame_chars'],
+      hint: 'One or more required coverage inputs were not observed.',
+    };
+    const r = recommend({
+      flat: thin(8, 1),
+      dom: { topCanvas: 0, iframes: [], globals: [] },
+      endpoints: [],
+      coverage,
+    });
+    const serialized = JSON.stringify(r);
+    expect(serialized).not.toContain('%');
+    expect(serialized).not.toMatch(/0-20|20-40|40-60|60-80|80-100/);
+    expect(serialized).not.toContain('tree carries');
+  });
+
+  it('CP-COV-3 完整观察行为不变：percent 有值时照常报实测覆盖率', () => {
+    const coverage = { ratio: 0.5, percent: 50, tree_chars: 10, page_chars: 20 };
+    const r = recommend({
+      flat: thin(8, 1),
+      dom: { topCanvas: 0, iframes: [], globals: [] },
+      endpoints: [],
+      coverage,
+    });
+    const l2 = r.routes.find((x) => x.route === 'L2_semantic_tree');
+    expect(l2.why).toContain('50%');
+    expect(l2.why).toContain('10/20');
+  });
+});

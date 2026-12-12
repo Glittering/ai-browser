@@ -1,0 +1,326 @@
+{
+  "schema": "ai-browser-public-evidence-manifest/v1",
+  "created": "2026-12-12",
+  "purpose": "Curated public candidate manifest; per-file hashes cover every existing allowlisted file except this manifest itself. The authorized deletion is listed separately.",
+  "engineering_acceptance": {
+    "task": "ER-013",
+    "phases": [
+      "P1",
+      "P2",
+      "P3",
+      "P4",
+      "P5"
+    ],
+    "status": "ACCEPTED"
+  },
+  "allowlist": {
+    "path": "docs/refactor/element-pipeline/public/PUBLIC-COMMIT-ALLOWLIST-01.txt",
+    "bytes": 1442,
+    "sha256": "1844eb85176ea2fc0d3d07a6288fe2065938454bea0b09225f47ec79ddb2f4f9",
+    "entry_count": 48,
+    "paths": [
+      ".gitignore",
+      "README-CN.md",
+      "README.md",
+      "docs/refactor/element-pipeline/ARCHITECTURE.md",
+      "docs/refactor/element-pipeline/CHARTER.md",
+      "docs/refactor/element-pipeline/CONTRACTS.md",
+      "docs/refactor/element-pipeline/CONTROL_PROTOCOL.md",
+      "docs/refactor/element-pipeline/public/ER-013-PUBLIC-ENGINEERING-SUMMARY-01.md",
+      "docs/refactor/element-pipeline/public/PUBLIC-COMMIT-ALLOWLIST-01.txt",
+      "docs/refactor/element-pipeline/public/PUBLIC-EVIDENCE-MANIFEST-01.json",
+      "e2e/audit_ws.cjs",
+      "e2e/er013_fault_injection.cjs",
+      "e2e/readcov_ws.cjs",
+      "e2e/richtext_ws.cjs",
+      "examples/read-page.mjs",
+      "llms-install.md",
+      "package.json",
+      "scripts/render_icon.cjs",
+      "skills/ai-browser/references/hard-pages.md",
+      "src/main/axExtractor.js",
+      "src/main/page_manager.js",
+      "src/main/ws_server.js",
+      "src/preload/bridge.cjs",
+      "src/preload/extractor.cjs",
+      "src/shared/context_sources.cjs",
+      "src/shared/find_ref.cjs",
+      "src/shared/frame_probe.cjs",
+      "src/shared/frame_read_source.js",
+      "src/shared/test_faults.cjs",
+      "src/shared/tree_observation_ops.js",
+      "tests/_scratch.mjs",
+      "tests/test_ax_extractor.js",
+      "tests/test_bridge_surface.js",
+      "tests/test_bug5_tab_close_cleanup.js",
+      "tests/test_capability_probe.js",
+      "tests/test_context_sources.js",
+      "tests/test_doc_coverage.js",
+      "tests/test_frame_probe.js",
+      "tests/test_frame_read.js",
+      "tests/test_icon_geometry.js",
+      "tests/test_label_rendered_text.js",
+      "tests/test_mcp_forwarding.js",
+      "tests/test_modal_detection.js",
+      "tests/test_page_manager.js",
+      "tests/test_semantic_extractor.js",
+      "tests/test_tab_state_reset.js",
+      "tests/test_ws_handlers.js",
+      "vitest.config.js"
+    ]
+  },
+  "public_files": [
+    {
+      "path": ".gitignore",
+      "bytes": 3141,
+      "sha256": "06a9a8d6bb18492c6cc8d3111fb2d991fc3c855cf63a6156a09da0d72c6eceb0"
+    },
+    {
+      "path": "README-CN.md",
+      "bytes": 28763,
+      "sha256": "56676e50a4efa1febe2cfba11a90e07d89ffe44e296197b31668d20a5c1d52d4"
+    },
+    {
+      "path": "README.md",
+      "bytes": 87130,
+      "sha256": "a7e84f0b68e79df8eeb981ef8aaf0df680fd857550d7a19c250bc5ef3361ead7"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/ARCHITECTURE.md",
+      "bytes": 12649,
+      "sha256": "09e91ffdfc10b4f5a64974afae92e64a4f64aa5319f68cb9d20c16cb361e2b8c"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/CHARTER.md",
+      "bytes": 6201,
+      "sha256": "3185c0aa3f33554bf66405ed2be4bfbd5a7631c6b52a3aa338f6104bd2ab670b"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/CONTRACTS.md",
+      "bytes": 6903,
+      "sha256": "5dc2e0474f5f7cee58c3a3a8ab988cde92e68fface0294690d57db2a074caee0"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/CONTROL_PROTOCOL.md",
+      "bytes": 7011,
+      "sha256": "96ac429e4738e4bed50df2c9ddd3132c2514f5f4a19609f03c454481b5c08905"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/public/ER-013-PUBLIC-ENGINEERING-SUMMARY-01.md",
+      "bytes": 2689,
+      "sha256": "2287e8e173140cc9b4aa34fb33b7c7e38cdaa636f7739477d397a526a001e29b"
+    },
+    {
+      "path": "docs/refactor/element-pipeline/public/PUBLIC-COMMIT-ALLOWLIST-01.txt",
+      "bytes": 1442,
+      "sha256": "1844eb85176ea2fc0d3d07a6288fe2065938454bea0b09225f47ec79ddb2f4f9"
+    },
+    {
+      "path": "e2e/audit_ws.cjs",
+      "bytes": 29320,
+      "sha256": "139ec499b8fe561db7756710e8e34acad8575667a5f973af550f57fc2d61bf11"
+    },
+    {
+      "path": "e2e/er013_fault_injection.cjs",
+      "bytes": 12666,
+      "sha256": "48f7d8c4213720d838ab8fe28a3c48364ae897b343bf92e868ec9635a9cbdb3a"
+    },
+    {
+      "path": "e2e/readcov_ws.cjs",
+      "bytes": 27388,
+      "sha256": "fd0d8f1ab1b73e0b8332b78ed1424927d7d9c38c44c161176f3753cea1698e54"
+    },
+    {
+      "path": "e2e/richtext_ws.cjs",
+      "bytes": 90039,
+      "sha256": "114a94e7e38f270e11dbb8560dc354cb367bcd63f144b0b233420e58d31f4ac0"
+    },
+    {
+      "path": "examples/read-page.mjs",
+      "bytes": 6716,
+      "sha256": "acbc92659ff06ff13549b4ccaa882b3c389e6177d8d35d44c08212e86819a853"
+    },
+    {
+      "path": "llms-install.md",
+      "bytes": 15145,
+      "sha256": "52ae8955714dbf572697fa2f9d69bf3c9b4e324dac6d801036983e685e224abe"
+    },
+    {
+      "path": "package.json",
+      "bytes": 3771,
+      "sha256": "acaa63cca7d2d23e9585cc0231589417e8c058344ad76bed51bae048886077e0"
+    },
+    {
+      "path": "scripts/render_icon.cjs",
+      "bytes": 9090,
+      "sha256": "fa919f1b35cfb1e0b2ee65e0e846320b162172133ef421a31cc5e3f199e1e303"
+    },
+    {
+      "path": "skills/ai-browser/references/hard-pages.md",
+      "bytes": 6775,
+      "sha256": "886f22dcb681c10b439c24dc85150b13650356bcb3ba6e142b69120ae28d9dde"
+    },
+    {
+      "path": "src/main/axExtractor.js",
+      "bytes": 34723,
+      "sha256": "27c1b434a92a09ebce00b03e30b6018da478618e4944ef9260973af382670fbb"
+    },
+    {
+      "path": "src/main/page_manager.js",
+      "bytes": 514186,
+      "sha256": "e5f9954876d90d9685d9f28b2dae28643102f322978cf4c2234586e88e6a8812"
+    },
+    {
+      "path": "src/main/ws_server.js",
+      "bytes": 89808,
+      "sha256": "91a4fb2561f6c645b284e1ae66119fbfa8ea52cac4653716b64f4fd8cd468cac"
+    },
+    {
+      "path": "src/preload/bridge.cjs",
+      "bytes": 11024,
+      "sha256": "0380bd24b9e32fabc3b11ba3a50cf04c548abe1c494bc3038a262deeed331c67"
+    },
+    {
+      "path": "src/preload/extractor.cjs",
+      "bytes": 96378,
+      "sha256": "3ed2de26727be532ad4fd18c56c011e51c906ad05e2a2131c10184f336a68c6f"
+    },
+    {
+      "path": "src/shared/context_sources.cjs",
+      "bytes": 4974,
+      "sha256": "9692aad219d11898940d4206a58540207fb9b7d4a4c52822fa2964c6fad1034e"
+    },
+    {
+      "path": "src/shared/find_ref.cjs",
+      "bytes": 6488,
+      "sha256": "df97bf02b4ff62243fab1eb4b01358ebf4c6a30ccef45d62353aebeff523f64a"
+    },
+    {
+      "path": "src/shared/frame_probe.cjs",
+      "bytes": 25315,
+      "sha256": "a74564319c0785361c3b3e311493624a0fb05d4eb67723edad5f9229ca20c59e"
+    },
+    {
+      "path": "src/shared/frame_read_source.js",
+      "bytes": 18316,
+      "sha256": "84952fd46ec4d758d5fa5a5ce0e5592ec5d46cb17faf945c20b16e349c0030c8"
+    },
+    {
+      "path": "src/shared/test_faults.cjs",
+      "bytes": 2590,
+      "sha256": "df80cbb4ceb52d61625c537c9b9427694665f60e075516099cb8adc721cf0d07"
+    },
+    {
+      "path": "src/shared/tree_observation_ops.js",
+      "bytes": 8163,
+      "sha256": "da00b073184ba0786bd107712f67f554c534b1acfcd8ca57fdc14c788a2361b3"
+    },
+    {
+      "path": "tests/test_ax_extractor.js",
+      "bytes": 69430,
+      "sha256": "43845406df6e680f3a0fe9cc23c51fea99513208ed3f3da6676642f7ab7a60a0"
+    },
+    {
+      "path": "tests/test_bridge_surface.js",
+      "bytes": 13669,
+      "sha256": "cf2f369b7591a11c32c0915b97d4ee8a9fb64cc343c75a1847ccb79aa6c6163f"
+    },
+    {
+      "path": "tests/test_bug5_tab_close_cleanup.js",
+      "bytes": 4931,
+      "sha256": "29ada5cf3fe31927eaa14b9a0e03b2b354c1a69cb507a2fd07c4b7fb099f2cba"
+    },
+    {
+      "path": "tests/test_capability_probe.js",
+      "bytes": 16116,
+      "sha256": "4742ab3a7d9ce9da6b7779373bda050128eddb5ede690666987c6a3819641e25"
+    },
+    {
+      "path": "tests/test_context_sources.js",
+      "bytes": 8809,
+      "sha256": "0923b643e2f428958ccdbebc3ac72983f5c004ad8192026304e872a9168cff24"
+    },
+    {
+      "path": "tests/test_doc_coverage.js",
+      "bytes": 15152,
+      "sha256": "5e57510a0c1e57895c331ba3f5cc449ccbb1528efec30d957cd08dd4561fb504"
+    },
+    {
+      "path": "tests/test_frame_probe.js",
+      "bytes": 42576,
+      "sha256": "fe9cddcdf07bfd82ddebb46e74fced978728981301e3dbeb3ba6777d9f2f7e4e"
+    },
+    {
+      "path": "tests/test_frame_read.js",
+      "bytes": 19427,
+      "sha256": "b66ed7f73bc9c2e7571b2634b3588d52d2681b81f4d77937de9a9bae77892643"
+    },
+    {
+      "path": "tests/test_icon_geometry.js",
+      "bytes": 5620,
+      "sha256": "506b3e0ac883065f034607a4addf901762d73ae080879e5b58b503c77fb41b59"
+    },
+    {
+      "path": "tests/test_label_rendered_text.js",
+      "bytes": 4715,
+      "sha256": "1bb3eb1173bbb58c89fbdfa7a7745e0cfab40463e1c95be4f2404c91037cec50"
+    },
+    {
+      "path": "tests/test_mcp_forwarding.js",
+      "bytes": 8465,
+      "sha256": "6f2c372aa3fff50602321b72ef905ee996616db88b0a21f262112776967aa885"
+    },
+    {
+      "path": "tests/test_modal_detection.js",
+      "bytes": 3703,
+      "sha256": "c9d5bedc8ccac6c4e5ffaff939844caae719f3c2815e9ecb97324dc199306134"
+    },
+    {
+      "path": "tests/test_page_manager.js",
+      "bytes": 296328,
+      "sha256": "0dadf70f331468de9c8174ec2de343bb5bc6c1ad33fb25fb362d50a5e478c88e"
+    },
+    {
+      "path": "tests/test_semantic_extractor.js",
+      "bytes": 37704,
+      "sha256": "52953d9243a0b679f6b6742b1cdd01f6d34304d2a9792597b351fc5099055f32"
+    },
+    {
+      "path": "tests/test_tab_state_reset.js",
+      "bytes": 7847,
+      "sha256": "d4386251e27f6a61fff8f436c8b5153ff87f2a22e7e1b466e2228f1d4cd7cf1c"
+    },
+    {
+      "path": "tests/test_ws_handlers.js",
+      "bytes": 37735,
+      "sha256": "592f1168bf090a6931deecf78a2cdf05c7e60d10848bde8f3298286325c66093"
+    },
+    {
+      "path": "vitest.config.js",
+      "bytes": 719,
+      "sha256": "46c4a5a16838cf93f087909266a47326da99da05bdc5b1483bc2617733c70932"
+    }
+  ],
+  "authorized_deletions": [
+    {
+      "path": "tests/_scratch.mjs",
+      "predelete_bytes": 403,
+      "predelete_sha256": "388a0d85ce2ded12b9fea2d28f3aedcb5876fc78f4a5741d8cb7d8002a129dc6",
+      "authorization": "ER-012 explicit one-file user authorization; cleanup acceptance preserved"
+    }
+  ],
+  "manifest_self_hash": "intentionally omitted; verify this file through the Git commit object after commit",
+  "excluded_classes": [
+    "raw host filesystem snapshots",
+    "machine-specific STATE/TASKS/agent operation records and project README timeline",
+    "private temporary-directory and diagnostic inventories",
+    "ER-010A/ER-010B campaign profiles, raw logs, and measurement harnesses",
+    "planning scratch and unrelated historical evidence"
+  ],
+  "limitations": [
+    "Heuristic privacy scanning is not a comprehensive secret audit.",
+    "Physical power-loss durability remains UNVERIFIED.",
+    "Performance campaign evidence is not bound to Freeze16.",
+    "This manifest records the exact curated path set and file hashes; publication and merge status are tracked by the repository commit and pull request."
+  ]
+}

@@ -88,6 +88,23 @@ browse_act { action:"upload", target:"<id>", file:"/abs/path/to/file.pdf" }
 树里的 `context` 会带 modal / required hint / toast / 登录态 / 统计。
 点了之后先看 `context.modals`，不要靠截图猜弹窗有没有出现。
 
+`context.modals` 是**源特定**的两张表，不合并（ER-008）：
+
+- DOM 读法（默认）：记录来自 DOM 提取；`header` 只认权威来源
+  （`aria-label` / `aria-labelledby`），没有就如实是 `null`，不从按钮文案猜。
+- AX 读法（`ax:true`）：记录只来自可访问性 `dialog`/`alertdialog` 节点，
+  `header` 只认节点自己的可访问名；**零按钮的语义弹窗照样保留**（形状
+  `{header, buttons:[]}`）。CSS 弹窗（无 role=dialog）只出现在 DOM 表里。
+
+等待弹窗用 `browse_wait {"condition":"modal_appeared"}` —— 它只认 **DOM**
+候选，AX 里的弹窗不满足它；且读失败是**未知**不是阴性：
+
+- `satisfied:null` + `observation_status:"unavailable"` + 封闭 `last_error`
+  （`bridge_read_error|ipc_error|deadline_exceeded`）= 一次完整观察都没有，
+  该做的是重读/重试，不是断定"没有弹窗"。
+- `satisfied:false` + `observation_status:"complete"` = 看过且确认没有。
+- 瞬时失败轮如实计进 `read_errors`。
+
 老站写法 `var w = window.open(""); w.location = url`（先开空窗再赋值地址）默认**不通**：
 原生路径下 `window.open` 返回 null。兼容垫片会替换页面可见的原生 `window.open`，
 站点一次 `Function.prototype.toString` 就看得出来，所以它**默认关**，只给点名的域开：

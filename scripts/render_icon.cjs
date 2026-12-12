@@ -33,6 +33,9 @@ const ICONSET = path.join(ROOT, 'build', 'icon.iconset');
 const ICNS = path.join(ROOT, 'build', 'icon.icns');
 const DOCK_PNG = path.join(ROOT, 'build', 'icon-dock.png'); // 1024×1024，Dock 专用
 
+// --png-only：只产出测试需要的两张 PNG，不重建 iconset / icns / dock 图。
+const PNG_ONLY = process.argv.includes('--png-only');
+
 // ==== Dock 专用图的缩放比（2026-10-29 实测，别随手改）=======================
 //
 // macOS 26/27 会给 bundle 里的 icns 套一层统一图标网格：内容先缩到约 86.7%、
@@ -76,7 +79,7 @@ if (typeof electron === 'string') {
   const env = { ...process.env };
   // 只要这个变量存在（哪怕空串），Electron 都会按 node 模式启动，必须删掉。
   delete env.ELECTRON_RUN_AS_NODE;
-  const r = spawnSync(electron, ['--no-sandbox', '--disable-gpu', __filename], {
+  const r = spawnSync(electron, ['--no-sandbox', '--disable-gpu', __filename, ...(PNG_ONLY ? ['--png-only'] : [])], {
     stdio: 'inherit',
     env,
   });
@@ -137,6 +140,12 @@ app.whenReady().then(async () => {
 
     // 1) 1024 预览图 / Windows·Linux 窗口图标源（三平台都要）
     fs.writeFileSync(PNG, resizedPng(master, 1024));
+
+    if (PNG_ONLY) {
+      console.log('[icon] PNG-only 模式：已生成 build/icon@2x.png 与 build/icon.png，跳过 iconset / icns / dock。');
+      app.exit(0);
+      return;
+    }
 
     // 2) icns 只有 macOS 打包读；Windows 读 build/icon.ico，Linux 直接读 png。
     if (process.platform === 'darwin') {

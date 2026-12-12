@@ -171,7 +171,29 @@ focuses the existing window (single instance lock).
 - `browse_scroll` — document scrolling only; use `act {action:"wheel"}` on
   infinite-canvas apps.
 - `browse_wait` — poll until `button_enabled` / `modal_appeared` /
-  `text_contains` / `url_contains`.
+  `text_contains` / `url_contains`. `modal_appeared` is DOM-only (AX dialog
+  evidence does not satisfy it). A failed poll is **unknown**, never false:
+  with no complete DOM observation the result is `satisfied: null` +
+  `observation_status: "unavailable"` + a closed `last_error`
+  (`bridge_read_error | ipc_error | deadline_exceeded`), and a confirmed
+  absence after complete observations is `satisfied: false` +
+  `observation_status: "complete"`.
+- `browse_auth_state` — on a read failure it returns exactly
+  `{ok:false, tab, logged_in:null, read_status, reason_code,
+  error:"Authentication state unavailable"}`. `logged_in: null` means
+  unknown, not "not logged in"; `read_status` is `"timed_out"` only for
+  `deadline_exceeded`, `"failed"` otherwise.
+- `browse_get_tree` receipts carry `context.sources` (per-source
+  `status`: `not_requested | complete | failed | timed_out`, bounded
+  `reason_code`: `bridge_read_error | ipc_error | deadline_exceeded`) and
+  `context.page_coverage`, which reports `{ratio:null, percent:null,
+  unmeasurable, hint}` when it cannot measure (`tree_unavailable`,
+  `dom_context_unavailable`, `coverage_stats_missing`, canvas) — `null`
+  is unknown, never a zero-percentage band. `context.modals` is
+  source-specific (DOM entries with optional `header` from explicit
+  aria-labels; AX entries from accessibility dialogs with the accessible
+  name as `header`, zero-button dialogs kept as `{header, buttons:[]}`);
+  the two lists are never merged.
 - `browse_network` — captured requests (`list` / `get` / `clear` / `configure`),
   including POST bodies; auth/cookie headers redacted by default.
 - `browse_canvas` — `list` / `read` (2D draw calls, text from `fillText`, no OCR) /

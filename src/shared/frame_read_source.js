@@ -28,10 +28,18 @@
 /**
  * 子帧内容读取器（页面内执行）。
  * @param {string} prefix 本帧的 ref 前缀，形如 "axf-2-"
- * @returns {{url:string,title:string,nodes:Array,stats:object}|null}
+ * @returns {object} 带标签的采集 DTO（ER-007 冻结契约）：
+ *   - { outcome:'ok', url, title, nodes, stats }          正常读到内容
+ *   - { outcome:'empty', url, title, nodes:[], stats }    确认无可用节点且正文 0 字
+ *   - { outcome:'collector_error', reason_code:'collector_error',
+ *       sub_reason:'no_document_body'|'selector_error' }  采集器自己没能运行
+ * 不再返回裸 null：此前 null 一身兼三职（没 body / 选择器炸了 / 确认空），
+ * 调用方只能把三种都当"空帧"跳过 —— "读不到"和"确认没有"必须分开。
  */
 function frameRead(prefix) {
-  if (typeof document === 'undefined' || !document || !document.body) return null;
+  if (typeof document === 'undefined' || !document || !document.body) {
+    return { outcome: 'collector_error', reason_code: 'collector_error', sub_reason: 'no_document_body' };
+  }
 
   // 上限是**给调用方省 token**，不是给采集省事：一帧正文能匹配上千个元素，
   // 全塞进树里既贵又没用。覆盖率字段会如实告诉调用方"剩下的没进来"。
@@ -71,14 +79,31 @@ function frameRead(prefix) {
 
   var els;
   try { els = Array.prototype.slice.call(document.querySelectorAll(SEL)); }
-  catch (e) { return null; }
+  catch (e) { return { outcome: 'collector_error', reason_code: 'collector_error', sub_reason: 'selector_error' }; }
   if (els.length > MAX_SCAN) els = els.slice(0, MAX_SCAN);
 
   // 这一帧**看得见的文字**总量（覆盖率的分母）。提前算，因为"一个候选都没有
   // 但正文有字"这种帧要单独对待：它往往意味着内容在更深一层的 iframe 里。
   var bodyText = norm(document.body.innerText || '');
-  // 完全空白的帧返回 null（上层据此跳过，不往树里塞空壳）。
-  if (!els.length && !bodyText) return null;
+  // 完全空白的帧返回**带标签的 empty**：脚本确实跑了，并正面确认了
+  // "没有可用节点、正文 0 字"。这与"采集器没跑起来"（collector_error）、
+  // "读到了但没节点有文字"（ok/text_only）是三种不同的事实。
+  if (!els.length && !bodyText) {
+    return {
+      outcome: 'empty',
+      url: (typeof location !== 'undefined' && location.href) || '',
+      title: (typeof document.title === 'string') ? document.title : '',
+      nodes: [],
+      stats: {
+        candidates: 0,
+        interactive: 0,
+        text_blocks: 0,
+        text_chars: 0,
+        kept_chars: 0,
+        coverage: 0,
+      },
+    };
+  }
 
   // 第一趟：分类 + 过滤不可见。
   var picked = [];
@@ -228,7 +253,29 @@ function frameRead(prefix) {
   }
   var bodyChars = countChars(bodyText);
 
+  // 开头的空判定只看"候选存在不存在"；可见性过滤之后可能出现"有候选但一个
+  // 都不可见"（display:none / 零尺寸）且正文 0 字 —— 此时同样是一个**正面
+  // 确认**："没有可用节点、没有可见文字"。必须发 tagged empty，不能落成
+  // ok + nodes=[] + text_chars=0（分类器会把那个组合判成 malformed）。
+  if (!out.length && !bodyChars) {
+    return {
+      outcome: 'empty',
+      url: (typeof location !== 'undefined' && location.href) || '',
+      title: (typeof document.title === 'string') ? document.title : '',
+      nodes: [],
+      stats: {
+        candidates: els.length,
+        interactive: 0,
+        text_blocks: 0,
+        text_chars: 0,
+        kept_chars: 0,
+        coverage: 0,
+      },
+    };
+  }
+
   return {
+    outcome: 'ok',
     url: (typeof location !== 'undefined' && location.href) || '',
     title: (typeof document.title === 'string') ? document.title : '',
     nodes: out,
@@ -256,5 +303,75 @@ export function buildFrameReadSource(prefix) {
   return '(' + frameRead.toString() + ')(' + JSON.stringify(String(prefix || '')) + ')';
 }
 
-export { frameRead };
-export default { buildFrameReadSource, frameRead };
+/**
+ * 页侧采集 DTO 的分类器（纯函数，主进程侧用）—— ER-007 冻结契约。
+ *
+ * executeJavaScript 吐回来的东西五八门：正常的 DTO、裸 null、页面自己的
+ * 杂物、形状坏掉的 DTO。主进程不能再拿"真不真"猜 —— 每种输入都必须落到
+ * 唯一的结局，映射是精确的、没有"或"：
+ *
+ *   null / undefined                -> invalid_result / null_result
+ *   非对象 / 无 outcome / 未知标签
+ *   / 形状坏（nodes 非数组、text_chars 缺失负数非有限非安全整数
+ *     / tagged empty 带 nodes 或 nonzero text_chars
+ *     / collector_error 形状不完整） -> invalid_result / malformed_result
+ *   ok + nodes>0                    -> read / representation='nodes'
+ *   ok + nodes=0 + text_chars>0     -> read / representation='text_only'
+ *   ok + nodes=0 + text_chars=0     -> malformed_result（这种该发 tagged empty）
+ *   empty（nodes=[] 且 text_chars=0）-> empty
+ *   collector_error（形状完整）      -> failed / collector_error / sub_reason
+ *
+ * @param {*} dto executeJavaScript 的回值
+ * @returns {{status:'read'|'empty'|'failed'|'invalid_result',
+ *            representation?:'nodes'|'text_only',
+ *            reason_code?:'collector_error'|'null_result'|'malformed_result',
+ *            sub_reason?:'no_document_body'|'selector_error'}}
+ */
+function classifyFrameDto(dto) {
+  const NULL_RESULT = { status: 'invalid_result', reason_code: 'null_result' };
+  const MALFORMED = { status: 'invalid_result', reason_code: 'malformed_result' };
+  // 裸 null / undefined：采集器根本没产出东西。与"形状坏"是两回事，分开报。
+  if (dto === null || dto === undefined) return NULL_RESULT;
+  // 非对象（string/number/boolean/function…）一律 malformed。
+  if (typeof dto !== 'object') return MALFORMED;
+  const textCharsOf = (o) => {
+    const st = o && typeof o === 'object' ? o.stats : null;
+    return st && typeof st === 'object' ? st.text_chars : undefined;
+  };
+  const charsOk = (c) => typeof c === 'number'
+    && Number.isFinite(c) && Number.isInteger(c)
+    && c >= 0 && c <= Number.MAX_SAFE_INTEGER;
+  const outcome = dto.outcome;
+  // 没有 outcome 标签（含数组等"对象但没有标签"）→ malformed。
+  if (typeof outcome !== 'string') return MALFORMED;
+  if (outcome === 'ok') {
+    // 先做完整形状校验，再按 nodes/text_chars 分流。
+    if (!Array.isArray(dto.nodes) || !charsOk(textCharsOf(dto))) return MALFORMED;
+    if (dto.nodes.length > 0) return { status: 'read', representation: 'nodes' };
+    if (textCharsOf(dto) > 0) return { status: 'read', representation: 'text_only' };
+    // 有节点有字都为零：采集器必须发 tagged empty，而不是 ok。
+    return MALFORMED;
+  }
+  if (outcome === 'empty') {
+    // tagged empty 是一个**正面结论**：nodes 只能是空数组、text_chars 只能是 0。
+    // 带着节点或字的 empty 是自相矛盾的 DTO → malformed。
+    const chars = textCharsOf(dto);
+    if (Array.isArray(dto.nodes) && dto.nodes.length === 0 && chars === 0) {
+      return { status: 'empty' };
+    }
+    return MALFORMED;
+  }
+  if (outcome === 'collector_error') {
+    const sub = dto.sub_reason;
+    if (dto.reason_code === 'collector_error'
+      && (sub === 'no_document_body' || sub === 'selector_error')) {
+      return { status: 'failed', reason_code: 'collector_error', sub_reason: sub };
+    }
+    return MALFORMED;
+  }
+  // 未知标签 → malformed。
+  return MALFORMED;
+}
+
+export { frameRead, classifyFrameDto };
+export default { buildFrameReadSource, frameRead, classifyFrameDto };

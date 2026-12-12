@@ -17,7 +17,7 @@ AI Browser 让 Agent 操作真实网站，而不是只在无头环境里跑脚�
 
 ## 30 秒接入 MCP
 
-> 下载桌面 App 或安装 Skill，并不会自动把 MCP 工具注册到每个 Agent。必须把下面的 server 配置加入目标客户端，并开启一个新会话；新会话中应能看到 `browse_navigate`、`browse_get_tree`、`browse_act` 等工具。
+> 下载桌面 App 或安装 Skill，只会装上软件本体，并不会自动把 MCP 工具注册到每个 Agent。**安装不算完，必须在目标客户端注册下面这段 MCP server 配置，然后新开一个会话**；新会话中应能看到 `browse_navigate`、`browse_get_tree`、`browse_act` 等工具。
 
 先将 MCP server 配置加入你的客户端：
 
@@ -114,6 +114,29 @@ Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附
 
 还有 WebSocket JSON-RPC 原生接口（`ws://localhost:9223`，方法 `ui.*`），不想走 MCP 也可以用。
 握手带 `Origin` 的连接会被拒（浏览器必发、脚本不发），所以网页驱动不了它。
+
+**回执要诚实地读（ER-008）** —— 四条契约，防止"读失败"伪装成"页面没内容"，也防反向：
+
+- `context.sources` 是唯一的来源权威：`tree` / `dom_context` / `ax_context` 三个来源各自带
+  精确的 `status`（`not_requested|complete|failed|timed_out`）和有界 `reason_code`
+  （`bridge_read_error|ipc_error|deadline_exceeded`）。DOM 上下文采集崩了**不会**拖垮已经到手的
+  树 —— `read_ok:false` 加固定 `read_error`（`tree-read-failed`/`context-read-failed`），
+  异常原文一个字都不进回执；桥级失败时兜底树的 label 固定为
+  `[error: tree extraction failed]`。
+- `modal_appeared` 是 **DOM-only** 的等待条件，AX 弹窗证据不满足它；读失败是**未知**，不是
+  阴性 —— 从未完成任何完整观察时返回 `satisfied:null` + `observation_status:"unavailable"` +
+  封闭 `last_error`，绝不谎报 `satisfied:false`；有过完整观察则回
+  `satisfied:true|false` + `"complete"`，瞬时失败轮计进 `read_errors`。
+- `browse_auth_state` 读失败时返回精确的
+  `{ok:false, tab, logged_in:null, read_status, reason_code, error:"Authentication state unavailable"}`：
+  `logged_in:null` 是未知，不是未登录；只有真实的登录墙/会话证据才会给出 `logged_in:false`。
+- `page_coverage` 量不了时给 `{ratio:null, percent:null, unmeasurable, hint}`
+  （`tree_unavailable` / `dom_context_unavailable` / `coverage_stats_missing`，外加既有 canvas
+  情形）—— `null` 是未知，不是 0，也不许推出任何百分比档位。
+
+`context.modals` 是**源特定**的：DOM 记录来自 DOM 提取（`header` 可选，只认
+`aria-label`/`aria-labelledby`），AX 记录只来自可访问性 dialog（`header` 只认节点可访问名；
+零按钮的语义弹窗照样保留，形状 `{header, buttons:[]}`）。两张表永不合并、永不配对。
 
 > **沙箱默认关闭，是有意的。** 受限 shell（IDE 终端、部分 CI）里 Chromium 的 OS 沙箱起不来，
 > 报 `sandbox initialization failed: Operation not permitted` 后**在我们的代码跑起来之前**就退出 ——

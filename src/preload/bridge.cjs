@@ -9,6 +9,15 @@ const { extractTree, extractPageContext } = require("./extractor.cjs");
 const { executeAction } = require("./actions.cjs");
 const { startTracking } = require("./watcher.cjs");
 
+// ER-013 故障注入闸门（三重 env 门，见 shared/test_faults.cjs 顶部）。
+//
+// 这个 require 允许失败并**降级为"闸门关闭"**：本文件在单测里由 `vm` + fake
+// require 加载（tests/test_bridge_surface.js 的白名单沙箱），那份沙箱里没有这个
+// 模块；真实 preload（sandbox:false，能 require 本地文件）里一定拿得到。
+// 拿不到助手不等于要注入故障，更不能因此让整条桥断开 —— 关掉闸门是最安全的一侧。
+var testFaults = null;
+try { testFaults = require("../shared/test_faults.cjs"); } catch (e) { testFaults = null; }
+
 // Watch event → push to main via IPC
 function sendEvent(event, data) {
   ipcRenderer.send("ai:event", { event: event, data: data || {} });
@@ -66,30 +75,82 @@ if (shouldExposeBridge()) {
   contextBridge.exposeInMainWorld("__ai_browser__", BRIDGE_SURFACE);
 }
 
+// ============================================================
+// ER-008 — 采集器独立失败边界 + 内部 read_observation DTO
+// ============================================================
+//
+// extractTree() 和 extractPageContext() 是两个**独立的失败单元**：
+// 上下文采集崩了不许拖垮已经到手的树（旧实现在一个 try 里，extractPageContext
+// 一抛就把好树换成兜底占位 —— agent 明明读到了页面却被告知"页面读不了"）。
+// 树崩了也照样独立尝试上下文，两路各报各的结局。
+//
+// 回执带上一个 **IPC-only** 的 read_observation DTO（tree / dom_context 两个
+// status，reason_code 只可能是 null 或 'bridge_read_error'，绝不含异常原文）。
+// 公开的 context.sources 由 main 侧的 PageManager 独家拥有和写入 —— 桥不做
+// 任何 sources 材料。read_ok/read_error 也改由 PageManager 依 DTO 投影（有界
+// 的 'tree-read-failed' / 'context-read-failed'），桥不再把 e.message 塞进
+// 公开载荷。异常原文只留在本进程 console，供人排查。
+var TREE_FALLBACK_LABEL = "[error: tree extraction failed]";
+function failureContextEnvelope() {
+  // 桥声明失败时的兼容壳。modals:[] 保留旧形状，但它的语义由 DTO 的
+  // status=failed 说话 —— 调用方不许把这个数组当成"确认没有弹窗"。
+  return { modals: [], forms: [], session: {}, auth_wall: null, stats: {} };
+}
+function fallbackTree() {
+  // 兜底必须**声明自己是兜底**。
+  // 旧实现把异常文本塞进节点 label：调用方无从判断"页面本来就空"还是
+  // "我们没读成"，而且 e.message 可能带页面可影响的文本。ER-008 起公开
+  // label 是固定字面量，页面内容一个字都不进。
+  return { id: "root", role: "generic", label: TREE_FALLBACK_LABEL, states: ["visible"], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 } };
+}
+function collectOutcome(fn) {
+  try { return { ok: true, value: fn() }; }
+  catch (e) {
+    console.error("[bridge] collector failed:", e && e.message, e && e.stack);
+    return { ok: false, value: null };
+  }
+}
+
+// ER-013 测试节点：**只**作用于 ai:extract 的 DOM 上下文采集器。
+//
+// 这是"主进程 env 配置、隔离 preload 里执行、经公开 API 观测"的测试 seams：
+// 它证明真实桥的"树已成功、上下文失败"契约。它**不**模拟渲染器自身产生的
+// DOM 失败 —— 那需要一个坏页面，而不是一个坏采集器。
+//
+// 只在 AI_BROWSER_TEST_FAIL_DOM_CONTEXT 三重门全开时抛固定私有错误；正常情况下
+// 这一步就是原来的 extractPageContext()。抛出点**紧挨**真正采集之前，所以
+// extractTree 已经跑完、context 直接失败，DTO 照旧报
+// tree=complete / dom_context=failed + bridge_read_error。
+//
+// 刻意不注入 ai:context：AX 读法（getTreeViaAx → _readContext）靠那条
+// context-only 通道补全 DOM 侧字段，双故障 E2E 里它必须保持健康。
+function collectDomContextForExtract() {
+  if (testFaults && testFaults.isTestFaultEnabled("AI_BROWSER_TEST_FAIL_DOM_CONTEXT")) {
+    // 固定私有文案。collectOutcome 只把它写进本进程 console；公开载荷只有
+    // DTO 的封闭理由码，这条字符串不会出现在回执里（E2E 断言其缺席）。
+    throw new Error(testFaults.TEST_FAULT_MESSAGES.AI_BROWSER_TEST_FAIL_DOM_CONTEXT);
+  }
+  return extractPageContext();
+}
+
 // Extract tree request — echo back the request id so the main process can
 // match this response to the caller (concurrent requests / multi-tab safe).
 ipcRenderer.on("ai:extract", function(_event, params) {
   params = params || {};
   var id = params.id;
-  try {
-    var tree = extractTree();
-    var ctx = extractPageContext();
-    ipcRenderer.send("ai:tree", { tree: tree, context: ctx, id: id });
-  } catch(e) {
-    console.error("[bridge] extractTree crash:", e.message, e.stack);
-    // 兜底必须**声明自己是兜底**。
-    // 旧实现只把异常文本塞进一个节点的 label 就当树返回了：调用方看到一张
-    // "只有一个节点、没有可操作元素"的页面，无从判断是"页面本来就空"还是
-    // "我们没读成"。2026-10-19 实测在 about:blank 上就踩到了（document.cookie
-    // 在 opaque origin 抛 SecurityError），而那一刻 page_coverage 也只能给
-    // null —— 又一个"失败"和"没内容"长得一样的例子。
-    // 现在 read_ok/read_error 显式写进 context，main 侧会保留它。
-    ipcRenderer.send("ai:tree", {
-      tree: { id: "root", role: "generic", label: "[error: " + e.message + "]", states: ["visible"], actions: [], bounds: { x: 0, y: 0, width: 0, height: 0 } },
-      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: {}, read_ok: false, read_error: String(e && e.message || e) },
-      id: id
-    });
-  }
+  var treeOut = collectOutcome(extractTree);
+  // ER-013：树先完成，DOM 上下文采集器随后失败（仅测试故障开启时）。
+  var ctxOut = collectOutcome(collectDomContextForExtract);
+  ipcRenderer.send("ai:tree", {
+    tree: treeOut.ok ? treeOut.value : fallbackTree(),
+    context: ctxOut.ok ? ctxOut.value : failureContextEnvelope(),
+    id: id,
+    // 内部 DTO：PageManager 消费后在回给调用方之前剥掉（见 page_manager.getTree）。
+    __read_observation: {
+      tree: { status: treeOut.ok ? "complete" : "failed", reason_code: treeOut.ok ? null : "bridge_read_error" },
+      dom_context: { status: ctxOut.ok ? "complete" : "failed", reason_code: ctxOut.ok ? null : "bridge_read_error" },
+    },
+  });
 });
 
 // Context-only request — 登录态 / 登录墙自查用（ui.auth_state）。
@@ -98,16 +159,16 @@ ipcRenderer.on("ai:extract", function(_event, params) {
 ipcRenderer.on("ai:context", function(_event, params) {
   params = params || {};
   var id = params.id;
-  try {
-    var ctx = extractPageContext();
-    ipcRenderer.send("ai:tree", { tree: null, context: ctx, id: id });
-  } catch(e) {
-    ipcRenderer.send("ai:tree", {
-      tree: null,
-      context: { modals: [], forms: [], session: {}, auth_wall: null, stats: {}, read_ok: false, read_error: String(e && e.message || e) },
-      id: id
-    });
-  }
+  var ctxOut = collectOutcome(extractPageContext);
+  ipcRenderer.send("ai:tree", {
+    tree: null,
+    context: ctxOut.ok ? ctxOut.value : failureContextEnvelope(),
+    id: id,
+    __read_observation: {
+      tree: { status: "not_requested", reason_code: null },
+      dom_context: { status: ctxOut.ok ? "complete" : "failed", reason_code: ctxOut.ok ? null : "bridge_read_error" },
+    },
+  });
 });
 
 // Action request

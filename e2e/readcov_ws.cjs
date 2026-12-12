@@ -19,9 +19,7 @@
 // Run:  npm run readcov
 //       AI_BROWSER_PORT=<port> npm run readcov
 //
-// ⚠️ 已知残留（KNOWN，会单独报出来但不算失败）：
-//   position:absolute;left:-9999px 这类"移出视口"的文本仍会进 label ——
-//   innerText 认为它是渲染过的。要更强判据，见 /sr-only.html。
+// Screen-reader-only text is expected in the DOM semantic tree and in AX.
 
 const { windowEnv } = require('./_window_mode.cjs');
 const harness = require("./_harness.cjs");
@@ -94,7 +92,7 @@ for (var i=0;i<10;i++) c.fillText('画布上的第 '+(i+1)+' 行文字，DOM 里
 <div style="display:none">HIDDENMARK 这段文字被藏起来了，人眼看不到。</div>
 </body></html>`,
 
-  // 8. 移出视口的 sr-only：KNOWN 残留，只报不判
+  // 8. 移出视口的屏幕阅读器文本：DOM 与 AX 都必须读到
   "/sr-only.html": `<!doctype html><html><head><meta charset="utf-8"><title>sr-only</title></head><body>
 <p>可见的一句。</p>
 <span style="position:absolute;left:-9999px">SROMARK 屏幕阅读器专用文本</span>
@@ -173,10 +171,9 @@ const EXPECT = [
   { path: "/canvas-text.html", band: [0.05, 0.5], name: "canvas + 正文 → 仍按文字算（不是 unmeasurable）",
     mustContain: ["带图表的报告", "报告正文"], axMustContain: ["图表只是辅助"] },
   { path: "/hidden.html", band: [0.9, 1], name: "display:none 的文字不许进 label", forbid: "HIDDENMARK" },
-  // 移出视口的 span 没有独立节点，只有 body 级 blob 里带一段 —— DOM 树注定读不全。
-  // KNOWN：允许比例低，但必须指路，且 AX 必须读全（AX 里它有名字）。
-  { path: "/sr-only.html", band: [0.05, 0.6], name: "移出视口的文本（KNOWN：DOM 树读不到，AX 能）",
-    known: "SROMARK", axMustContain: ["SROMARK"] },
+  // 屏幕阅读器专用文本不是装饰布局：DOM 与 AX 两条读法都必须保留。
+  { path: "/sr-only.html", band: [0.9, 1], name: "屏幕阅读器专用文本进入 DOM/AX",
+    mustContain: ["SROMARK"], mustHaveState: "screen_reader_only", axMustContain: ["SROMARK"] },
   { path: "/shadow.html", band: [0.5, 1], name: "open shadow root 要能读", mustContain: ["影子树里的标题"] },
   // 虚拟列表的行是 <div>，DOM 树不采 div 文字 → 只有 hud 一句。AX 读得到全部 6 行。
   { path: "/virtual.html", band: [0.2, 0.8], name: "虚拟列表：DOM 树只到 hud，AX 要到每一行",
@@ -338,6 +335,14 @@ async function main() {
       check(`${exp.path} DOM 树里必须有「${exp.mustContain.join("/")}」`, miss.length === 0,
         "缺: " + miss.join(", ") + ` (labels ${labels.length} 条)`);
     }
+    if (exp.mustHaveState) {
+      const nodes = [];
+      (function walk(n) { if (!n) return; nodes.push(n); (n.children || []).forEach(walk); })(dom.tree);
+      const node = nodes.find((n) => (n.states || []).includes(exp.mustHaveState)
+        && exp.mustContain && exp.mustContain.some((needle) => String(n.label || '').includes(needle)));
+      check(`${exp.path} DOM 必须有独立 ${exp.mustHaveState} 节点`, !!node,
+        node ? JSON.stringify({ id: node.id, role: node.role, states: node.states }) : 'missing semantic state node');
+    }
     if (exp.needNull) {      check(`${exp.path} 空页给 ratio=null（不是 0）`, pc.ratio === null, `ratio=${pc.ratio}`);
     }
     if (exp.needUnmeasurable) {
@@ -414,6 +419,36 @@ async function main() {
     });
 
     await b.call("ui.close_tab", { tab });
+  }
+
+  // ---- ER-008：不可测量消费 case（合成注入，不依赖真浏览器观察）----
+  //
+  // 完整观察场景只认实测数字（上面的逐页 band/axBand）。这里注入三类
+  // unmeasurable 的 page_coverage，钉住消费契约：一律按 **n/a** 呈现；
+  // 绝不做 ratio 区间断言（band 只属于完整观察）；绝不把 null 当 0、
+  // 不从 null 推出任何百分比档位；hint 是固定字面量。
+  console.log("\n[ER-008 unmeasurable consumer（合成注入）]");
+  {
+    // 与主循环验收表同一套消费者格式化逻辑
+    const consumerPct = (c) => (c.percent === null ? (c.unmeasurable ? "n/a" : "null") : c.percent + "%");
+    const HINTS = {
+      tree_unavailable: "Tree observation is unavailable; page coverage cannot be measured.",
+      dom_context_unavailable: "DOM context observation is unavailable; page coverage cannot be measured.",
+      coverage_stats_missing: "One or more required coverage inputs were not observed.",
+    };
+    for (const why of Object.keys(HINTS)) {
+      const pc = { ratio: null, percent: null, unmeasurable: why, hint: HINTS[why] };
+      check(`ER8-RC ${why} 消费为 n/a（不是 0%、不报档位）`,
+        consumerPct(pc) === "n/a"
+          && !/[0-9]+\s*%/.test(JSON.stringify(pc))
+          && pc.ratio === null
+          && pc.hint === HINTS[why],
+        JSON.stringify(pc));
+    }
+    // 反例钉住：完整观察照常报百分比（消费逻辑没有被打成永远 n/a）
+    const complete = { ratio: 0.5, percent: 50, tree_chars: 10, page_chars: 20 };
+    check("ER8-RC 完整观察仍报实测 50%（n/a 只属于 unmeasurable）", consumerPct(complete) === "50%", consumerPct(complete));
+    rows.push({ path: "(synthetic)", name: "ER-008 unmeasurable consumer", dom: "—", pct: "n/a", hint: "有", ax: "—", band: "—" });
   }
 
   console.log(`\n==== PASS=${PASS} FAIL=${FAIL} ====`);

@@ -122,9 +122,13 @@ describe('ws_server ui.wait', () => {
   });
 
   it('W-2 modal_appeared succeeds when a modal is in context', async () => {
-    getTreeImpl = () => ({ tree: {}, context: { modals: [{ header: 'modal' }] } });
+    // ER-008：有效观察只认"DOM 上下文来源 complete"（兼容期 read_ok===true）。
+    // mock 必须携带成功 DOM 来源契约，裸 {modals:[...]} 不再构成完整观察。
+    getTreeImpl = () => ({ tree: {}, context: { modals: [{ header: 'modal' }], sources: { dom_context: { status: 'complete' } } } });
     const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 500 });
     expect(res.result.satisfied).toBe(true);
+    expect(res.result.observation_status).toBe('complete');
+    expect(res.result.read_errors).toBe(0);
   });
 
   it('W-3 times out with satisfied=false when the condition never holds', async () => {
@@ -338,34 +342,75 @@ describe('ws_server ui.wait 抗导航抖动', () => {
     let calls = 0;
     getTreeImpl = () => {
       calls++;
-      // 前两轮模拟"文档正在换"：tree 抽取超时
-      if (calls <= 2) throw new Error('getTree timeout');
-      return { tree: {}, context: { modals: [{ header: 'ready' }] } };
+      // 前两轮模拟"文档正在换"：tree 抽取超时（带稳定理由码）
+      if (calls <= 2) throw Object.assign(new Error('getTree timeout'), { reason_code: 'deadline_exceeded' });
+      return { tree: {}, context: { modals: [{ header: 'ready' }], sources: { dom_context: { status: 'complete' } } } };
     };
 
     const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 5000 });
     expect(res.error, '不许再变成 JSON-RPC internal error').toBeUndefined();
     expect(res.result.satisfied, '抖动过去之后必须能等到').toBe(true);
     expect(res.result.attempts, '至少要试到第 3 轮才可能成功').toBeGreaterThanOrEqual(3);
+    // ER-008：瞬时读失败如实计数，完整观察照常成立
+    expect(res.result.read_errors).toBeGreaterThanOrEqual(2);
+    expect(res.result.observation_status).toBe('complete');
   });
 
-  it('W-5: 一直读不到时 satisfied=false，但要如实带 last_error（不许静默）', async () => {
-    getTreeImpl = () => { throw new Error('getTree timeout'); };
+  it('W-5: 全程读不到 → satisfied:null（绝不回 false）+ observation_status:"unavailable" + 封闭理由码', async () => {
+    getTreeImpl = () => { throw Object.assign(new Error('getTree timeout'), { reason_code: 'deadline_exceeded' }); };
 
     const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 600 });
     expect(res.error).toBeUndefined();
-    expect(res.result.satisfied).toBe(false);
+    // satisfied:false 是"看过且确认没有"的断言 —— 从未完成任何观察时必须回
+    // null，调用方才知道"未知"与"确认没有"是两回事。
+    expect(res.result.satisfied).toBeNull();
+    expect(res.result.observation_status).toBe('unavailable');
     expect(res.result.attempts).toBeGreaterThan(0);
-    expect(res.result.last_error, '读失败的原因必须能看见').toContain('getTree timeout');
+    // last_error 是封闭理由码，不是异常原文 —— 异常文本一个字都不外泄。
+    expect(res.result.last_error).toBe('deadline_exceeded');
+    expect(JSON.stringify(res.result)).not.toContain('getTree timeout');
   });
 
   it('W-6: timeout_ms 有下限（传 1ms 也至少轮询一次，不是空转即返回）', async () => {
-    getTreeImpl = () => ({ tree: {}, context: { modals: [] } });
+    getTreeImpl = () => ({ tree: {}, context: { modals: [], sources: { dom_context: { status: 'complete' } } } });
     const started = Date.now();
     const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 1 });
+    // 完整观察确认未见弹窗 → false + complete（不是 unavailable）
     expect(res.result.satisfied).toBe(false);
+    expect(res.result.observation_status).toBe('complete');
     expect(res.result.attempts).toBeGreaterThanOrEqual(1);
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('W-7: 桥声明读失败（bridge_read_error）→ unavailable + last_error 用封闭理由码', async () => {
+    getTreeImpl = () => ({
+      tree: { children: [] },
+      context: { modals: [], sources: { dom_context: { status: 'failed', reason_code: 'bridge_read_error' } } },
+    });
+    const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 600 });
+    expect(res.result.satisfied).toBeNull();
+    expect(res.result.observation_status).toBe('unavailable');
+    expect(res.result.last_error).toBe('bridge_read_error');
+  });
+
+  it('W-8: AX-only 弹窗证据不满足 DOM-only 的 modal_appeared', async () => {
+    // DOM 上下文完整观察但 modals 候选为空（证据只在 AX 侧）→ 完整观察未见
+    // DOM 弹窗：satisfied:false + observation_status:'complete'。
+    getTreeImpl = () => ({
+      tree: { children: [] },
+      context: { modals: [], sources: { dom_context: { status: 'complete' }, ax_context: { status: 'complete' } } },
+    });
+    const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 600 });
+    expect(res.result.satisfied).toBe(false);
+    expect(res.result.observation_status).toBe('complete');
+  });
+
+  it('W-9: 无来源无 read_ok 的裸 context 不构成完整观察（按未知处理）', async () => {
+    getTreeImpl = () => ({ tree: {}, context: { modals: [] } });
+    const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 600 });
+    expect(res.result.satisfied).toBeNull();
+    expect(res.result.observation_status).toBe('unavailable');
+    expect(res.result.last_error).toBe('ipc_error');
   });
 });
 
@@ -482,10 +527,66 @@ describe('ws_server 枚举/必填参数（静默空转 = 最贵的失败形态�
   });
 
   it('V-6 modal_appeared 不需要额外参数（别把合法用法误杀）', async () => {
-    getTreeImpl = () => ({ tree: {}, context: { modals: [{ header: 'x' }] } });
+    getTreeImpl = () => ({ tree: {}, context: { modals: [{ header: 'x' }], sources: { dom_context: { status: 'complete' } } } });
     const res = await rpc(client, 'ui.wait', { condition: 'modal_appeared', timeout_ms: 1000 });
     expect(res.error).toBeUndefined();
     expect(res.result.satisfied).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ER-008 — ui.auth_state 失败/未知透传
+//
+// authState 的三种失败类映射逻辑在 PageManager（tests/test_page_manager.js）；
+// 这里钉住 WS 层的契约：PageManager 给什么就 JSON 原样回什么 —— 读失败绝不
+// 被降级成"未登录"，no-such-tab 仍是独立的 tab 解析错误。
+// ---------------------------------------------------------------------------
+describe('ws_server ui.auth_state 失败/未知透传', () => {
+  it('AUTH-WS-1: 读失败对象原样透传（ok:false / logged_in:null / read_status / reason_code / 固定 error）', async () => {
+    const failure = {
+      ok: false,
+      tab: 1,
+      logged_in: null,
+      read_status: 'failed',
+      reason_code: 'bridge_read_error',
+      error: 'Authentication state unavailable',
+    };
+    pm.authState = async () => failure;
+    const res = await rpc(client, 'ui.auth_state', {});
+    expect(res.error).toBeUndefined();
+    expect(res.result).toEqual(failure);
+    expect(res.result.logged_in).toBeNull(); // 未知 ≠ false
+    expect(res.result).not.toHaveProperty('url');
+    expect(res.result).not.toHaveProperty('auth_wall');
+    expect(res.result).not.toHaveProperty('evidence');
+    expect(res.result).not.toHaveProperty('verdict');
+  });
+
+  it('AUTH-WS-2: 超时失败类映射 read_status:"timed_out" 且 reason_code 为 deadline_exceeded', async () => {
+    pm.authState = async () => ({
+      ok: false,
+      tab: 2,
+      logged_in: null,
+      read_status: 'timed_out',
+      reason_code: 'deadline_exceeded',
+      error: 'Authentication state unavailable',
+    });
+    const res = await rpc(client, 'ui.auth_state', { tab: 2 });
+    expect(res.result).toMatchObject({ ok: false, logged_in: null, read_status: 'timed_out', reason_code: 'deadline_exceeded' });
+  });
+
+  it('AUTH-WS-3: 成功证据仍是原样透传（logged_in:false 不被改写成未知）', async () => {
+    pm.authState = async () => ({
+      ok: true,
+      tab: 1,
+      url: 'https://fixture.local/form',
+      auth_wall: null,
+      logged_in: false,
+      evidence: [],
+      verdict: 'not-logged-in (heuristic) — verify before continuing',
+    });
+    const res = await rpc(client, 'ui.auth_state', {});
+    expect(res.result).toMatchObject({ ok: true, logged_in: false });
   });
 });
 

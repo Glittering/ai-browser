@@ -124,3 +124,10 @@ describe('图标几何：build/ 里的真实产物（ICON-04..05）', () => {
     expect(dock).toBeLessThan(full);
   });
 });
+
+describe('图标产物生命周期（ICON-06）', () => {
+  it('ICON-06 pretest 必须以 PNG-only 模式先产出图标，避免测试静默失去前置产物', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    expect(pkg.scripts.pretest).toBe('npm run icons -- --png-only');
+  });
+});

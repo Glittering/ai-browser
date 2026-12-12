@@ -63,16 +63,16 @@ describe('extractLabel 的文字口径', () => {
     expect(label).not.toContain('display:none');
   });
 
-  it('LBL-2: 阳性对照 —— 没有 innerText 时回退 textContent（不许让元素变无声）', () => {
-    // 同一条 HTML，只是不伪造 innerText（jsdom 默认 undefined）。
-    // 这条不证明"回退是对的"，只证明"回退确实发生了" —— 没有它，
-    // LBL-1 无法排除"label 本来就不含那段字"这种可能。
+  it('LBL-2: 阳性对照 —— 没有 innerText 时回退 textContent，保留可见后代文本', () => {
+    // jsdom 默认没有 innerText。回退必须保留可见子树文字，不能因此让元素变无声；
+    // 与 LBL-1 的阴性边界一致，display:none 后代不能因为 textContent 而泄漏进 label。
     document.body.innerHTML =
-      '<a id="t" href="/x">可见文字<span style="display:none">这段藏在 display:none 里</span></a>';
+      '<a id="t" href="/x">可见文字<span>可见后代文字</span><span style="display:none">HIDDEN-FALLBACK-MARK</span></a>';
     renderAll();
     const label = findByRole(extractTree(), 'link').label;
     expect(label).toContain('可见文字');
-    expect(label).toContain('display:none');
+    expect(label).toContain('可见后代文字');
+    expect(label).not.toContain('HIDDEN-FALLBACK-MARK');
   });
 
   it('LBL-3: innerText 为空时回退 textContent（<option> 这类元素）', () => {
