@@ -4030,8 +4030,11 @@ class PageManager {
       // Click is a single trusted-input transaction. No failed preparation,
       // target check or partial dispatch may fall through to preload .click().
       let fpMode;
+      let readinessReason;
       try {
-        fpMode = await this._targetAwareGate(view, action, target, tid);
+        const gate = await this._targetAwareGate(view, action, target, tid, { diagnostics: true });
+        fpMode = typeof gate === 'string' ? gate : gate.mode;
+        readinessReason = typeof gate === 'object' && gate ? gate.reason : undefined;
       } catch (e) {
         return {
           success: false,
@@ -4045,7 +4048,8 @@ class PageManager {
           success: false,
           clicked_via: 'none',
           click_outcome: 'unavailable_before_dispatch',
-          error: 'cdp-unavailable: click readiness gate closed; no input was dispatched',
+          ...(readinessReason ? { readiness_reason: readinessReason } : {}),
+          error: 'cdp-unavailable: click readiness gate closed' + (readinessReason ? ' (' + readinessReason + ')' : '') + '; no input was dispatched',
         };
       }
 
@@ -8611,6 +8615,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       domains: new Set(), pending: new Map(), nextAttemptId: 0,
       acked: new Set(), poisoned: new Set(),
       listener: false, listenerState: 'none', listenerFn: null,
+      detachListenerState: 'none', detachListenerFn: null,
       armRequested: false, rollbackPending: false,
       ownedAttachment: false, retired: false, disposing: false,
     };
@@ -8635,10 +8640,15 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     entry.listenerFn = fn;
     entry.listenerState = 'removalPending';
     entry.listener = false;
+    const detachFn = this._makeCdpDetachListener(tabId, entry, wc);
+    entry.detachListenerFn = detachFn;
+    entry.detachListenerState = 'removalPending';
     try {
       wc.debugger.on('message', fn);
       entry.listener = true;
       entry.listenerState = 'installed';
+      wc.debugger.on('detach', detachFn);
+      entry.detachListenerState = 'installed';
     } catch (e) {
       const removed = this._disposeListener(entry);
       if (removed) {
@@ -8716,6 +8726,55 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     };
   }
 
+  /**
+   * Electron emits `detach` when the CDP target/session is disconnected outside
+   * PageManager. A live WebContents can outlive its CDP entry, so retire that exact
+   * entry immediately and let the next independent Ready request create a new one.
+   */
+  _makeCdpDetachListener(tabId, entry, wc) {
+    return (_event, reason) => {
+      try {
+        if (entry.disposing === true || entry.retired === true) return;
+        if (this._cdpTabs.get(tabId) !== entry
+            || this._cdpEntriesByWc.get(wc) !== entry
+            || entry.wc !== wc || entry.wcId !== wc.id) return;
+        // The event proves this entire CDP session is gone. No command still pending
+        // on it can affect a later attachment, so abandon its attempts and settle its
+        // arming waiter now; otherwise a never-settling Page.enable would pin the old
+        // per-WebContents registry forever and prevent a fresh session from attaching.
+        const arming = this._dialogWatchArming.get(tabId);
+        if (arming && arming.entry === entry && arming.wc === wc) {
+          this._dialogWatchArming.delete(tabId);
+          if (arming.settled !== true) {
+            arming.settled = true;
+            arming.resolve(false);
+          }
+        }
+        for (const attempt of entry.pending.values()) {
+          if (attempt && typeof attempt === 'object') attempt.abandoned = true;
+        }
+        entry.pending.clear();
+        entry.domains.clear();
+        entry.acked.clear();
+        entry.poisoned.clear();
+        // The event proves the physical attachment is already gone; avoid a second detach.
+        entry.ownedAttachment = false;
+        recordError('cdp_debugger_detached', {
+          tab: tabId,
+          reason: String(reason || 'unknown').slice(0, 100),
+          generation: entry.generation,
+        });
+        this._retireCdpEntry(tabId, entry, 'debugger-detached');
+      } catch (err) {
+        recordError('cdp_detach_cleanup_failed', {
+          tab: tabId,
+          generation: entry.generation,
+          message: String(err && err.message).slice(0, 200),
+        });
+      }
+    };
+  }
+
   _installDestroyedHandler(tabId, entry, wc) {
     try {
       wc.on('destroyed', () => { this._onWebContentsDestroyed(tabId, entry, wc); });
@@ -8734,26 +8793,47 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
 
   /** 监听器拆除（§3A.4(i)）：先关派发闸，再用**同一个** listenerFn 摘物理监听。 */
   _disposeListener(entry) {
-    if (entry.listenerState === 'none' || entry.listenerState === 'removed') return true;
-    if (!entry.listenerFn) {
-      entry.listenerState = 'removalFailed';
-      entry.listener = false;
-      recordError('cdp_listener_fn_missing', { tab: entry.tabId });
-      return false;
+    let ok = true;
+    if (entry.listenerState !== 'none' && entry.listenerState !== 'removed') {
+      if (!entry.listenerFn) {
+        entry.listenerState = 'removalFailed';
+        entry.listener = false;
+        recordError('cdp_listener_fn_missing', { tab: entry.tabId });
+        ok = false;
+      } else {
+        entry.listener = false;
+        entry.listenerState = 'removalPending';
+        try {
+          entry.wc.debugger.removeListener('message', entry.listenerFn);
+          entry.listenerFn = null;
+          entry.rollbackPending = false;
+          entry.listenerState = 'removed';
+        } catch (_) {
+          entry.listenerState = 'removalFailed';
+          recordError('cdp_listener_remove_failed', { tab: entry.tabId });
+          ok = false;
+        }
+      }
     }
-    entry.listener = false;
-    entry.listenerState = 'removalPending';
-    try {
-      entry.wc.debugger.removeListener('message', entry.listenerFn);
-      entry.listenerFn = null;        // 只有摘除被证实后才清
-      entry.rollbackPending = false;
-      entry.listenerState = 'removed';
-      return true;
-    } catch (_) {
-      entry.listenerState = 'removalFailed';  // listenerFn 保留：下次用同一个 fn 重试
-      recordError('cdp_listener_remove_failed', { tab: entry.tabId });
-      return false;
+    if (entry.detachListenerState !== 'none' && entry.detachListenerState !== 'removed') {
+      if (!entry.detachListenerFn) {
+        entry.detachListenerState = 'removalFailed';
+        recordError('cdp_detach_listener_fn_missing', { tab: entry.tabId });
+        ok = false;
+      } else {
+        entry.detachListenerState = 'removalPending';
+        try {
+          entry.wc.debugger.removeListener('detach', entry.detachListenerFn);
+          entry.detachListenerFn = null;
+          entry.detachListenerState = 'removed';
+        } catch (_) {
+          entry.detachListenerState = 'removalFailed';
+          recordError('cdp_detach_listener_remove_failed', { tab: entry.tabId });
+          ok = false;
+        }
+      }
     }
+    return ok;
   }
 
   /** 死亡/销毁 wc 的处置：监听器先摘；摘不成就保留全部所有权（绝不假装干净）。 */
@@ -9154,19 +9234,25 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
    *               不得发探针/Runtime/Input，也不得做 AX/DOM CDP 准备，只走
    *               既有的非 CDP preload 兜底或如实失败路径。
    */
-  async _targetAwareGate(view, action, target, tid) {
-    if (!FAST_PATH_ACTIONS.has(action)) return 'legacy';
-    if (!/^e:/.test(String(target || ''))) return 'legacy';
-    // 1. Ready 闸：任何 not-ready → fail-closed（无探针、无 CDP 动作、无准备）。
+  async _targetAwareGate(view, action, target, tid, opts = {}) {
+    // Existing callers keep the compact string contract. Click requests opt into
+    // a structured decision so a fail-closed result can explain *why* readiness
+    // failed without weakening the gate or leaking raw exception details.
+    const decision = (mode, reason) => opts.diagnostics === true
+      ? { mode, ...(reason ? { reason: String(reason).slice(0, 64) } : {}) }
+      : mode;
+    if (!FAST_PATH_ACTIONS.has(action)) return decision('legacy');
+    if (!/^e:/.test(String(target || ''))) return decision('legacy');
+    // 1. Ready gate: every not-ready state fails closed before probe or CDP work.
     const ready = await this._ensurePageReady(tid, view);
-    if (!ready || ready.ready !== true) return 'closed';
+    if (!ready || ready.ready !== true) {
+      return decision('closed', ready && ready.reason ? ready.reason : 'not-ready');
+    }
     const wc = ready.wc;
     const wcId = ready.wcId;
     const dbg = wc.debugger;
-    // 2. 探针恰好一次：经**捕获的** wc.debugger 发出（绝不重新查视图拿新 debugger），
-    //    在期望的顶层文档里执行；findRefExpr 同款解析器 + 全局计数，纯 DTO 回传。
-    //    执行协议给探针**独立**的 1500ms 截止（与动作自身的外层截止分开计时）：
-    //    超时/被拒 = DTO 不确定，按"探针跑过但不合格"走 legacy；绝不发第二条探针。
+    // 2. Exactly one probe: use the captured wc.debugger (never re-resolve a new
+    // view mid-transaction). A failed/uncertain probe is legacy, never a second probe.
     let dto = null;
     try {
       const r = await withDeadline(
@@ -9179,37 +9265,34 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       );
       const v = r && r.result && r.result.value;
       if (v && typeof v === 'object') dto = v;
-    } catch (_) { dto = null; }   // 探针跑了但不确定 → legacy（绝不当成合格、绝不二探）
-    // 3. 探针后复核（立即、逐条）：视图/entry/监听/acked/pending/poisoned/watch/
-    //    attach 任何一项变化都 fail-closed —— 不降级到 legacy（那是另一条语义）。
-    //    T-ATT-39：存活判断同样经 _wcState —— isDestroyed() 抛错 = unknown →
-    //    保持 closed（绝不在未知状态下把动作交给 CDP）。
-    //    F-3：整段复核在**一个** fail-closed try 边界内 —— 任何 getter/检查
-    //    （_getView / _wcState / _isDialogWatched / isAttached …）抛错都返回 closed，
-    //    绝不逃逸成动作异常，也绝不降级 legacy。
+    } catch (_) { dto = null; } // Probe ran but is uncertain → legacy; never issue a second probe.
+    // 3. Revalidate captured view/entry/listener/acked/pending/poisoned/watch/attachment
+    // after the probe. Any change is fail-closed, not legacy. Keep this in one guarded
+    // boundary: a throwing getter or ownership check must never escape into input.
     try {
       const cur = this._getView(tid);
       const viewOk = !!cur && cur.webContents === wc && this._wcState(wc) === 'alive'
         && wc.id === wcId;
-      if (!viewOk) return 'closed';
+      if (!viewOk) return decision('closed', 'view-replaced');
       const entry = this._cdpTabs.get(tid);
-      if (!entry || entry.wc !== wc || entry.wcId !== wcId
-          || entry.listener !== true || entry.listenerState !== 'installed'
-          || entry.rollbackPending === true || entry.acked.size === 0
-          || !entry.acked.has('Page') || entry.pending.has('Page')
-          || entry.poisoned.has('Page') || !this._isDialogWatched(tid, cur)
-          || !dbg.isAttached()) {
-        return 'closed';
-      }
+      if (!entry) return decision('closed', 'entry-not-owned');
+      if (entry.wc !== wc || entry.wcId !== wcId) return decision('closed', 'view-replaced');
+      if (entry.listener !== true || entry.listenerState !== 'installed'
+          || entry.rollbackPending === true) return decision('closed', 'listener-missing');
+      if (entry.poisoned.has('Page')) return decision('closed', 'page-poisoned');
+      if (entry.pending.has('Page')) return decision('closed', 'page-enabling');
+      if (!entry.acked.has('Page')) return decision('closed', 'page-not-acked');
+      if (!this._isDialogWatched(tid, cur)) return decision('closed', 'dialog-not-watched');
+      if (!dbg.isAttached()) return decision('closed', 'detached');
     } catch (_) {
-      return 'closed';
+      return decision('closed', 'post-probe-check-failed');
     }
-    // 4. 资格判定（fail-closed）：唯一 data-ai-id 全局命中且 connected 才算快路径。
+    // 4. Fast-path qualification: one global data-ai-id match, still connected.
     if (dto && dto.found === true && dto.count === 1
         && dto.matchedBy === 'data-ai-id' && dto.connected === true) {
-      return 'fast';
+      return decision('fast');
     }
-    return 'legacy';
+    return decision('legacy');
   }
 
   _ensureCdp(tabId, view, domain, opts = {}) {

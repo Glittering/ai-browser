@@ -212,6 +212,50 @@ describe('axRead() — empty raw-node branch', () => {
     expect(res.tree).toBeNull();
     expect(res.context).toEqual({ modals: [], session: {}, stats: { layer: 'ax' } });
   });
+
+  it('AX-016: enriches real CDP AX nodes with DOM box geometry instead of assuming AXNode.bounds exists', async () => {
+    const raw = [{
+      nodeId: '1', backendDOMNodeId: 41, ignored: false,
+      role: { value: 'button' }, name: { value: '共享文件夹' }, childIds: [], properties: [],
+    }];
+    const calls = [];
+    const dbg = { sendCommand: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'Accessibility.getFullAXTree') return { nodes: raw };
+      if (method === 'DOM.getBoxModel') return { model: { border: [], content: [10, 20, 110, 20, 110, 60, 10, 60] } };
+      return {};
+    } };
+
+    const res = await axRead(dbg);
+
+    expect(res.tree).toMatchObject({
+      id: 'ax-41', role: 'button', label: '共享文件夹',
+      bounds: { x: 10, y: 20, width: 100, height: 40 },
+      bounds_status: 'available',
+    });
+    expect(calls.filter((c) => c.method === 'DOM.getBoxModel')).toEqual([
+      { method: 'DOM.getBoxModel', params: { backendNodeId: 41 } },
+    ]);
+  });
+
+  it('AX-017: failed or non-layout DOM geometry stays explicitly unavailable, never guessed', async () => {
+    const raw = [{
+      nodeId: '2', backendDOMNodeId: 42, ignored: false,
+      role: { value: 'button' }, name: { value: '隐藏按钮' }, childIds: [], properties: [],
+    }];
+    const dbg = { sendCommand: async (method) => {
+      if (method === 'Accessibility.getFullAXTree') return { nodes: raw };
+      if (method === 'DOM.getBoxModel') throw new Error('not in layout tree');
+      return {};
+    } };
+
+    const res = await axRead(dbg);
+
+    expect(res.tree).toMatchObject({
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+      bounds_status: 'unavailable',
+    });
+  });
 });
 
 describe('mergeFrameTrees() — OOPIF down-drill (P0)', () => {

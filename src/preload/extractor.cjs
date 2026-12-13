@@ -458,6 +458,73 @@ function extractTree() {
     return out;
   }
 
+  // A number of application grids render row labels as bare leaf <div>/<span>
+  // nodes inside layout-only wrappers. They have visible text but no ARIA role,
+  // native semantic tag or event handler, so the old traversal discarded them.
+  // Promote only text-bearing leaves whose ancestor chain contains no semantic
+  // target: this exposes read-only text without duplicating labels already owned
+  // by buttons, links, rows or other semantic containers.
+  var TEXT_OWNING_TAGS = ["a", "button", "label", "p", "li", "option", "summary", "td", "th",
+    "h1", "h2", "h3", "h4", "h5", "h6"];
+
+  function hasSemanticAncestor(el) {
+    var p = el && el.parentElement;
+    while (p && p !== document.body && p !== document.documentElement) {
+      if (!isHtmlElement(p) || isHidden(p)) { p = p.parentElement; continue; }
+      var tag = p.tagName.toLowerCase();
+      var tabindex = p.hasAttribute("tabindex") ? Number(p.getAttribute("tabindex")) : -1;
+      if (TEXT_OWNING_TAGS.indexOf(tag) >= 0 || p.hasAttribute("role")
+          || p.hasAttribute("aria-label") || p.hasAttribute("aria-labelledby")
+          || typeof p.onclick === "function" || p.getAttribute("draggable") === "true"
+          || p.hasAttribute("data-ai-clickable") || tabindex >= 0
+          || p.contentEditable === "true" || p.getAttribute("contenteditable") === "true"
+          || isHumanClickable(p)) return true;
+      p = p.parentElement;
+    }
+    return false;
+  }
+
+  function hasExcludedMessageClass(el) {
+    var p = el;
+    while (p && p !== document.body && p !== document.documentElement) {
+      if (isHtmlElement(p)) {
+        var cls = typeof p.className === "string" ? p.className : "";
+        if (/(^|[\s_-])(error|toast|alert)(?=$|[\s_-])/i.test(cls)) return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+
+  function isPlainTextLeafCandidate(el) {
+    if (!isHtmlElement(el)) return false;
+    var tag = el.tagName.toLowerCase();
+    if (tag !== "div" && tag !== "span") return false;
+    if (isHidden(el) || hasExcludedMessageClass(el)
+        || childrenOf(el).length > 0 || !renderedText(el).trim()) return false;
+    // Explicit semantics and behavior signals always win over read-only text.
+    if (el.hasAttribute("role") || typeof el.onclick === "function"
+        || el.contentEditable === "true" || el.getAttribute("contenteditable") === "true"
+        || el.getAttribute("draggable") === "true" || el.hasAttribute("data-ai-clickable")
+        || (el.hasAttribute("tabindex") && Number(el.getAttribute("tabindex")) >= 0)
+        || isHumanClickable(el)) return false;
+    return true;
+  }
+
+  function isTextOnlyLeaf(el) {
+    if (!isPlainTextLeafCandidate(el) || hasSemanticAncestor(el)) return false;
+    // One isolated decorative/ordinary span is not enough evidence to add a
+    // semantic node (preserves the old denoising contract). Repeated sibling
+    // text leaves are a common grid/list cell shape and provide useful structure.
+    var siblings = el.parentElement ? childrenOf(el.parentElement) : [];
+    var textLeaves = 0;
+    for (var i = 0; i < siblings.length; i++) {
+      if (isPlainTextLeafCandidate(siblings[i])) textLeaves++;
+      if (textLeaves >= 2) return true;
+    }
+    return false;
+  }
+
   function isSemantic(el) {
     if (!isHtmlElement(el)) return false;
     if (el === document.body || el === document.documentElement) return true;
@@ -476,6 +543,7 @@ function extractTree() {
     // 在上面已经各自 return true 了，所以把"手型边界"插在这里不会削弱原有判定，
     // 只是补上 framework 站上唯一还剩的那条通路。
     if (isHumanClickable(el)) return true;
+    if (isTextOnlyLeaf(el)) return true;
     if (isPureLayout(el)) return false;
     if (tag === "div" || tag === "span") return false;
     // Non-interactive/non-visible tags — never semantic
@@ -485,6 +553,7 @@ function extractTree() {
   }
 
   function inferRole(el) {
+    if (isTextOnlyLeaf(el)) return "text";
     var tag = el.tagName.toLowerCase();
     if (tag === "button") return "button";
     if (tag === "input") {
@@ -565,7 +634,7 @@ function extractTree() {
       // 而 <div role=dialog> 只能靠点它里面的确定/取消按钮 —— 那是猜。
       // 弹窗里真正能点的按钮本身就带 ["click","focus"]，所以这里给空数组不损失能力。
       // 与 inferContainerActions 同一条原则：宁可少报，绝不猜一个假动作。
-      case "dialog": return [];
+      case "dialog": case "text": return [];
       default:
         if (Object.prototype.hasOwnProperty.call(ARIA_WIDGET_ACTIONS, role)) {
           return ARIA_WIDGET_ACTIONS[role];
@@ -1632,13 +1701,17 @@ function extractPageContext() {
     }
   } catch (ePwd) { /* 探测失败按"没有密码框"处理：宁可漏报也不要误报登录墙 */ }
   var hasAvatar = !!document.querySelector("[class*=avatar],img[class*=avatar],img[class*=user]");
+  var authBodyText = '';
+  try { authBodyText = String(document.body && document.body.innerText || '').slice(0, 20000); } catch (eAuthText) {}
   var authWall = authWallLib.detectAuthWall({
     url: document.URL,
     hasPasswordInput: hasPwdInput,
+    bodyText: authBodyText,
   });
   var login = authWallLib.looksLoggedIn({
     url: document.URL,
     hasPasswordInput: hasPwdInput,
+    bodyText: authBodyText,
     hasAvatar: hasAvatar,
     cookieString: readCookieSafely(),
   });

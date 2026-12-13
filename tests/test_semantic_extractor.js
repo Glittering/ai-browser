@@ -28,6 +28,49 @@ beforeAll(async () => {
 });
 
 describe('extractTree()', () => {
+  it('SE-LEAF-001: exposes named text-only div/span leaves under layout-only containers', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<section><div><span id="dsm-row-name">docker</span><span id="dsm-row-location">存储空间 1</span></div></section>';
+    document.body.appendChild(host);
+    try {
+      const tree = extractTree();
+      const name = findById(tree, 'dsm-row-name');
+      const location = findById(tree, 'dsm-row-location');
+      expect(name).toMatchObject({ role: 'text', label: 'docker', actions: [] });
+      expect(location).toMatchObject({ role: 'text', label: '存储空间 1', actions: [] });
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('SE-LEAF-003: does not promote grouped error/toast message text into the semantic tree', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<div class="error-summary"><span>姓名不能为空</span><span>手机不能为空</span></div><div class="toast"><span>保存失败</span><span>请重试</span></div>';
+    document.body.appendChild(host);
+    try {
+      const tree = extractTree();
+      const labels = flattenTree(tree).map((n) => n.label).filter(Boolean);
+      expect(labels.some((label) => label.includes('姓名不能为空'))).toBe(false);
+      expect(labels.some((label) => label.includes('保存失败'))).toBe(false);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('SE-LEAF-002: keeps a pointer row as one actionable target and does not duplicate its text leaves', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<div id="dsm-click-row" role="button"><span>docker</span><span>存储空间 1</span></div>';
+    document.body.appendChild(host);
+    try {
+      const tree = extractTree();
+      const row = findById(tree, 'dsm-click-row');
+      const labels = flattenTree(tree).filter((n) => n.label && n.label.includes('docker'));
+      expect(row).toMatchObject({ role: 'button', actions: ['click', 'focus', 'hover'] });
+      expect(labels).toHaveLength(1);
+    } finally {
+      host.remove();
+    }
+  });
   it('SE-001: returns non-null root', () => {
     const tree = extractTree();
     expect(tree).not.toBeNull();

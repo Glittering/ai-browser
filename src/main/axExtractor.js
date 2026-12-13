@@ -146,6 +146,7 @@ function build(node, idFor, ctx) {
       height: Math.round((node.bounds && node.bounds.height) || 0),
     },
   };
+  if (node.boundsStatus) tn.bounds_status = node.boundsStatus;
   if (node.backendDOMNodeId != null) tn.backendDOMNodeId = node.backendDOMNodeId;
   if (editorType) {
     tn.editor_type = editorType;
@@ -513,6 +514,78 @@ function isInteractiveNode(n, byId) {
   return !!interactiveRoles[r] || !!editable || valueOf(prop(byId, n.nodeId, 'focusable')) === true;
 }
 
+// AXNode has no `bounds` field in the CDP protocol. Geometry belongs to the DOM
+// domain, keyed by backendDOMNodeId. Resolve it as a bounded, read-only enrichment
+// pass; never infer coordinates from labels or use it as a replacement hit test.
+const AX_BOUNDS_MAX_NODES = 512;
+const AX_BOUNDS_CONCURRENCY = 8;
+
+function rectFromQuad(quad) {
+  if (!Array.isArray(quad) || quad.length !== 8 || !quad.every(Number.isFinite)) return null;
+  const xs = [quad[0], quad[2], quad[4], quad[6]];
+  const ys = [quad[1], quad[3], quad[5], quad[7]];
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const width = Math.max(...xs) - x;
+  const height = Math.max(...ys) - y;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { x, y, width, height };
+}
+
+export async function attachBounds(dbg, rawNodes, opts = {}) {
+  const maxNodes = Number.isInteger(opts.maxNodes) && opts.maxNodes >= 0
+    ? opts.maxNodes : AX_BOUNDS_MAX_NODES;
+  const concurrency = Number.isInteger(opts.concurrency) && opts.concurrency > 0
+    ? Math.min(opts.concurrency, AX_BOUNDS_CONCURRENCY) : AX_BOUNDS_CONCURRENCY;
+  const candidates = [];
+  for (const node of rawNodes || []) {
+    if (!node || node.ignored) continue;
+    if (node.bounds && rectFromQuad([
+      node.bounds.x, node.bounds.y,
+      node.bounds.x + node.bounds.width, node.bounds.y,
+      node.bounds.x + node.bounds.width, node.bounds.y + node.bounds.height,
+      node.bounds.x, node.bounds.y + node.bounds.height,
+    ])) {
+      node.boundsStatus = node.boundsStatus || 'available';
+      continue;
+    }
+    if (node.backendDOMNodeId == null) {
+      node.boundsStatus = 'unavailable';
+      continue;
+    }
+    candidates.push(node);
+  }
+
+  const selected = candidates.slice(0, maxNodes);
+  for (const node of candidates.slice(maxNodes)) node.boundsStatus = 'not_requested';
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, selected.length) }, async () => {
+    while (next < selected.length) {
+      const index = next++;
+      const node = selected[index];
+      try {
+        const result = await dbg.sendCommand('DOM.getBoxModel', {
+          backendNodeId: node.backendDOMNodeId,
+        });
+        const model = result && result.model;
+        const bounds = model && (rectFromQuad(model.border) || rectFromQuad(model.content));
+        if (bounds) {
+          node.bounds = bounds;
+          node.boundsStatus = 'available';
+        } else {
+          node.boundsStatus = 'unavailable';
+        }
+      } catch (_) {
+        // Detached, hidden, cross-process or non-layout nodes have no verified box.
+        // Keep zero bounds and expose the absence; never guess from neighbouring text.
+        node.boundsStatus = 'unavailable';
+      }
+    }
+  });
+  await Promise.all(workers);
+  return rawNodes;
+}
+
 // Enabled AX + returns raw AXNode[] (also loads DOM doc so backendNodeId is usable).
 async function axRaw(dbg) {
   await dbg.sendCommand('Accessibility.enable');
@@ -527,6 +600,7 @@ async function axRaw(dbg) {
 // from AX alone. No DOM mutation, ids = ax-{backendDOMNodeId} (stable).
 export async function axRead(dbg) {
   const raw = await axRaw(dbg);
+  if (raw.length) await attachBounds(dbg, raw);
   // ER-008：空 AX 节点列表是**成功的空观察**，不是失败 —— context 形状与
   // 正常 AX 包络一致（modals:[] + session:{} + stats:{layer:'ax'}）。
   // 返回的 tree 仍是 null：没有节点就没有分子，page_coverage 由 PageManager

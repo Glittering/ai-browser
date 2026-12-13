@@ -85,16 +85,17 @@ function parseCookieNames(cookieString) {
  *   - URL 的 path 命中登录墙路径段（/login、/signin、/passport、/oauth/authorize…）
  *   - 页面上存在可见的密码输入框
  *
- * 纯文本"登录"字样**不**作为独立触发条件：大量正常页面都含这两个字
- * （登录引导按钮、文档标题…），拿它当证据会把 auth_wall 变成噪音，
- * 而噪音信号比没有信号更糟 —— 调用方会学会忽略它。
+ * 纯文本"登录"字样**不**作为独立触发条件：大量正常页面都含这两个字。
+ * 但明确的"登录已失效 / 会话已过期 / session expired"属于强信号，
+ * 用于覆盖服务端已失效、但浏览器仍保留旧鉴权 cookie 的情况。
  *
- * @param {{url?: string, hasPasswordInput?: boolean}} input
+ * @param {{url?: string, hasPasswordInput?: boolean, bodyText?: string}} input
  * @returns {{detected: boolean, reason: string|null, matched: string|null}}
  */
 function detectAuthWall(input) {
   const url = String((input && input.url) || '');
   const hasPasswordInput = !!(input && input.hasPasswordInput);
+  const bodyText = String((input && input.bodyText) || '').slice(0, 20000);
 
   let host = '';
   let path = '';
@@ -117,6 +118,12 @@ function detectAuthWall(input) {
   if (pathMatch) {
     return { detected: true, reason: 'login_path', matched: pathMatch[0] };
   }
+  // A valid-looking auth cookie can outlive the server-side session. Explicit
+  // expiry copy is therefore a hard wall signal and must override cookie evidence.
+  const expiredMatch = bodyText.match(/(?:登录(?:状态)?(?:已经|已)?(?:失效|过期)|会话(?:已经|已)?(?:失效|过期)|(?:your )?session(?: has)? expired|login session expired)/i);
+  if (expiredMatch) {
+    return { detected: true, reason: 'session_expired_text', matched: expiredMatch[0].slice(0, 80) };
+  }
   if (hasPasswordInput) {
     return { detected: true, reason: 'password_field', matched: null };
   }
@@ -131,13 +138,17 @@ function detectAuthWall(input) {
  *   - cookie 按名字判，csrf 类显式排除；
  *   - auth_wall.detected 是硬否决项：已经在登录墙上，不可能同时是登录态。
  *
- * @param {{url?: string, hasPasswordInput?: boolean, hasAvatar?: boolean,
+ * @param {{url?: string, hasPasswordInput?: boolean, bodyText?: string, hasAvatar?: boolean,
  *          cookieString?: string, cookieNames?: string[]}} input
  * @returns {{logged_in: boolean, evidence: string[]}}
  */
 function looksLoggedIn(input) {
   const url = String((input && input.url) || '');
-  const wall = detectAuthWall({ url, hasPasswordInput: input && input.hasPasswordInput });
+  const wall = detectAuthWall({
+    url,
+    hasPasswordInput: input && input.hasPasswordInput,
+    bodyText: input && input.bodyText,
+  });
   const evidence = [];
 
   if (wall.detected) {

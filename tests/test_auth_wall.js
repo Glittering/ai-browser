@@ -31,6 +31,24 @@ const CSDN_LOGGED_IN_COOKIE =
   'UserToken=eyJhbGciOiJIUzI1NiJ9.payload.sig; ' +
   'csrfToken=9f8e7d6c5b4a39281706fedcba0987654321';
 
+describe('explicit session expiry text overrides stale cookie evidence', () => {
+  it('AUTH-EXPIRED-1: Chinese DSM-style expiry copy is a hard auth wall', () => {
+    const bodyText = '您的登录已失效。请重新登录。';
+    expect(detectAuthWall({ url: 'http://nas.local:5000/#/signin', bodyText })).toMatchObject({
+      detected: true, reason: 'session_expired_text', matched: '登录已失效',
+    });
+    expect(looksLoggedIn({
+      url: 'http://nas.local:5000/',
+      cookieString: 'session=stale-server-session',
+      bodyText,
+    })).toMatchObject({ logged_in: false, evidence: ['auth_wall:session_expired_text'] });
+  });
+
+  it('AUTH-EXPIRED-2: ordinary login guidance is not enough to declare expiry', () => {
+    expect(detectAuthWall({ url: 'https://example.com/help', bodyText: '请登录后继续访问' }).detected).toBe(false);
+  });
+});
+
 describe('isAuthCookieName — cookie 名判定（旧实现的坑在这里）', () => {
   it('csrfToken 不算登录证据 —— 这正是 CSDN 误判的直接原因', () => {
     expect(isAuthCookieName('csrfToken')).toBe(false);

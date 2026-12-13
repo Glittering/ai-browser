@@ -4171,8 +4171,9 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(ready.ready).toBe(true);
     expect(ready.wc).toBe(wc);
     expect(wc.debugger.attachCalls).toBe(1);
-    expect(wc.debugger.listeners).toHaveLength(1);
-    expect(wc.debugger.listeners[0].event).toBe('message');
+    expect(wc.debugger.listeners).toHaveLength(2);
+    expect(wc.debugger.listeners.filter((item) => item.event === 'message')).toHaveLength(1);
+    expect(wc.debugger.listeners.filter((item) => item.event === 'detach')).toHaveLength(1);
     expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
     const entry = pm._cdpTabs.get(tid);
     expect(entry.wc).toBe(wc);
@@ -4185,6 +4186,100 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(rec.entry).toBe(entry);
     expect(rec.wcId).toBe(wc.id);
     expect(pm._dialogWatchArming.size).toBe(0); // 结清后不留 arming 记录
+  });
+
+  it('ER10B-PM-DETACH-1：debugger 意外 detach 后废弃旧 Ready 账本，并允许下一次独立 Ready 安全重建', async () => {
+    const tid = pm.newTab('https://er10b-detach.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    const router = installRouter(view);
+    const first = await pm._ensurePageReady(tid, view);
+    expect(first.ready).toBe(true);
+    const entry = pm._cdpTabs.get(tid);
+    const detach = wc.debugger.listeners.find((item) => item.event === 'detach');
+    expect(detach).toBeTruthy();
+
+    // Electron debugger emits this when the CDP target/session is detached externally.
+    wc.debugger.attached = false;
+    detach.fn({}, 'target_closed');
+
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._dialogWatched.has(tid)).toBe(false);
+    expect(entry.retired).toBe(true);
+    expect(wc.debugger.listeners.some((item) => item.event === 'message')).toBe(false);
+    expect(wc.debugger.listeners.some((item) => item.event === 'detach')).toBe(false);
+
+    const second = await pm._ensurePageReady(tid, view);
+    expect(second.ready).toBe(true);
+    expect(pm._cdpTabs.get(tid)).not.toBe(entry);
+    expect(wc.debugger.attachCalls).toBe(2);
+    expect(router.calls.filter((call) => call.method === 'Page.enable')).toHaveLength(2);
+  });
+
+  it('ER10B-PM-DETACH-3：detach 是 CDP session 终结边界；未结 Page.enable 不得永久阻塞新 session', async () => {
+    const tid = pm.newTab('https://er10b-detach-pending.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    let resolveOldEnable;
+    let enableCalls = 0;
+    installRouter(view, {
+      'Page.enable': () => {
+        enableCalls++;
+        if (enableCalls === 1) return new Promise((resolve) => { resolveOldEnable = resolve; });
+        return Promise.resolve({});
+      },
+    });
+
+    const firstReadyPromise = pm._ensurePageReady(tid, view);
+    const oldEntry = pm._cdpTabs.get(tid);
+    const detach = wc.debugger.listeners.find((item) => item.event === 'detach');
+    expect(oldEntry.pending.has('Page')).toBe(true);
+    expect(detach).toBeTruthy();
+
+    wc.debugger.attached = false;
+    detach.fn({}, 'target_closed');
+
+    await expect(firstReadyPromise).resolves.toMatchObject({ ready: false });
+    expect(pm._cdpTabs.has(tid)).toBe(false);
+    expect(pm._cdpEntriesByWc.has(wc)).toBe(false);
+    expect(pm._dialogWatchArming.has(tid)).toBe(false);
+    expect(oldEntry.pending.size).toBe(0);
+
+    const secondReady = await pm._ensurePageReady(tid, view);
+    const newEntry = pm._cdpTabs.get(tid);
+    expect(secondReady.ready).toBe(true);
+    expect(newEntry).not.toBe(oldEntry);
+    expect(enableCalls).toBe(2);
+
+    // The abandoned command can resolve late, but its retired entry cannot claim
+    // the new session's Page ACK or replace its ownership.
+    resolveOldEnable({});
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pm._cdpTabs.get(tid)).toBe(newEntry);
+    expect(newEntry.acked.has('Page')).toBe(true);
+    expect((await pm._ensurePageReady(tid, view)).ready).toBe(true);
+  });
+
+  it('ER10B-PM-DETACH-2：旧 entry 的迟到 detach 回调不能退役同一 WebContents 的新 entry', async () => {
+    const tid = pm.newTab('https://er10b-stale-detach.example/');
+    const view = pm.tabs.get(tid);
+    const wc = view.webContents;
+    installRouter(view);
+    expect((await pm._ensurePageReady(tid, view)).ready).toBe(true);
+    const oldEntry = pm._cdpTabs.get(tid);
+    const staleDetach = wc.debugger.listeners.find((item) => item.event === 'detach').fn;
+
+    pm._retireCdpEntry(tid, oldEntry, 'test-replacement');
+    expect((await pm._ensurePageReady(tid, view)).ready).toBe(true);
+    const current = pm._cdpTabs.get(tid);
+    expect(current).not.toBe(oldEntry);
+
+    staleDetach({}, 'target_closed');
+
+    expect(pm._cdpTabs.get(tid)).toBe(current);
+    expect(wc.debugger.isAttached()).toBe(true);
+    expect((await pm._ensurePageReady(tid, view)).ready).toBe(true);
   });
 
   it('ER10B-PM-2 warm 复用（T-ATT-13/14/78）：第二次 Ready 零 attach/零监听/零 enable，arming 表干净仍 ready', async () => {
@@ -4311,7 +4406,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(a.ready).toBe(true);
     expect(b.ready).toBe(true);
     expect(wc.debugger.attachCalls).toBe(1);
-    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(wc.debugger.listeners).toHaveLength(2);
     expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
     expect(wc.debugger.removeCalls).toEqual([]);
   });
@@ -4375,7 +4470,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
     expect(pm._allCdpEntries.size).toBe(0);
     expect(wc.debugger.listeners).toHaveLength(0);
-    expect(wc.debugger.removeCalls).toHaveLength(1); // 用同一个 fn 摘除
+    expect(wc.debugger.removeCalls).toHaveLength(2); // message + detach 均用同一 fn 摘除
   });
 
   it('ER10B-PM-11 监听器 throw-before + 摘除成功（T-ATT-19）：回滚摘除 → 不发布 entry → 已 own 的附件被 detach → 下次调用重试创建', async () => {
@@ -4391,7 +4486,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(wc.debugger.listeners).toHaveLength(0);       // 回滚摘除干净
     // 一次 _ensurePageReady 里 _ensureCdp 与 _requestEntryArming 各尝试一次创建
     // （§3A.4(e) 顺序；失败的事务不留任何发布状态），所以这里是两轮回滚。
-    expect(wc.debugger.removeCalls).toHaveLength(2);
+    expect(wc.debugger.removeCalls).toHaveLength(4);
     expect(wc.debugger.detachCalls).toBe(2);             // 每轮 own 的附件都被 detach
     expect(wc.debugger.attached).toBe(false);
     expect(pm._cdpTabs.has(tid)).toBe(false);
@@ -4415,7 +4510,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     const ready = await pm._ensurePageReady(tid, view);
     expect(ready.ready).toBe(false);
     expect(wc.debugger.listeners).toHaveLength(0);  // 先 push 再 throw —— 也必须摘干净
-    expect(wc.debugger.removeCalls).toHaveLength(2); // 两轮创建事务各回滚一次
+    expect(wc.debugger.removeCalls).toHaveLength(4); // 两轮创建事务各回滚 message + detach
     expect(wc.debugger.removeCalls[0].fn).toBeTypeOf('function');
     expect(wc.debugger.detachCalls).toBe(2);
     expect(pm._allCdpEntries.size).toBe(0);
@@ -4440,12 +4535,12 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(pm._cdpTabs.has(tid)).toBe(false);
     expect(pm._cdpEntriesByWc.get(wc)).toBe(entry);
     expect(wc.debugger.listeners).toHaveLength(1);   // 物理监听还在（没摘成）
-    expect(wc.debugger.removeCalls).toHaveLength(1);
+    expect(wc.debugger.removeCalls).toHaveLength(2);
     // close()：唯一退休事务用同一个 fn 重试摘除 → 成功 → 释放
     pm.close();
     expect(wc.debugger.listeners).toHaveLength(0);
-    expect(wc.debugger.removeCalls).toHaveLength(2);
-    expect(wc.debugger.removeCalls[1].fn).toBe(wc.debugger.removeCalls[0].fn);
+    expect(wc.debugger.removeCalls).toHaveLength(3);
+    expect(wc.debugger.removeCalls[2].fn).toBe(wc.debugger.removeCalls[0].fn);
     expect(entry.listenerState).toBe('removed');
     expect(pm._allCdpEntries.size).toBe(0);
     expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
@@ -4528,7 +4623,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     const entry = pm._cdpTabs.get(tid);
     expect(entry.wc).toBe(wc);
     expect(wc.debugger.attachCalls).toBe(1);
-    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(wc.debugger.listeners).toHaveLength(2);
     expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
     expect(entry.acked.has('Page')).toBe(true);
     expect(pm._dialogWatched.get(tid).wc).toBe(wc);
@@ -4536,7 +4631,7 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     pm._applyIdentity(tid, view);
     await new Promise((r) => setTimeout(r, 20));
     expect(wc.debugger.attachCalls).toBe(1);
-    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(wc.debugger.listeners).toHaveLength(2);
     expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
   });
 
@@ -5086,7 +5181,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
       expect(pm._cdpEntriesByWc.get(wc)).toBeUndefined();
       expect(pm._allCdpEntries.size).toBe(0);        // 强登记表释放
       expect(wc.debugger.listeners).toHaveLength(0); // 监听器已摘
-      expect(wc.debugger.removeCalls).toHaveLength(1);
+      expect(wc.debugger.removeCalls).toHaveLength(2);
       expect(entry.pending.has('Page')).toBe(false); // 在途记账清空
       expect(entry.acked.has('Page')).toBe(false);   // 绝无伪造 ack
       expect(entry.listenerState).toBe('removed');
@@ -5209,8 +5304,8 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     expect(e2).not.toBe(e1);
     expect(e2.generation).toBeGreaterThan(e1.generation);
     expect(wc.debugger.attachCalls).toBe(attachBefore + 1);      // 恰一次新 attach
-    expect(wc.debugger.listeners).toHaveLength(1);               // 全程恰一个现役监听器
-    expect(wc.debugger.removeCalls[wc.debugger.removeCalls.length - 1].fn).toBe(e1fn);
+    expect(wc.debugger.listeners).toHaveLength(2);               // message + detach 各一个现役监听器
+    expect(wc.debugger.removeCalls.findLast((call) => call.event === 'message').fn).toBe(e1fn);
     expect(wc.debugger.detachCalls).toBe(detachBefore + 1);      // 恰一次恢复 detach（E1 own 的）
     expect(pm._cdpEntriesByWc.get(wc)).toBe(e2);
     expect(pm._allCdpEntries.has(e1)).toBe(false);
@@ -5223,8 +5318,8 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     expect(e3).toBeTruthy();
     expect(wc.debugger.attachCalls).toBe(attachBefore + 2);
     expect(wc.debugger.detachCalls).toBe(detachBefore + 1);      // 没有第二次 detach
-    expect(wc.debugger.removeCalls[wc.debugger.removeCalls.length - 1].fn).toBe(e2fn);
-    expect(wc.debugger.listeners).toHaveLength(1);
+    expect(wc.debugger.removeCalls.findLast((call) => call.event === 'message').fn).toBe(e2fn);
+    expect(wc.debugger.listeners).toHaveLength(2);
     expect(pm._cdpTabs.get(tid)).toBe(e3);
     void router;
   });
@@ -5381,7 +5476,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     const entryFn = entry.listenerFn;
     const unrelated = () => {};                            // 无关监听器（不属于任何 entry）
     wc.debugger.on('message', unrelated);
-    expect(wc.debugger.listeners).toHaveLength(2);
+    expect(wc.debugger.listeners).toHaveLength(3);
     // T-ATT-68/69：已装监听器的摘除失败 → entry/listenerFn 保留、派发闸关闭
     wc.debugger.removeMode = 'throw-always';               // 持续失败（不是一次性）
     expect(pm._retireCdpEntry(tid, entry, 'x')).toBe('retained-listener');
@@ -5389,7 +5484,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     expect(entry.listenerState).toBe('removalFailed');
     expect(entry.listener).toBe(false);                    // 派发闸已关
     expect(pm._cdpEntriesByWc.get(wc)).toBe(entry);        // entry 保留（不假装清干净）
-    expect(wc.debugger.listeners).toHaveLength(2);         // 物理监听仍在
+    expect(wc.debugger.listeners).toHaveLength(3);         // message + detach + unrelated 仍在
     expect(() => entryFn(null, 'Runtime.consoleAPICalled', { args: [] })).not.toThrow(); // 闸关：no-op
     // T-ATT-69：重复 retire 绝不在同一 fn 摘除成功前谎称 disposed
     expect(pm._retireCdpEntry(tid, entry, 'x')).toBe('retained-listener');
@@ -5607,6 +5702,26 @@ describe('click dispatch contract — trusted input only', () => {
       .mockResolvedValue({ success: true, clicked_via: 'preload-click' });
     return fallback;
   }
+
+  it('closed target-aware gate preserves the exact Page Ready reason without dispatching any input', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_ensurePageReady').mockResolvedValue({ ready: false, reason: 'dialog-not-watched' });
+    const preload = denyPreload(tid);
+    const prep = vi.spyOn(pm, '_ensureAxHandles');
+    const pointer = vi.spyOn(pm, '_cdpPointerTarget');
+
+    const result = await pm._executeActionInner('click', 'e:button-1', {}, tid);
+
+    expect(result).toMatchObject({
+      success: false,
+      clicked_via: 'none',
+      click_outcome: 'unavailable_before_dispatch',
+      readiness_reason: 'dialog-not-watched',
+    });
+    expect(preload).not.toHaveBeenCalled();
+    expect(prep).not.toHaveBeenCalled();
+    expect(pointer).not.toHaveBeenCalled();
+  });
 
   it('closed target-aware gate is terminal and never invokes preload click', async () => {
     const { tid } = tab();
