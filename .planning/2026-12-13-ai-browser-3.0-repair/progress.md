@@ -46,4 +46,4 @@
 
 ## Final merge readiness
 
-Independent review verdict: merge-ready. The fix remains uncommitted and unmerged on fix/3.0-runtime-click-semantics-20261213; original main remains clean and no live runtime/NAS was restarted or modified. Merge is a separate operation so the in-progress 2.9.5 parallel experiment and live 3.0 process are not altered without an explicit merge step.
+Independent review verdict: merge-ready. Commit 9d9b9f5 was fast-forward merged into local main; main is ahead of origin/main by one commit and has no working-tree changes. The fix branch remains available as a separate worktree. Nothing was pushed. The live 3.0 process and NAS were not restarted or modified; the merged code is loaded on the next normal app restart.

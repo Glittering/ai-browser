@@ -73,7 +73,7 @@
 
 ## 最终验收
 
-最终执行结果：完整单测 118 files / 2129 tests 全绿；隔离 Electron E2E：upload 18、interact 31、contract 10、richtext 125，合计 184 PASS / 0 FAIL。独立审查发现的上传重复选择、build_id 依赖遗漏、hello 半初始化/重复 hello 身份污染、hover 后遮挡点击均已修复并增加 RED/GREEN 测试。工作区未提交、未合并，仍在隔离分支。
+最终执行结果：完整单测 118 files / 2129 tests 全绿；隔离 Electron E2E：upload 18、interact 31、contract 10、richtext 125，合计 184 PASS / 0 FAIL。独立审查发现的上传重复选择、build_id 依赖遗漏、hello 半初始化/重复 hello 身份污染、hover 后遮挡点击均已修复并增加 RED/GREEN 测试。修复提交 9d9b9f5 已 fast-forward 合入本地 main；未推送远端，当前运行中的 3.0 进程未重启。
 
 
 - 3.0.0 runtime identity 严格匹配；错误实例不得被业务调用。

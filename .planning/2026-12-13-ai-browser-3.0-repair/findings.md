@@ -103,7 +103,7 @@
 - git diff --check passed; no diagnostic strings remain.
 - E2E ports 65439–65442 are free; dedicated profiles were removed.
 - Original 3.0 main worktree remains clean. Pre-existing changes in the 2.9.5 experiment worktree were not touched.
-- The repair remains uncommitted and unmerged.
+- Commit 9d9b9f5 (fix: harden runtime identity and trusted browser actions) was fast-forward merged into local main. It is not pushed to origin, and the live 3.0 process was not restarted.
 
 ## Review verdict
 
