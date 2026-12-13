@@ -238,6 +238,22 @@ describe('axRead() — empty raw-node branch', () => {
     ]);
   });
 
+  it('AX-018: ARIA option rows expose the same trusted click/focus actions as the DOM extractor', async () => {
+    const raw = [{
+      nodeId: '3', backendDOMNodeId: 43, ignored: false,
+      role: { value: 'option' }, name: { value: 'docker 存储空间 1' }, childIds: [], properties: [],
+    }];
+    const dbg = { sendCommand: async (method) => {
+      if (method === 'Accessibility.getFullAXTree') return { nodes: raw };
+      if (method === 'DOM.getBoxModel') return { model: { border: [10, 20, 110, 20, 110, 60, 10, 60] } };
+      return {};
+    } };
+
+    const res = await axRead(dbg);
+
+    expect(res.tree).toMatchObject({ role: 'option', actions: ['click', 'focus'] });
+  });
+
   it('AX-017: failed or non-layout DOM geometry stays explicitly unavailable, never guessed', async () => {
     const raw = [{
       nodeId: '2', backendDOMNodeId: 42, ignored: false,

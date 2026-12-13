@@ -6,6 +6,7 @@ var valueContract = require("../shared/value_contract.cjs");
 var truncateNodeValue = valueContract.truncateNodeValue;
 var sensitiveInputKind = valueContract.sensitiveInputKind;
 var authWallLib = require("../shared/auth_wall.cjs");
+var ARIA_WIDGET_ACTIONS = require("../shared/aria_widget_actions.cjs");
 // 跨进程子帧（OOPIF）探测的纯函数部分。extractor 负责收集（要 DOM），
 // 这里负责汇总与"该不该自动切 AX"的判定（要可单测）。
 var frameProbe = require("../shared/frame_probe.cjs");
@@ -597,25 +598,6 @@ function extractTree() {
   // 后果：agent 从树里看不出这些控件可点，只能猜或者放弃。这与下面
   // inferContainerActions 补的是同一类问题（可交互面不可见），只不过那里靠行为信号，
   // 这里靠角色定义 —— 角色是权威来源，优先用它。
-  var ARIA_WIDGET_ACTIONS = {
-    combobox: ["click", "focus"],
-    listbox: ["click", "focus"],
-    option: ["click", "focus"],
-    menu: ["click", "focus"],
-    menubar: ["click", "focus"],
-    menuitem: ["click", "focus"],
-    menuitemcheckbox: ["click", "focus"],
-    menuitemradio: ["click", "focus"],
-    tab: ["click", "focus"],
-    tablist: ["click", "focus"],
-    treeitem: ["click", "focus"],
-    gridcell: ["click", "focus"],
-    row: ["click", "focus"],
-    switch: ["click", "focus"],
-    spinbutton: ["type", "focus"],
-    searchbox: ["type", "setContent", "clear", "focus"],
-  };
-
   function extractActions(el, role) {
     switch (role) {
       case "button": case "link": return ["click", "focus", "hover"];

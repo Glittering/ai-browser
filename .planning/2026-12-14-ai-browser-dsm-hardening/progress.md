@@ -35,3 +35,6 @@
 - [x] Strengthened detach semantics: confirmed session termination abandons all old-session pending commands, clears stale domain/ACK/poison state, and settles the old Ready waiter immediately; added regression for never-settling `Page.enable` and late old ACK.
 - [x] Final full Vitest after detach-pending terminalization: 551/551 suites, 2140/2140 tests passed.
 - [x] Final relevant E2E: window-open/popup 30/30; lifecycle 9/9; contract 10/10; richtext 125/125; interact exit 0.
+- [x] Live DSM AX inspection: 13 shared-folder entries are present as `role=option` with real coordinates; found AX action-map gap (option had `actions=[]`).
+- [x] Centralized ARIA widget actions in `src/shared/aria_widget_actions.cjs`; DOM and AX readers now share one role/action source. Paired tests prove option `click/focus` parity.
+- [ ] Re-run final full suite and E2E after shared-map change, merge follow-up commit, restart source runtime, and safely click/expand one DSM shared-folder row.

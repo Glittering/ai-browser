@@ -17,6 +17,7 @@
 // node.value 的截断契约（legacy 读层 src/preload/extractor.cjs 用同一个 helper，
 // 两条读层不得各自实现 slice）。
 import valueContract from '../shared/value_contract.cjs';
+import ARIA_WIDGET_ACTIONS from '../shared/aria_widget_actions.cjs';
 const { truncateNodeValue } = valueContract;
 
 // 纯树变换：合并帧树、Map 键集 diff。唯一 source of truth 在 shared 模块。
@@ -58,6 +59,9 @@ function editorTypeFrom(role, editable) {
 }
 
 function actionsFor(role) {
+  if (Object.prototype.hasOwnProperty.call(ARIA_WIDGET_ACTIONS, role)) {
+    return [...ARIA_WIDGET_ACTIONS[role]];
+  }
   switch (role) {
     case 'button': case 'link': return ['click', 'focus', 'hover'];
     case 'textbox': return ['type', 'setContent', 'clear', 'focus'];

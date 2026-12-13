@@ -43,6 +43,19 @@ describe('extractTree()', () => {
     }
   });
 
+  it('SE-ARIA-001: DOM option widgets use the shared ARIA click/focus action map', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<div role="option">docker 存储空间 1</div>';
+    document.body.appendChild(host);
+    try {
+      const tree = extractTree();
+      const option = flattenTree(tree).find((n) => n.role === 'option' && n.label.includes('docker'));
+      expect(option).toMatchObject({ actions: ['click', 'focus'] });
+    } finally {
+      host.remove();
+    }
+  });
+
   it('SE-LEAF-003: does not promote grouped error/toast message text into the semantic tree', () => {
     const host = document.createElement('div');
     host.innerHTML = '<div class="error-summary"><span>姓名不能为空</span><span>手机不能为空</span></div><div class="toast"><span>保存失败</span><span>请重试</span></div>';
