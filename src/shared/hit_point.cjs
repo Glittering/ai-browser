@@ -59,10 +59,14 @@ function shadowAncestorOfExpr(ancJs, nodeJs) {
 // 判定：最深命中元素 === el，或 el 是它的含 shadow 祖先。
 // **不能**反过来接受 hit.contains(el)：那等于"父元素当然包含子元素"，会把
 // "按在了外层容器上"这种失败情形原样放行（拖拽连接点那处踩过，见 page_manager）。
-function hitTestExpr(idJs, xJs, yJs) {
-  return '(function(){var el=' + findRefExpr(idJs) + ';if(!el)return false;' +
+function hitTestElementExpr(targetExpr, xJs, yJs) {
+  return '(function(){var el=' + targetExpr + ';if(!el)return false;' +
     'var h=' + deepHitExpr(xJs, yJs) + ';if(!h)return false;' +
     'return ' + shadowAncestorOfExpr('el', 'h') + ';})()';
+}
+
+function hitTestExpr(idJs, xJs, yJs) {
+  return hitTestElementExpr(findRefExpr(idJs), xJs, yJs);
 }
 
 // "这个点上实际是哪个元素" —— 用于回执/错抓检测。
@@ -77,4 +81,4 @@ function hitInfoExpr(xJs, yJs) {
     'return {el:(e.tagName||"")+" "+(typeof e.className==="string"?e.className:"").slice(0,60),id:id};})()';
 }
 
-module.exports = { deepHitExpr, hitTestExpr, hitInfoExpr, shadowAncestorOfExpr, MAX_DEPTH };
+module.exports = { deepHitExpr, hitTestExpr, hitTestElementExpr, hitInfoExpr, shadowAncestorOfExpr, MAX_DEPTH };

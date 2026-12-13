@@ -129,7 +129,7 @@ import hitPointUtil from '../shared/hit_point.cjs';
 const { expandValueFetchTree } = valueContract;
 const deepActiveExpr = deepActiveUtil.deepActiveExpr;
 const keyDispatchPlan = keyDispatchUtil.keyDispatchPlan;
-const { hitTestExpr, hitInfoExpr, deepHitExpr } = hitPointUtil;
+const { hitTestElementExpr, hitInfoExpr, deepHitExpr } = hitPointUtil;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4026,39 +4026,130 @@ class PageManager {
 
     // CDP 受信输入优先（像人操作：受信点击/键盘/文本，对任何框架通用），
     // 无 debugger 时回退 preload 合成事件。
-    if (action === 'click' || action === 'hover') {
-      // #2: 按目标 URL 点击（复合卡片的通用解法）——agent 想看"点了会去哪个 URL"
-      // 就指定 params.url，不靠猜 label 命中卡片里的多个 <a>。先走 URL→链接定位；
-      // 未给 url 才退回元素指针点击（原路径，不回归）。
-      if (params.url && action === 'click') {
+    if (action === 'click') {
+      // Click is a single trusted-input transaction. No failed preparation,
+      // target check or partial dispatch may fall through to preload .click().
+      let fpMode;
+      try {
+        fpMode = await this._targetAwareGate(view, action, target, tid);
+      } catch (e) {
+        return {
+          success: false,
+          clicked_via: 'none',
+          click_outcome: 'unavailable_before_dispatch',
+          error: 'cdp-unavailable: click readiness check failed — ' + String((e && e.message) || e).slice(0, 160),
+        };
+      }
+      if (fpMode === 'closed') {
+        return {
+          success: false,
+          clicked_via: 'none',
+          click_outcome: 'unavailable_before_dispatch',
+          error: 'cdp-unavailable: click readiness gate closed; no input was dispatched',
+        };
+      }
+
+      if (fpMode !== 'fast') {
         try {
-          // URL 定位的旧实现也在页面上下文里直接调用 best.click()，对 OOPIF
-          // 同样没有用户激活。拒绝这条不可信捷径，要求调用方使用树里的真实链接 ref。
-          const owning = await this._owningFrameFor(view, target, tid);
-          if (owning) {
-            return {
-              success: false,
-              error: 'URL-based synthetic click is unavailable inside a subframe; use the link target ref',
-              opened_tab: null,
-            };
-          }
           await this._ensureAxHandles(view, tid);
-          const res = await this._resolveClickByUrl(view, target, params.url, tid);
-          if (!res || !res.success) return { ...(res || {}), success: false, opened_tab: null };
-          // #3: 若此点击触发了 window.open → 新 tab，记录并默认接管焦点。
-          res.opened_tab = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
-          return res;
         } catch (e) {
-          return { success: false, error: String((e && e.message) || e).slice(0, 200), opened_tab: null };
+          return {
+            success: false,
+            clicked_via: 'none',
+            click_outcome: 'unavailable_before_dispatch',
+            error: 'cdp-unavailable: click target preparation failed — ' + String((e && e.message) || e).slice(0, 160),
+          };
         }
       }
-      // ER-010B Phase A：有资格的顶层 e: 动作先过目标感知闸门（§3A.6 顺序）。
-      //   'fast'   —— Ready 且探针判定唯一 data-ai-id 命中：跳过 AX/DOM 准备，直接动作；
-      //   'legacy' —— Ready 成功且探针确实跑过、但判定不合格/不确定：走**原样**的
-      //               _ensureAxHandles + findRefExpr 旧路线；
-      //   'closed' —— Ready 失败、或探针后复核失败：fail-closed。不发探针、不发
-      //               Runtime/Input、不做任何 AX/DOM CDP 准备，只走既有的非 CDP
-      //               preload 兜底或如实失败路径，绝不把 preload 点击报成 cdp-click。
+
+      // URL selection is resolution only. It returns an expression for the
+      // uniquely matched anchor; the same trusted pointer path performs input.
+      let targetExpr = null;
+      let matchedUrl = null;
+      if (params.url) {
+        let resolved;
+        try {
+          resolved = await this._resolveClickByUrl(view, target, params.url, tid);
+        } catch (e) {
+          return {
+            success: false,
+            clicked_via: 'none',
+            click_outcome: 'target_missing',
+            error: 'url_target_resolution_failed: ' + String((e && e.message) || e).slice(0, 160),
+          };
+        }
+        if (!resolved || resolved.success !== true || typeof resolved.target_expr !== 'string') {
+          return {
+            success: false,
+            clicked_via: 'none',
+            click_outcome: 'target_missing',
+            error: (resolved && resolved.error) || 'url_target_missing: no unique matching link',
+          };
+        }
+        targetExpr = resolved.target_expr;
+        matchedUrl = resolved.matched || params.url;
+      }
+
+      let dispatch;
+      try {
+        dispatch = await this._cdpPointerTarget(view, 'click', target, tid, targetExpr);
+      } catch (e) {
+        // An unexpected exception from the dispatcher cannot prove that no
+        // input escaped. Treat it as unknown and never send a second click.
+        dispatch = {
+          status: 'partial_or_unknown',
+          reason: String((e && e.message) || e).slice(0, 160),
+        };
+      }
+
+      if (dispatch && dispatch.status === 'dispatched') {
+        const opened = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
+        return {
+          success: true,
+          clicked_via: dispatch.clicked_via || 'cdp-click',
+          click_outcome: 'dispatched',
+          target,
+          ...(matchedUrl ? { matched: matchedUrl } : {}),
+          opened_tab: opened,
+        };
+      }
+
+      const status = dispatch && dispatch.status;
+      const reason = dispatch && dispatch.reason ? String(dispatch.reason).slice(0, 180) : 'no dispatch receipt';
+      if (status === 'blocked') {
+        return {
+          success: false,
+          clicked_via: 'none',
+          click_outcome: 'blocked',
+          error: 'click_blocked: pointer hit test did not reach the requested target (' + reason + ')',
+        };
+      }
+      if (status === 'target_missing') {
+        return {
+          success: false,
+          clicked_via: 'none',
+          click_outcome: 'target_missing',
+          error: 'target_not_found: ' + reason,
+        };
+      }
+      if (status === 'partial_or_unknown') {
+        return {
+          success: false,
+          clicked_via: 'unknown',
+          click_outcome: 'partial_or_unknown',
+          retry: 'verify_first',
+          error: 'click_dispatch_unknown: input dispatch may have partially applied (' + reason + ')',
+        };
+      }
+      return {
+        success: false,
+        clicked_via: 'none',
+        click_outcome: 'unavailable_before_dispatch',
+        error: 'cdp-unavailable: trusted click was not dispatched (' + reason + ')',
+      };
+    } else if (action === 'hover') {
+      // Hover retains its existing non-transactional behavior; the strict
+      // no-fallback contract above is specifically for click side effects.
       const fpMode = await this._targetAwareGate(view, action, target, tid);
       if (fpMode !== 'closed') {
         try {
@@ -4068,23 +4159,7 @@ class PageManager {
             const opened = await this._awaitOpenedTab(tid, params.keep_tab === true, actionStartedAt, params, target);
             return { success: true, clicked_via: via, target, opened_tab: opened };
           }
-        } catch (e) { /* below decides whether a safe fallback exists */ }
-      }
-      // 子 frame 里的点击不能回退到 preload / frame.executeJavaScript 的 el.click()：
-      // 它们都是非可信合成事件，没有用户激活。若真实输入链路不可用，明确失败；
-      // 否则就是今天这个 bug：回执 success=true，站点的 window.open 却被拦。
-      // P1：Ready 失败的 closed 路径绝不跑 owning-frame 探针（_owningFrameFor 会走
-      // evaluate → Runtime.evaluate）；子帧拒绝只在 Ready 成功（fast/legacy）时评估。
-      if (action === 'click' && fpMode !== 'closed') {
-        let owning = null;
-        try { owning = await this._owningFrameFor(view, target, tid); } catch (_) {}
-        if (owning) {
-          return {
-            success: false,
-            error: 'Trusted click unavailable for this subframe; no synthetic click was sent',
-            clicked_via: 'none',
-          };
-        }
+        } catch (e) { /* hover has no click transaction to duplicate */ }
       }
     } else if (action === 'type' || action === 'setContent' || action === 'clear') {
       // ER-010B Phase A：与 click 同一条目标感知闸门（fast 跳过准备 / legacy 原样 /
@@ -4132,25 +4207,49 @@ class PageManager {
       const gate = uploadGuard.checkUploadPath(params.file || '');
       if (!gate.ok) return { success: false, error: gate.error, hint: gate.hint };
       const file = gate.path;
+      // This action proves file selection only. The application may still need
+      // a submit/confirm step, and server persistence is a separate observation.
+      // Keep `uploaded` as the legacy filename field while adding an explicit receipt.
+      const fileSelectedReceipt = (result) => ({
+        ...result,
+        file_selected: true,
+        upload_stage: 'input_selected',
+        upload_completion: 'unverified',
+        selection_method: result.selection_method || result.method || 'cdp',
+        ...(Number.isFinite(gate.size) ? { upload_bytes: gate.size } : {}),
+        ...(gate.sensitive_override ? { sensitive_override: true } : {}),
+      });
+      const uncertainSelectionReceipt = (result) => ({
+        ...result,
+        success: false,
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        ...(Number.isFinite(gate.size) ? { upload_bytes: gate.size } : {}),
+        ...(gate.sensitive_override ? { sensitive_override: true } : {}),
+      });
       try {
         await this._ensureAxHandles(view, tid);
         const r = await this._uploadViaCdp(view, target, file, tid);
-        // ⚠️ 不许动 `uploaded` —— 它是**文件名字符串**（既有契约：e2e/richtext F-03
-        // 与调用方都按这个读）。大小与放开标记另开字段，别覆盖。
-        if (r && r.success !== false) {
-          return {
-            ...r,
-            ...(Number.isFinite(gate.size) ? { upload_bytes: gate.size } : {}),
-            ...(gate.sensitive_override ? { sensitive_override: true } : {}),
-          };
-        }
-      } catch (e) { /* fall through */ }
-      // CDP 的 DOM.setFileInputFiles 只能写顶层文档里的 input；跨进程 iframe 里的
-      // 上传控件（B站封面、编辑器插图等都属于这一类）必须走帧内注入。
+        if (r && r.success === true) return fileSelectedReceipt(r);
+        if (r && r.selection_outcome === 'unknown') return uncertainSelectionReceipt(r);
+        // null means no top-level file input object was found and no file-set
+        // command was attempted; only this proven no-op may use the frame path.
+      } catch (e) { /* pre-selection preparation failed; frame lookup is still safe */ }
+      // CDP DOM.setFileInputFiles cannot reach OOPIF inputs; only a proven
+      // no-op from the top-frame lookup may proceed to the frame-local route.
       try {
         const r = await this._uploadViaFrameJs(view, target, file, tid);
+        if (r && r.success === true) return fileSelectedReceipt(r);
+        if (r && r.selection_outcome === 'unknown') return uncertainSelectionReceipt(r);
         if (r) return r;
-      } catch (e) { /* fall through */ }
+      } catch (e) {
+        return uncertainSelectionReceipt({
+          method: 'frame-file-inject',
+          error: 'frame file selection failed with an unknown side-effect state: ' + String((e && e.message) || e).slice(0, 160),
+        });
+      }
       // 无 CDP 时 preload 无法真正赋值文件（受安全限制），返回失败让 agent 感知。
       return { success: false, error: 'Upload requires CDP (input file set) — no file input found for target ' + JSON.stringify(String(target || '')) };
     } else if (action === 'drag') {
@@ -4388,31 +4487,47 @@ class PageManager {
   // 命中后在页面上下文执行；跨源 frame 的 URL 点击入口在 executeAction 处拒绝，
   // 因为它必须经过真实指针输入，不能退化为合成 click。
   async _resolveClickByUrl(view, target, url, tabId) {
-    if (!view || !url) return { success: false, error: 'no url provided' };
+    if (!view || !url) return { success: false, error: 'url_target_missing: no url provided' };
     const owning = await this._owningFrameFor(view, target, tabId);
-    const expr = `(function(url){
-        var best=null,bestScore=-1;
-        var als=document.querySelectorAll('a[href]');
-        for(var i=0;i<als.length;i++){
-          var a=als[i], h=a.href||'';
-          if(!h)continue;
-          // 精确匹配优先，其次 host+path 子串（容忍站点改写查询串/协议）。
-          var s = (h===url) ? 3 : (h.indexOf(url)>0 ? 2 : (url.indexOf(h)>0 ? 1 : 0));
-          // 子串还要继续看 path 是否一致，避免 /video 与 /video/xxx 互误伤
-          if(s===2&&(h.split('#')[0].split('?')[0]!==url.split('#')[0].split('?')[0]))s=1;
-          if(s>bestScore){bestScore=s;best=a;}
-        }
-        if(!best||bestScore<=0)return {ok:false};
-        best.scrollIntoView({block:'center',behavior:'instant'});
-        best.focus();best.click();
-        return {ok:true,matched:best.href||url};
-      })(${JSON.stringify(url)})`;
-    // OOPIF / 顶层统一：resolve 结果空串归一为 null；跨帧走 executeJavaScript。
+    const rootExpr = findRefExpr(JSON.stringify(String(target)));
+
+    // Resolve across open shadow roots. Equal-best matches are ambiguous and
+    // deliberately rejected instead of choosing the first link in DOM order.
+    const buildResolver = (returnElement) => {
+      const tail = returnElement ? 'return ties===1?best:null;' : 'return {found:ties===1,ties:ties,matched:matched};';
+      return '(function(){var root=' + rootExpr + ';if(!root)return null;' +
+        'var url=' + JSON.stringify(String(url)) + ',best=null,bestScore=0,ties=0,matched="";' +
+        'var score=function(h){if(h===url)return 3;' +
+        'var hp=String(h).split("#")[0].split("?")[0],up=String(url).split("#")[0].split("?")[0];' +
+        'if(hp===up)return 2;if(String(h).indexOf(url)>0||String(url).indexOf(h)>0)return 1;return 0;};' +
+        'var inspect=function(a){if(!a||String(a.tagName||"").toUpperCase()!=="A")return;' +
+        'var h=a.href||"";if(!h)return;var n=score(h);if(!n)return;' +
+        'if(n>bestScore){best=a;bestScore=n;ties=1;matched=h;}else if(n===bestScore){ties++;}};' +
+        'var walk=function(r){try{if(r.matches&&r.matches("a[href]"))inspect(r);}catch(e){}' +
+        'var links=[];try{links=r.querySelectorAll("a[href]");}catch(e){}' +
+        'for(var i=0;i<links.length;i++)inspect(links[i]);' +
+        'var all=[];try{all=r.querySelectorAll("*");}catch(e){}' +
+        'for(var j=0;j<all.length;j++){if(all[j].shadowRoot)walk(all[j].shadowRoot);}};' +
+        'walk(root);' + tail + '})()';
+    };
+
+    const infoExpr = buildResolver(false);
+    const targetExpr = buildResolver(true);
     const result = owning
-      ? await owning.executeJavaScript(expr)
-      : await this._evaluateViaCdp(view, expr);
-    if (!result || !result.ok) return { success: false, error: 'no link matches url: ' + url };
-    return { success: true, clicked_via: 'urllink', matched: result.matched || url };
+      ? await owning.executeJavaScript(infoExpr)
+      : await this._evaluateViaCdp(view, infoExpr);
+
+    if (!result || result.found !== true) {
+      if (result && result.ties > 1) {
+        return { success: false, error: 'url_target_ambiguous: multiple equally matching links; use the link target ref' };
+      }
+      return { success: false, error: 'url_target_missing: no link matches url: ' + url };
+    }
+    return {
+      success: true,
+      target_expr: targetExpr,
+      matched: result.matched || url,
+    };
   }
 
   async _executeViaPreload(action, target, params, tabId) {
@@ -4540,8 +4655,8 @@ class PageManager {
 
   _canCdp(view) {
     try {
-      const d = view.webContents.debugger;
-      return !!(d && typeof d.isAttached === 'function');
+      const d = view && view.webContents && view.webContents.debugger;
+      return !!(d && typeof d.isAttached === 'function' && d.isAttached());
     } catch(e) { return false; }
   }
 
@@ -4719,68 +4834,146 @@ class PageManager {
   // 视口外，事件命中 body/空白处——探针证实点击不聚焦却误报成功），再按滚动后的
   // 中心点发 mousemove → mousePressed/mouseReleased（click）或仅 move（hover）。
   // OOPIF 目标：定位在所属 frame 内执行，坐标 + frame 偏移换算到顶层视口。
-  async _cdpPointerTarget(view, action, aiId, tabId) {
-    if (!this._canCdp(view)) return null;
-    const owning = await this._owningFrameFor(view, aiId, tabId);
+  async _cdpPointerTarget(view, action, aiId, tabId, targetExpr = null) {
+    const isClick = action === 'click';
+    const unavailable = (reason) => isClick
+      ? { status: 'unavailable_before_dispatch', reason }
+      : null;
+    const partial = (reason) => isClick
+      ? { status: 'partial_or_unknown', reason }
+      : null;
+    const tid = tabId !== undefined ? tabId : this.activeTab;
+
+    // Pin one WebContents/debugger pair for the whole operation. Never re-read
+    // view.webContents to choose an input recipient after asynchronous probes.
+    const wc = view && view.webContents;
+    const dbg = wc && wc.debugger;
+    const isCurrentView = () => {
+      try {
+        const current = this._getView(tid);
+        return current === view
+          && current.webContents === wc
+          && this._wcState(wc) === 'alive';
+      } catch (_) {
+        return false;
+      }
+    };
+    if (!dbg || !this._canCdp(view)) {
+      return unavailable('cdp debugger is not attached');
+    }
+    if (!isCurrentView()) return unavailable('view identity changed before target resolution');
+
+    let owning;
+    try {
+      owning = await this._owningFrameFor(view, aiId, tid);
+    } catch (e) {
+      return unavailable('frame lookup failed: ' + String((e && e.message) || e));
+    }
+    if (!isCurrentView()) return unavailable('view identity changed during frame lookup');
+
     const inFrame = !!owning;
-    // 所有 frame 点击统一走 Chromium 的真实输入管线。DOM .click() 是合成事件，
-    // 不会产生 transient user activation；依赖 window.open 的课程/支付/登录流程
-    // 因此会"API 返回成功，页面却毫无反应"。OOPIF 也必须先定位父 iframe，
-    // 把子帧局部坐标换成顶层视口坐标，再从宿主 WebContents 派发真实鼠标事件。
-    if (inFrame && action === 'click') {
+    if (inFrame && isClick) {
       try { this._focusWindow(view); } catch (e) {}
     }
-    // 不允许退化成 frame.executeJavaScript('el.click()')：那会重新丢失用户激活，
-    // 并把一次未执行的动作谎报成成功。坐标在定位完元素后沿 parent 链逐层换算。
-    // 定位 → 滚入视口居中 → 返回滚动后的中心点（frame 内局部坐标）。
-    const center = inFrame
-      ? await owning.executeJavaScript(
-          `(function(){var el=${findRefExpr(JSON.stringify(aiId))};if(!el)return null;` +
-          `el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});` +
-          `var r=el.getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()`)
-      : await this.evaluate(
-          `(function(){var el=${findRefExpr(JSON.stringify(aiId))};if(!el)return null;` +
-          `el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});` +
-          `var r=el.getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()`,
-          tabId);
-    if (!center) return null;
-    // frame 局部 → 顶层视口坐标
-    const vp = inFrame
-      ? await this._framePointToRoot(view, owning, center)
-      : center;
-    if (!vp) return null;
+
+    // A caller may supply a target expression for a uniquely URL-resolved
+    // anchor. It is evaluated again immediately before dispatch, not trusted
+    // as a stale Element handle returned by an earlier page evaluation.
+    const resolveTarget = targetExpr || findRefExpr(JSON.stringify(aiId));
+    const centerExpr = '(function(){var el=' + resolveTarget + ';if(!el)return null;' +
+      'el.scrollIntoView({block:"center",inline:"center",behavior:"instant"});' +
+      'var r=el.getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()';
+
+    let center;
     try {
-    // 抢焦点会打断人正在做的事（agent 干活时人几乎不能用电脑）。
-    // 策略见 _focusWindow：默认只保证窗口可见，不把它拽到最前、不抢焦点。
-    this._focusWindow(view);
-    } catch(e) {}
-    const dbg = view.webContents.debugger;
+      center = inFrame
+        ? await owning.executeJavaScript(centerExpr)
+        : await this.evaluate(centerExpr, tid);
+    } catch (e) {
+      return unavailable('target coordinates unavailable: ' + String((e && e.message) || e));
+    }
+    if (!isCurrentView()) return unavailable('view identity changed during target resolution');
+    if (!center) {
+      return isClick
+        ? { status: 'target_missing', reason: 'target ref or resolved link no longer exists' }
+        : null;
+    }
+
+    let vp;
+    try {
+      vp = inFrame ? await this._framePointToRoot(view, owning, center) : center;
+    } catch (e) {
+      return unavailable('frame coordinate conversion failed: ' + String((e && e.message) || e));
+    }
+    if (!isCurrentView()) return unavailable('view identity changed during coordinate conversion');
+    if (!vp) return unavailable('target coordinates cannot be mapped to the root viewport');
+
+    try {
+      this._focusWindow(view);
+    } catch (e) {}
+
+    let hitJs = null;
+    if (isClick) {
+      let hit;
+      try {
+        hitJs = hitTestElementExpr(resolveTarget, String(center.x), String(center.y));
+        hit = inFrame
+          ? await owning.executeJavaScript(hitJs)
+          : await this.evaluate(hitJs, tid);
+      } catch (e) {
+        return unavailable('pre-dispatch hit test failed: ' + String((e && e.message) || e));
+      }
+      if (!isCurrentView()) return unavailable('view identity changed during hit test');
+      if (!hit) return { status: 'blocked', reason: 'hit_test_miss_or_occluded' };
+    }
+
+    // The target and coordinate evidence are now bound to the captured view.
+    // If it changed during a prior await, fail before emitting any input.
+    if (!isCurrentView()) return unavailable('view identity changed immediately before input');
+
     const send = (method, params) => dbg.sendCommand(method, params);
-    // 命中校验必须在派发【之前】做，且派发成功就不再回退 —— 否则一次 act 会点两次。
-    // 事后校验的致命漏洞：mousePressed/mouseReleased 一发出，点击就已生效；而"点了
-    // 之后自身消失/收起"的目标（话题候选收起列表、提交后置灰、菜单项、@提及、点赞）
-    // 此刻已经被自己点没了，命中探测必然拿不到 → 返回 null → executeAction
-    // 回退 preload 再点一次 → DOM 上出现两份插入/两次提交。派发前的坐标命中才是
-    // "这一下会不会落在目标上"的唯一可信判断；校验失败（被遮挡/屏外/已隐藏）才回退。
-    //
-    // 命中探测必须穿透 shadow：不穿透的话，影子内部的元素（B站 整块评论区装在
-    // <bili-comments> 里）永远返回宿主 → contains 判定 false → 每次点击都静默
-    // 降级成非受信的 el.click()。降级本身不报错，所以表现为"能点但对某些编辑器
-    // 没反应"。hitTestExpr 同时把 contains 换成含 shadow 的祖先判定。
-    if (action === 'click') {
-      const hitJs = hitTestExpr(JSON.stringify(aiId), String(center.x), String(center.y));
-      const hit = inFrame
-        ? await owning.executeJavaScript(hitJs)
-        : await this.evaluate(hitJs, tabId);
-      if (!hit) return null; // 坐标落不到目标上 —— 交给 preload 的 focus()+click 兜底
+    try {
+      // Once the first event is attempted, even a rejected acknowledgement is
+      // ambiguous: Chromium may already have delivered it. Never repeat it.
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: vp.x, y: vp.y });
+      if (!isCurrentView()) return partial('view identity changed during mouse move');
+
+      if (isClick) {
+        // mouseMoved can itself run page code (hover menus, overlays, layout
+        // changes). Revalidate at the cursor before pressing; otherwise a layer
+        // shown by hover could receive the click while the old target was tested.
+        let stillHit;
+        try {
+          stillHit = inFrame
+            ? await owning.executeJavaScript(hitJs)
+            : await this.evaluate(hitJs, tid);
+        } catch (e) {
+          return partial('post-move hit test failed: ' + String((e && e.message) || e));
+        }
+        if (!isCurrentView()) return partial('view identity changed during post-move hit test');
+        if (!stillHit) {
+          return partial('target no longer owns the pointer after pointer move; mousePressed was not sent');
+        }
+
+        await send('Input.dispatchMouseEvent', {
+          type: 'mousePressed', x: vp.x, y: vp.y,
+          button: 'left', buttons: 1, clickCount: 1,
+        });
+        if (!isCurrentView()) return partial('view identity changed during mouse press');
+
+        await send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased', x: vp.x, y: vp.y,
+          button: 'left', buttons: 0, clickCount: 1,
+        });
+        if (!isCurrentView()) return partial('view identity changed during mouse release');
+      }
+    } catch (e) {
+      return partial('CDP input acknowledgement failed: ' + String((e && e.message) || e));
     }
-    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: vp.x, y: vp.y });
-    if (action === 'click') {
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: vp.x, y: vp.y, button: 'left', buttons: 1, clickCount: 1 });
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: vp.x, y: vp.y, button: 'left', buttons: 0, clickCount: 1 });
-    }
-    // 走到这里说明受信点击已经真实派发成功 —— 绝不回退 preload 再点第二次。
-    return action === 'hover' ? 'cdp-hover' : 'cdp-click';
+
+    return isClick
+      ? { status: 'dispatched', clicked_via: 'cdp-click' }
+      : 'cdp-hover';
   }
 
   // 受信滚轮（ui.act {action:'wheel'}）。
@@ -5279,14 +5472,51 @@ class PageManager {
     });
     const objId = idRes && idRes.result && idRes.result.objectId;
     if (!objId) return null;
-    await dbg.sendCommand('DOM.setFileInputFiles', { files: [filePath], objectId: objId });
-    // 兜底校验：确认 files 已写入
-    const ver = await dbg.sendCommand('Runtime.evaluate', {
-      expression: `(function(){var f=${findRefExpr(JSON.stringify(aiId))}.files;return f&&f.length>0?{name:f[0].name,size:f[0].size}:null;})()`,
-      returnByValue: true,
-    });
+    // Once this command is attempted, the browser may already have assigned
+    // input.files and fired change even when its acknowledgement is lost. A
+    // later readback failure is therefore UNKNOWN, never permission to try a
+    // second upload path that would dispatch another change event.
+    try {
+      await dbg.sendCommand('DOM.setFileInputFiles', { files: [filePath], objectId: objId });
+    } catch (e) {
+      return {
+        success: false,
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        error: 'CDP file selection acknowledgement failed; the page may already have received change: ' + String((e && e.message) || e).slice(0, 160),
+      };
+    }
+    // Readback proves selection only. Failure after the write cannot prove that
+    // no change event or application-side upload was triggered.
+    let ver;
+    try {
+      ver = await dbg.sendCommand('Runtime.evaluate', {
+        expression: `(function(){var f=${findRefExpr(JSON.stringify(aiId))}.files;return f&&f.length>0?{name:f[0].name,size:f[0].size}:null;})()`,
+        returnByValue: true,
+      });
+    } catch (e) {
+      return {
+        success: false,
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        error: 'CDP file selection was issued but input.files readback failed: ' + String((e && e.message) || e).slice(0, 160),
+      };
+    }
     const v = ver && ver.result && ver.result.value;
-    if (!v) return { success: false, error: 'Upload not written to input' };
+    if (!v) {
+      return {
+        success: false,
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        error: 'CDP file selection was issued but input.files readback was empty; do not select the file again before verifying the page',
+      };
+    }
     return { success: true, uploaded: v.name, size: v.size };
   }
 
@@ -5442,9 +5672,36 @@ inp.files=dt.files;
 inp.dispatchEvent(new Event('change',{bubbles:true}));
 return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:clicked};
 })()`;
-    const res = owning ? await owning.executeJavaScript(js) : await this.evaluate(js, tabId);
-    if (!res || !res.ok) {
-      const err = (res && res.err) || 'upload-failed';
+    let res;
+    try {
+      // The injected page script may click the upload trigger, assign FileList
+      // and dispatch change. A lost execution acknowledgement cannot be retried
+      // via another path because the site may already have started uploading.
+      res = owning ? await owning.executeJavaScript(js) : await this.evaluate(js, tabId);
+    } catch (e) {
+      return {
+        success: false,
+        method: 'frame-file-inject',
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        error: 'frame file selection acknowledgement failed; the page may already have received change: ' + String((e && e.message) || e).slice(0, 160),
+      };
+    }
+    if (!res) {
+      return {
+        success: false,
+        method: 'frame-file-inject',
+        selection_outcome: 'unknown',
+        upload_stage: 'selection_unknown',
+        upload_completion: 'unverified',
+        retry: 'verify_first',
+        error: 'frame file selection script returned no receipt; the page may already have received change',
+      };
+    }
+    if (!res.ok) {
+      const err = res.err || 'upload-failed';
       if (err === 'no-file-input') {
         return {
           success: false,
@@ -5533,10 +5790,35 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // input/textarea 不加这一步：原生控件 focus 就够，多点一下反而会把光标
     // 挪到中段（type 的 at:'end' 语义会变）。
     if (prep.kind === 'ce' || prep.focus_took === false) {
+      let focusOutcome;
       try {
-        await this._cdpPointerTarget(view, 'click', aiId, tid);
-        await new Promise((r) => setTimeout(r, 150)); // 等编辑器切进编辑态
-      } catch (e) { /* 点不到就按原路径继续，后面的校验会如实报错 */ }
+        // `tabId` is the actual parameter; using a free `tid` here used to throw
+        // ReferenceError, which the old empty catch silently swallowed. That
+        // skipped the trusted click and still let keyboard events continue.
+        focusOutcome = await this._cdpPointerTarget(view, 'click', aiId, tabId);
+      } catch (e) {
+        return {
+          success: false,
+          error: 'input_focus_click_unknown: ' + String((e && e.message) || e).slice(0, 160),
+          method: 'cdp-input-focus-click',
+          click_outcome: 'partial_or_unknown',
+          retry: 'verify_first',
+        };
+      }
+      if (!focusOutcome || focusOutcome.status !== 'dispatched') {
+        const status = focusOutcome && focusOutcome.status;
+        const allowed = new Set(['blocked', 'target_missing', 'unavailable_before_dispatch', 'partial_or_unknown']);
+        const clickOutcome = allowed.has(status) ? status : 'unavailable_before_dispatch';
+        const reason = focusOutcome && focusOutcome.reason ? ': ' + String(focusOutcome.reason).slice(0, 160) : '';
+        return {
+          success: false,
+          error: 'input_focus_click_failed (' + clickOutcome + ')' + reason,
+          method: 'cdp-input-focus-click',
+          click_outcome: clickOutcome,
+          ...(clickOutcome === 'partial_or_unknown' ? { retry: 'verify_first' } : {}),
+        };
+      }
+      await new Promise((r) => setTimeout(r, 150)); // 等编辑器切进编辑态
     }
     // 清空收尾：拆掉残留的空块外壳。selectAll + 受信 Delete 只删文本不删外层块
     // 标签，浏览器会保留至少一个空块承载光标 —— 清一个 H2 段落得到的是

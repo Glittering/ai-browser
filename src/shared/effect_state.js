@@ -30,6 +30,13 @@ export const RETRY_SAFE = 'safe';
 export const RETRY_NO = 'no';
 export const RETRY_VERIFY_FIRST = 'verify_first';
 
+// Structured click receipts take precedence over prose parsing.
+const CLICK_NO_EFFECT_OUTCOMES = new Set([
+  'blocked',
+  'target_missing',
+  'unavailable_before_dispatch',
+]);
+
 // 「页面一定没被动过」的征兆。全部取自 page_manager.js 里真实存在过的 error 文案
 // （见 tests/test_effect_state.js 的 E-* 用例，那里逐条钉住了真实字符串）。
 const NO_EFFECT_PATTERNS = [
@@ -48,6 +55,7 @@ const NO_EFFECT_PATTERNS = [
   /missing[-_ ](snapshot|target|param)/i,
   /unknown-snapshot|tab-mismatch/i,
   /cdp-unavailable/i,
+  /click_blocked|click_target_missing|url_target_(missing|ambiguous)/i,
   /requires CDP/i,
   /^wheel: need /i,
   /^drag: (start element not found|to_target not found|need one of)/i,
@@ -65,6 +73,7 @@ const NO_EFFECT_PATTERNS = [
 // 是事后存疑，而**事后**才是真相。
 const PARTIAL_PATTERNS = [
   /may have partially applied/i,
+  /click_dispatch_(unknown|partial)/i,
   /not consumed by the page/i,
   /consumed but nothing landed/i,
   // 2026-10-19 之后 paste 的读回口径：读不到 ≠ 没落地（CodeMirror 把正文放在
@@ -103,7 +112,16 @@ export function classifyEffect(result) {
   // 1. 超时是最高优先级：它可能已经生效，且**一定**不该被当成"没点到"。
   if (result.timed_out === true) return EFFECT_UNKNOWN;
 
-  // 2. 明确成功 —— 动作实现里所有成功路径都在 CDP 派发之后才返回 success:true。
+  // File selection can trigger an application change handler before readback.
+  // A lost/empty acknowledgement must remain unknown even if error prose changes.
+  if (result.selection_outcome === 'unknown') return EFFECT_UNKNOWN;
+
+  // 2. Click has a machine-readable dispatch contract. Prefer it to error prose:
+  // blocked/missing/unavailable are proven pre-input failures; partial is not.
+  if (result.click_outcome === 'partial_or_unknown') return EFFECT_UNKNOWN;
+  if (result.success === false && CLICK_NO_EFFECT_OUTCOMES.has(result.click_outcome)) return EFFECT_NONE;
+
+  // 3. 明确成功 —— 动作实现里所有成功路径都在 CDP 派发之后才返回 success:true。
   if (result.success === true) return EFFECT_COMMITTED;
 
   // 2b. hover/peek 这条路径用 revealed 数组表达成功，没有 success 字段。

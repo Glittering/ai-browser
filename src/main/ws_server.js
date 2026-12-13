@@ -16,6 +16,7 @@ import { recordError, recordDiag, noteCall, recentErrors, flightBegin, flightEnd
 import tabRoute from '../shared/tab_route.cjs';
 import tabGroup from '../shared/tab_group.cjs';
 import profileUtil from '../shared/profile.cjs';
+import runtimeIdentityUtil from '../shared/runtime_identity.cjs';
 
 // Each startWSServer() owns a private WebSocketServer. Keeping it local (not a
 // module global) means multiple servers can coexist — required by tests that
@@ -81,6 +82,13 @@ export function attachWorkspaceNote(payload, workspaceNote) {
 }
 
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
+  // Runtime identity is calculated from the code actually loaded by this process,
+  // not from MCP's claim. It is returned during ui.hello before an Agent group is made.
+  const runtimeIdentity = opts.runtimeIdentity || runtimeIdentityUtil.getRuntimeIdentity({
+    userDataDir: config.userDataDir,
+    pid: process.pid,
+    startedAt: serverStartedAt,
+  });
   // ⚠️ 页面 → 控制面：**握手带 Origin 一律拒**（2026-10-31 实测的攻击链）。
   //
   // 浏览器在 WebSocket 握手时必发 `Origin`，而 Node 客户端（`ws` 包、Node 全局
@@ -182,6 +190,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     // 单次调用仍可用 params.profile 显式指定，两者互不覆盖。
     let connProfile = null;
     let isAgentConn = false;
+    let helloAccepted = false;
+    // A connection that declares itself via ui.hello must prove its runtime.
+    // Bare WS clients that never hello remain available for legacy test/debug flows.
+    let runtimeIdentityError = null;
     // 声明自己是 agent 的连接默认获得自动工作区；CLI 这类"人就坐在终端前"的
     // 入口显式关掉（auto_workspace:false），它想打当前页就是打当前页。
     let autoWorkspace = true;
@@ -191,48 +203,81 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     // 有时生效有时不生效"，这类半生效最难查。
     const applyHello = (p) => {
       const params = p || {};
-      clientName = String(params.label || params.client || '').trim().slice(0, 24) || null;
-      isAgentConn = true;
-      if (params.auto_workspace === false) autoWorkspace = false;
-      if (process.env.AI_BROWSER_AUTO_WORKSPACE === '0') autoWorkspace = false;
-      // 组的归属键：优先用客户端自报的稳定 key（MCP 进程级，重连不变），
-      // 没有就退回连接 id —— 裸 WS / CLI 等价于老行为（一次连接一组）。
-      //
-      // 为什么不能用连接 id 当归属（2026-11-29）：mcp_ws 会自动重连，浏览器
-      // 重启一次、网络抖一下就是一个新连接、一个新组，旧组的页留在标签栏上，
-      // 于是"一个 agent 一组"变成了"一次重连一组"。
-      groupKey = String(params.key || '').trim().slice(0, 48) || sessionId;
-      // 身份：进程死了它也还在（客户端名 + 工作目录的哈希，MCP 侧算好带过来）。
-      // 没有它就是老行为 —— 一个 key 一组，不会串组。
-      groupScope = String(params.scope || '').trim().slice(0, 80) || null;
-      // 连接级默认身份。归一化失败要**明确报错**（不能静默退回公共池：
-      // agent 会以为自己在 acct-1，实际用的是人的登录态）。
+      if (!params.runtime_expectation || typeof params.runtime_expectation !== 'object') {
+        runtimeIdentityError = 'runtime_identity_required';
+        return {
+          ok: false,
+          error: runtimeIdentityError,
+          runtime: runtimeIdentity,
+        };
+      }
+      const mismatches = runtimeIdentityUtil.compareRuntimeIdentity(params.runtime_expectation, runtimeIdentity);
+      if (mismatches.length) {
+        runtimeIdentityError = 'runtime_mismatch';
+        return {
+          ok: false,
+          error: runtimeIdentityError,
+          mismatches,
+          runtime: runtimeIdentity,
+        };
+      }
+      // Validate and derive the entire candidate identity before mutating this
+      // connection. A failed repeated hello must not half-switch its label/key/
+      // scope while leaving the previous profile and accepted flag in place.
+      const nextClientName = String(params.label || params.client || '').trim().slice(0, 24) || null;
+      const nextGroupKey = String(params.key || '').trim().slice(0, 48) || sessionId;
+      const nextGroupScope = String(params.scope || '').trim().slice(0, 80) || null;
+      let nextAutoWorkspace = autoWorkspace;
+      if (params.auto_workspace === false) nextAutoWorkspace = false;
+      if (process.env.AI_BROWSER_AUTO_WORKSPACE === '0') nextAutoWorkspace = false;
+
       let prof = null;
-      // 显式给了就一定要归一化 —— 包括空串：把 `""` 当"没传"是宽容，代价是
-      // agent 拼错变量（`profile: someVar` 为 undefined/''）时静默落回公共池，
-      // 而它以为自己已经指定了账号。空串按 invalid_profile 拒绝更安全。
       if (params.profile !== undefined && params.profile !== null) {
         try { prof = profileUtil.normalizeName(params.profile); }
-        catch (e) { return { ok: false, error: 'invalid_profile', message: e.message }; }
+        catch (e) {
+          // A first hello that fails profile validation is not an accepted agent
+          // identity. Older notification-style clients do not receive this result,
+          // so keep the socket fail-closed until a later hello succeeds.
+          if (!helloAccepted) runtimeIdentityError = 'invalid_profile';
+          return { ok: false, error: 'invalid_profile', message: e.message };
+        }
       }
-      if (connProfile === null) connProfile = prof;
-      else if (prof && prof !== connProfile) {
-        // 身份在连接内不可变：换账号 = 新连接（或新页显式指定）。
-        // 允许中途改会让"这个连接已经建过的页"和"接下来的页"落在两个池里。
+
+      const nextConnProfile = connProfile === null ? prof : connProfile;
+      if (connProfile !== null && prof && prof !== connProfile) {
+        // A connection's profile is immutable. Rejected re-hello attempts leave
+        // its existing label/key/scope/workspace identity unchanged.
         return { ok: false, error: 'profile_locked', profile: connProfile };
       }
-      // capped：声明自己是 agent 才受"每组上限"约束（见 canOpenInGroup）。
-      // CLI 显式发 capped:false —— 它所有命令共用一组（"Terminal"），
-      // 要是也受 8 页上限，一个脚本批量开页就会被上限拦住。
+
+      // Resolve/create the candidate group before committing connection state.
+      // If group setup throws, the prior accepted identity remains intact.
       let g = null;
       if (typeof pageManager.ensureGroup === 'function') {
-        g = pageManager.ensureGroup(groupKey, clientName, {
-          capped: params.capped !== false,
-          sessionId,
-          scope: groupScope,
-          profile: connProfile,
-        });
+        try {
+          g = pageManager.ensureGroup(nextGroupKey, nextClientName, {
+            capped: params.capped !== false,
+            sessionId,
+            scope: nextGroupScope,
+            profile: nextConnProfile,
+          });
+        } catch (e) {
+          const error = String((e && e.code) || 'runtime_group_failed');
+          if (!helloAccepted) runtimeIdentityError = error;
+          return { ok: false, error, message: String((e && e.message) || e) };
+        }
       }
+
+      // Atomic commit: no connection identity field changes until validation
+      // and group creation have both succeeded.
+      clientName = nextClientName;
+      groupKey = nextGroupKey;
+      groupScope = nextGroupScope;
+      autoWorkspace = nextAutoWorkspace;
+      connProfile = nextConnProfile;
+      isAgentConn = true;
+      helloAccepted = true;
+      runtimeIdentityError = null;
       return {
         ok: true,
         agent: clientName || true,
@@ -240,6 +285,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
         // 组 id 必须回：以前只回 label，agent 想程序化地认自己的组只能靠猜。
         ...(g ? { group_id: g.id, group: g.label } : {}),
         ...(connProfile ? { profile: connProfile } : {}),
+        runtime: runtimeIdentity,
       };
     };
 
@@ -279,6 +325,20 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       }
 
       const { id, method, params = {} } = msg;
+      // If a client attempted ui.hello but failed the runtime identity contract,
+      // block every subsequent request before routing, workspace creation or page access.
+      if (runtimeIdentityError) {
+        ws.send(JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32002,
+            message: runtimeIdentityError,
+            data: { error: runtimeIdentityError },
+          },
+        }));
+        return;
+      }
       // 这次调用操作哪个标签页：调用方点名 > 本连接自己的标签页 > 人眼看的那一个。
       //
       // 以前这里是 `const tabId = params.tab`，缺省就落到全局 activeTab —— 单 agent
@@ -1045,6 +1105,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 pid: process.pid,
                 // 进程启动时刻（秒）。pid 可被复用，两个数字一起才够稳。
                 started_at: serverStartedAt,
+                runtime: runtimeIdentity,
                 ws_port: port,
                 platform: process.platform,
                 // 身份：UA / UA-CH 品牌 / 平台，以及哪些 tab 真的下发了元数据。

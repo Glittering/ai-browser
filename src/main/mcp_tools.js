@@ -52,7 +52,7 @@ export const MCP_TOOLS = [
         text: { type: 'string', description: 'type: appended at the caret. setContent: replaces all. paste: plain fallback when html is absent.' },
         html: { type: 'string', description: 'paste: HTML, preferred (keeps headings/bold). landed_chars:null = unreadable.' },
         value: { type: 'string', description: 'Option value for a <select>.' },
-        file: { type: 'string', description: 'upload: absolute path. target may be the input, the trigger, or a CSS selector.' },
+        file: { type: 'string', description: 'upload: absolute path. Success means input selected; verify the app task and server result separately.' },
         timeout_ms: { type: 'integer', description: 'Deadline ms (default 15000, 1s..300s). On timeout: success=false, timed_out=true, may have partially applied.' },
         click: {
           type: 'object',

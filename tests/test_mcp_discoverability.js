@@ -69,6 +69,12 @@ describe('MCP instructions：服务端必须能自我介绍', () => {
     expect(INSTRUCTIONS).toContain('browse_diff');
   });
 
+  it('D-12: 上传成功只证明文件选择，不能冒充服务端完成', () => {
+    expect(INSTRUCTIONS).toContain('file_selected=true');
+    expect(INSTRUCTIONS).toContain('upload_completion=unverified');
+    expect(INSTRUCTIONS).toMatch(/server artifact/i);
+  });
+
   it('D-11: 必须挡住"改值抄近路"（agent 会拿 evaluate 直接改 DOM）', () => {
     // 2026-11-29 现场：agent 手里同时挂着电脑操作类 MCP，全程用 set_value / el.value=
     // 改输入框，一次 browse_* 都没调 —— 页面显示变了，POST 出去的还是旧值。

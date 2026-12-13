@@ -168,3 +168,64 @@ describe('withEffectState', () => {
     expect(withEffectState('x')).toBe('x');
   });
 });
+
+
+describe('classifyEffect — trusted click dispatch outcomes', () => {
+  it('E-8 blocked / unavailable click has no effect and is safe to retry after correcting cause', () => {
+    for (const error of [
+      'click_blocked: pointer did not hit target',
+      'click_target_missing: target disappeared before input',
+      'url_target_missing: no matching link',
+      'url_target_ambiguous: multiple matching links',
+      'cdp-unavailable: trusted click was not dispatched',
+    ]) {
+      expect(classifyEffect({ success: false, error })).toBe(EFFECT_NONE);
+      expect(retryAdvice(classifyEffect({ success: false, error }))).toBe(RETRY_SAFE);
+    }
+  });
+
+  it('E-9 partial trusted click dispatch is unknown and must verify before retry', () => {
+    const result = { success: false, error: 'click_dispatch_unknown: mouse release acknowledgement failed' };
+    expect(classifyEffect(result)).toBe(EFFECT_UNKNOWN);
+    expect(retryAdvice(classifyEffect(result))).toBe(RETRY_VERIFY_FIRST);
+  });
+});
+
+
+describe('classifyEffect — explicit click outcome field', () => {
+  it('uses the machine-readable outcome before parsing error prose', () => {
+    expect(classifyEffect({
+      success: false,
+      click_outcome: 'blocked',
+      error: 'opaque internal detail',
+    })).toBe(EFFECT_NONE);
+    expect(classifyEffect({
+      success: false,
+      click_outcome: 'target_missing',
+      error: 'opaque internal detail',
+    })).toBe(EFFECT_NONE);
+    expect(classifyEffect({
+      success: false,
+      click_outcome: 'unavailable_before_dispatch',
+      error: 'opaque internal detail',
+    })).toBe(EFFECT_NONE);
+    expect(classifyEffect({
+      success: false,
+      click_outcome: 'partial_or_unknown',
+      error: 'opaque internal detail',
+    })).toBe(EFFECT_UNKNOWN);
+  });
+});
+
+
+describe('classifyEffect — explicit upload selection outcome', () => {
+  it('treats an uncertain file selection as unknown regardless of error wording', () => {
+    const result = {
+      success: false,
+      selection_outcome: 'unknown',
+      error: 'opaque internal detail',
+    };
+    expect(classifyEffect(result)).toBe(EFFECT_UNKNOWN);
+    expect(retryAdvice(classifyEffect(result))).toBe(RETRY_VERIFY_FIRST);
+  });
+});

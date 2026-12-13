@@ -6,6 +6,12 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import WebSocket from 'ws';
 import vm from 'node:vm';
 import { startWSServer, attachWorkspaceNote } from '../src/main/ws_server.js';
+import runtimeIdentityUtil from '../src/shared/runtime_identity.cjs';
+import { config } from '../src/shared/config.js';
+
+const RUNTIME_EXPECTATION = runtimeIdentityUtil.makeRuntimeExpectation(
+  runtimeIdentityUtil.getRuntimeIdentity({ userDataDir: config.userDataDir })
+);
 
 let server;
 let client;
@@ -598,19 +604,19 @@ describe('身份池的 WS 契约', () => {
     pm.ensureGroup = () => ({ id: 'agent:test', label: 'Agent T' });
     pm.sessionTabOf = () => null;
 
-    const ok = await rpc(client, 'ui.hello', { label: 't', key: 'k-prof', profile: 'Acct-1' });
+    const ok = await rpc(client, 'ui.hello', { label: 't', key: 'k-prof', profile: 'Acct-1', runtime_expectation: RUNTIME_EXPECTATION });
     expect(ok.result.ok).toBe(true);
     expect(ok.result.group_id).toBe('agent:test');
     expect(ok.result.group).toBe('Agent T');
     expect(ok.result.profile).toBe('acct-1');
 
-    const bad = await rpc(client, 'ui.hello', { profile: 'a b' });
+    const bad = await rpc(client, 'ui.hello', { profile: 'a b', runtime_expectation: RUNTIME_EXPECTATION });
     expect(bad.result.ok).toBe(false);
     expect(bad.result.error).toBe('invalid_profile');
   });
 
   it('W-PROF-2: 连接内身份不可变（换账号要新连接）', async () => {
-    const r = await rpc(client, 'ui.hello', { profile: 'other-account' });
+    const r = await rpc(client, 'ui.hello', { profile: 'other-account', runtime_expectation: RUNTIME_EXPECTATION });
     expect(r.result.ok).toBe(false);
     expect(r.result.error).toBe('profile_locked');
   });

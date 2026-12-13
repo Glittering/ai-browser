@@ -28,10 +28,16 @@ import screenshotOpts from '../shared/screenshot_opts.cjs';
 import { config, wsUrl } from '../shared/config.js';
 import { VERSION } from '../shared/version.js';
 import { createWsClient } from './mcp_ws.js';
+import runtimeIdentityUtil from '../shared/runtime_identity.cjs';
+import mcpToolValidation from '../shared/mcp_tool_validation.cjs';
+
+const { validateToolArguments } = mcpToolValidation;
 
 const WS_URL = wsUrl();
 const WS_TIMEOUT = 15000;
 const ELECTRON_PORT = config.wsPort;
+const MCP_RUNTIME_IDENTITY = runtimeIdentityUtil.getRuntimeIdentity({ userDataDir: config.userDataDir });
+const RUNTIME_EXPECTATION = runtimeIdentityUtil.makeRuntimeExpectation(MCP_RUNTIME_IDENTITY);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,7 +86,13 @@ const wsClient = createWsClient({
   // key 是**进程**的身份（重连不变），scope 是**agent** 的身份（换进程也不变）。
   // AI_BROWSER_DEBUG_HELLO=1 时把这几个字段打到 stderr —— 排查"组怎么分的"用。
   hello: (() => {
-    const payload = { label: agentLabel(), auto_workspace: true, key: AGENT_KEY, scope: AGENT_SCOPE };
+    const payload = {
+      label: agentLabel(),
+      auto_workspace: true,
+      key: AGENT_KEY,
+      scope: AGENT_SCOPE,
+      runtime_expectation: RUNTIME_EXPECTATION,
+    };
     // 进程默认身份：一个 agent 干一个账号时，全程不用每次带参数。
     // 非法值只在 stderr 提示、不发出去 —— 发出去会让 hello 直接失败，
     // 整个 MCP 进程连不上浏览器，代价远大于"退回公共池"。
@@ -162,6 +174,27 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [] })
 // Tool execution
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
+
+  // Validate against the same schema returned by tools/list. This boundary runs
+  // before the switch so malformed arguments cannot reach WS or page handlers.
+  const toolDefinition = MCP_TOOLS.find((tool) => tool.name === name);
+  if (toolDefinition) {
+    const validation = validateToolArguments(toolDefinition, args);
+    if (!validation.valid) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            error: 'invalid_arguments',
+            tool: name,
+            issues: validation.issues,
+          }),
+        }],
+        isError: true,
+      };
+    }
+  }
 
   switch (name) {
     case 'browse_navigate': {

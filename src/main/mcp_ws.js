@@ -20,6 +20,7 @@
 // state only via detachIfCurrent(ws), which no-ops if `_ws` already points at a
 // different (newer) socket.
 import WebSocket from 'ws';
+import runtimeIdentityUtil from '../shared/runtime_identity.cjs';
 
 export function createWsClient({
   url,
@@ -29,7 +30,7 @@ export function createWsClient({
   maxRetryDelay = 10000,
   ensureRunning = null,      // Lazy launch hook: async; called on connection
                              // failure so the server can spawn Electron on demand.
-  hello = null,              // 连接建立后立刻发的自报家门（ui.hello 通知）。
+  hello = null,              // 连接建立后先请求 ui.hello，并校验服务端运行身份。
                              // 为什么必须发：服务端只看得到一个 socket，分不清
                              // 对面是"一个 agent"还是"一段脚本"。而"要不要给你
                              // 自己的工作区/标签组"必须区分这两者 —— 脚本期望
@@ -43,8 +44,76 @@ export function createWsClient({
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function flushPending(err) {
-    for (const [, cb] of _pending) cb({ error: { message: err.message } });
+    for (const [, cb] of _pending) cb({ error: { message: err.message, code: err.code, data: err.data } });
     _pending.clear();
+  }
+
+  // One request path is shared by the initial identity handshake and normal RPCs.
+  // The handshake uses the already-open socket directly to avoid recursively
+  // calling getWs() while _connecting is still being resolved.
+  function rpcOnSocket(conn, method, params = {}, waitMs = timeout) {
+    return new Promise((resolve, reject) => {
+      const id = ++_rpcId;
+      const t0 = Date.now();
+      const timer = setTimeout(() => {
+        if (_pending.has(id)) {
+          _pending.delete(id);
+          reject(new Error(`WS timeout after ${Date.now() - t0}ms (method ${method})`));
+        }
+      }, waitMs);
+      _pending.set(id, (msg) => {
+        clearTimeout(timer);
+        if (msg.error) {
+          const err = new Error(msg.error.message || 'RPC error');
+          if (msg.error.code !== undefined) err.code = msg.error.code;
+          if (msg.error.data !== undefined) err.data = msg.error.data;
+          reject(err);
+        } else {
+          resolve(msg.result);
+        }
+      });
+      try {
+        conn.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        _pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  async function performHello(conn) {
+    if (!hello) return;
+    if (!hello.runtime_expectation) {
+      const error = new Error('runtime_identity_required');
+      error.code = 'runtime_identity_required';
+      throw error;
+    }
+    const result = await rpcOnSocket(conn, 'ui.hello', hello, timeout);
+    if (!result || result.ok !== true) {
+      const code = result && result.error ? result.error : 'runtime_handshake_rejected';
+      const error = new Error(code);
+      error.code = code;
+      error.data = result || null;
+      throw error;
+    }
+
+    const expected = hello.runtime_expectation;
+    if (expected) {
+      if (!result.runtime) {
+        const error = new Error('runtime_identity_missing');
+        error.code = 'runtime_identity_missing';
+        error.data = result;
+        throw error;
+      }
+      const mismatches = runtimeIdentityUtil.compareRuntimeIdentity(expected, result.runtime);
+      if (mismatches.length) {
+        const error = new Error('runtime_mismatch');
+        error.code = 'runtime_mismatch';
+        error.data = { mismatches, runtime: result.runtime };
+        throw error;
+      }
+    }
   }
 
   // Clear out our ref to `ws` ONLY if it is still the current socket. Prevents a
@@ -102,13 +171,18 @@ export function createWsClient({
         if (open) {
           _ws = ws;
           attachPersistent(ws);
-          // 自报家门必须在**第一条 RPC 之前**发出去：TCP/WS 保序，服务端会先
-          // 处理它，于是第一条业务调用就已经带着身份（能拿到自己的标签组）。
-          if (hello) {
-            try { ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'ui.hello', params: hello })); }
-            catch (_e) { /* 发不出去就退化成匿名连接，不影响调用 */ }
+          try {
+            // Identity must be acknowledged before getWs() resolves. Concurrent
+            // business calls wait on _connecting, so none can pass this gate early.
+            await performHello(ws);
+            return ws;
+          } catch (error) {
+            detachIfCurrent(ws);
+            flushPending(error);
+            // A wrong runtime is a hard failure, not a reconnectable transport error.
+            try { ws.removeAllListeners(); ws.on('error', () => {}); ws.close(); } catch (_e) {}
+            throw error;
           }
-          return ws;
         }
 
         // Attempt failed — release this socket's connect-phase listeners fully so

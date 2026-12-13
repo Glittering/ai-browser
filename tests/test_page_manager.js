@@ -964,7 +964,10 @@ describe('跨进程 iframe 的可信点击', () => {
     pm._framePointToRoot = vi.fn(async () => ({ x: 160, y: 110 }));
     pm._focusWindow = vi.fn();
 
-    await expect(pm._cdpPointerTarget(view, 'click', 'axf-1-13', tid)).resolves.toBe('cdp-click');
+    await expect(pm._cdpPointerTarget(view, 'click', 'axf-1-13', tid)).resolves.toEqual({
+      status: 'dispatched',
+      clicked_via: 'cdp-click',
+    });
     expect(sent.map((x) => x.method)).toEqual([
       'Input.dispatchMouseEvent',
       'Input.dispatchMouseEvent',
@@ -991,7 +994,8 @@ describe('跨进程 iframe 的可信点击', () => {
 
     const result = await pm._executeActionInner('click', 'axf-1-13', {}, tid);
     expect(result).toMatchObject({ success: false, clicked_via: 'none' });
-    expect(result.error).toMatch(/Trusted click unavailable/);
+    expect(result).toMatchObject({ click_outcome: 'unavailable_before_dispatch' });
+    expect(result.error).toMatch(/cdp-unavailable/);
     expect(pm._executeViaPreload).not.toHaveBeenCalled();
     expect(pm._actInOwningFrame).not.toHaveBeenCalled();
     expect(frame.executeJavaScript).not.toHaveBeenCalled();
@@ -1608,10 +1612,13 @@ describe('标签组的归属与回收（一个 agent 一组，不是一次连接
 
   it('PM-90 CLI 的 hello 必须自带固定 key —— 否则每条命令都会新建一个组', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'cli_call.cjs'), 'utf8');
-    const hello = src.slice(src.indexOf("'ui.hello'"));
+    const helloStart = src.indexOf('const hello = {');
+    const helloEnd = src.indexOf('};', helloStart);
+    const hello = src.slice(helloStart, helloEnd);
     expect(hello, "hello 里没有 key，服务端会退回连接 id：一次 CLI 调用 = 一个 Terminal 组")
       .toMatch(/key:\s*'cli'/);
     expect(hello, 'CLI 共用一组，批量脚本不能被 8 页上限拦住').toMatch(/capped:\s*false/);
+    expect(hello, 'CLI 必须在业务 RPC 之前申报运行时身份').toMatch(/runtime_expectation:\s*runtimeExpectation/);
   });
 
   it('PM-91 capped:false 的组不受上限约束（CLI 批量开页）', () => {
@@ -4740,7 +4747,8 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     }, false); // 不桩 pointer：快路径必须跑真实受信指针（见 stubBranch 注）
     vi.spyOn(pm, 'evaluate')
       .mockResolvedValueOnce({ x: 10, y: 10 })   // 中心坐标
-      .mockResolvedValueOnce(true);              // 派发前命中探测
+      .mockResolvedValueOnce(true)               // 派发前命中探测
+      .mockResolvedValueOnce(true);              // mouseMoved 后目标仍命中
     const res = await pm._executeActionInner('click', 'e:1', {}, tid);
     expect(res.success).toBe(true);
     expect(res.clicked_via).toBe('cdp-click');
@@ -4769,8 +4777,10 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     expect(prep.mock.calls[0]).toEqual([view, tid]);
     expect(probeCalls(router, 'e:1')).toHaveLength(1);         // 探针只跑一次
     expect(inputCalls(router)).toHaveLength(0);
-    expect(res.success).toBe(false);                           // pointer null → preload 桩失败
-    expect(res.clicked_via).toBeUndefined();
+    expect(res.success).toBe(false);                           // pointer null → 受信输入不可用
+    expect(res.clicked_via).toBe('none');
+    expect(res.click_outcome).toBe('unavailable_before_dispatch');
+    expect(pm._executeViaPreload).not.toHaveBeenCalled();
   });
 
   it('ER10B-PM-22 探针抛错（不确定）→ legacy（§3A.6 区分）：恰一次准备，不 fail-closed', async () => {
@@ -4789,7 +4799,7 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     expect(inputCalls(router)).toHaveLength(0);
   });
 
-  it('ER10B-PM-23 Ready 失败 → fail-closed（§3A.6 步骤 2）：零探针、零 Input、零 AX/DOM enable；只走 preload 兜底，绝不报 cdp-click', async () => {
+  it('ER10B-PM-23 Ready 失败 → fail-closed：零探针、零 Input、零 AX/DOM enable；不走 preload 合成点击', async () => {
     const tid = pm.newTab('https://er10b23.example/');
     const view = pm.tabs.get(tid);
     const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
@@ -4798,8 +4808,10 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     });
     vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
     const res = await pm._executeActionInner('click', 'e:1', {}, tid);
-    expect(res.success).toBe(true);
-    expect(res.clicked_via).toBe('preload-click');             // 非 CDP 兜底，如实标注
+    expect(res.success).toBe(false);
+    expect(res.clicked_via).toBe('none');
+    expect(res.click_outcome).toBe('unavailable_before_dispatch');
+    expect(pm._executeViaPreload).not.toHaveBeenCalled();
     expect(prep).not.toHaveBeenCalled();                       // 不做 AX/DOM CDP 准备
     expect(probeCalls(router, 'e:1')).toHaveLength(0);         // 无探针
     expect(inputCalls(router)).toHaveLength(0);                // 无 Input.dispatchMouseEvent
@@ -4808,7 +4820,7 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     expect(cdpEnables(router, 'Page')).toHaveLength(1);        // 只有一发被拒的 enable
   });
 
-  it('ER10B-PM-24 探针后视图被换 → 探针后复核 fail-closed（T-ATT-11/27）：有探针、无 Input、走 preload', async () => {
+  it('ER10B-PM-24 探针后视图被换 → 探针后复核 fail-closed：有探针、无 Input、不走 preload', async () => {
     const tid = pm.newTab('https://er10b24.example/');
     const view = pm.tabs.get(tid);
     const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
@@ -4824,7 +4836,12 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     });
     vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
     const res = await pm._executeActionInner('click', 'e:1', {}, tid);
-    expect(res.clicked_via).toBe('preload-click');
+    expect(res).toMatchObject({
+      success: false,
+      clicked_via: 'none',
+      click_outcome: 'unavailable_before_dispatch',
+    });
+    expect(pm._executeViaPreload).not.toHaveBeenCalled();
     expect(prep).not.toHaveBeenCalled();
     expect(probeCalls(router, 'e:1')).toHaveLength(1);
     expect(inputCalls(router)).toHaveLength(0);
@@ -4855,7 +4872,14 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue({ success: true, uploaded: 'f', size_bytes: 3 });
     const file = process.cwd() + '/package.json';
     const res = await pm._executeActionInner('upload', 'e:1', { file }, tid);
-    expect(res.success).toBe(true);
+    expect(res).toMatchObject({
+      success: true,
+      file_selected: true,
+      upload_stage: 'input_selected',
+      upload_completion: 'unverified',
+      selection_method: 'cdp',
+    });
+    expect(res.uploaded).toBe('f'); // legacy filename field remains compatible
     expect(res.upload_bytes).toBeGreaterThan(0); // upload_bytes 由 upload 分支按真实文件大小计算（保留行为）
     expect(prep).toHaveBeenCalledTimes(1);
     expect(router.calls.filter((c) => c.method === 'Runtime.evaluate' && c.params
@@ -4863,17 +4887,29 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     expect(pm._uploadViaFrameJs).not.toHaveBeenCalled();
   });
 
-  it('ER10B-PM-27 URL-click 保持 legacy（T-URL-1）：恰一次准备、零探针、零 Input', async () => {
+  it('ER10B-PM-27 URL-click 只解析链接，再交给统一受信指针派发', async () => {
     const tid = pm.newTab('https://er10b27.example/');
     const view = pm.tabs.get(tid);
+    const targetExpr = '(function(){return document.querySelector("a[href]")})()';
     const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
     const router = stubBranch(view);
-    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({ success: true, clicked_via: 'url-navigation' });
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({
+      success: true,
+      target_expr: targetExpr,
+      matched: 'https://x.example/',
+    });
+    const pointer = vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({
+      status: 'dispatched',
+      clicked_via: 'cdp-click',
+    });
+    vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
     const res = await pm._executeActionInner('click', 'e:1', { url: 'https://x.example/' }, tid);
-    expect(res.success).toBe(true);
+    expect(res).toMatchObject({ success: true, clicked_via: 'cdp-click', click_outcome: 'dispatched' });
     expect(prep).toHaveBeenCalledTimes(1);
+    expect(pointer).toHaveBeenCalledWith(view, 'click', 'e:1', tid, targetExpr);
     expect(probeCalls(router, 'e:1')).toHaveLength(0);
-    expect(inputCalls(router)).toHaveLength(0);
+    expect(pm._executeViaPreload).not.toHaveBeenCalled();
   });
 
   it('ER10B-PM-28 hover 快路径（T-ATT + T-PRB-2）：零准备、1 次 mouseMoved、clicked_via=cdp-hover', async () => {
@@ -4913,7 +4949,11 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
       });
       // 动作本体桩到"成功"：矩阵要证的是闸门行为（恰一探针、零准备），
       // 受信指针/输入命令形状已由 PM-20/PM-28 用真实生产方法证过。
-      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-matrix');
+      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue(
+        action === 'click'
+          ? { status: 'dispatched', clicked_via: 'cdp-click' }
+          : 'cdp-matrix'
+      );
       vi.spyOn(pm, '_inputViaCdp').mockResolvedValue({ success: true, acted_via: 'cdp-input' });
       vi.spyOn(pm, '_pasteViaCdp').mockResolvedValue({ success: true, acted_via: 'cdp-paste' });
       const params = (action === 'type' || action === 'setContent') ? { text: 'hi' } : {};
@@ -5233,7 +5273,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
           return {};
         },
       });
-      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-click');
+      vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({ status: 'dispatched', clicked_via: 'cdp-click' });
       vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
       vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
       const p = pm.executeAction('click', 'e:1', {}, tid); // 外沿补装同步起跑
@@ -5489,24 +5529,25 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     expect(seq.indexOf('eval')).toBeGreaterThan(seq.indexOf('prep'));
     expect(seq.indexOf('input')).toBeGreaterThan(seq.indexOf('eval'));
     // 非 e 权威目标（ax-9）：不进闸、零探针、仍走原样 legacy 准备。
-    // E2：第二动作**独立桩** —— 第一动作的坐标/命中成功不得外溢。坐标求值返回
-    // null → 真实 _cdpPointerTarget 返回 null（L4710 !center）→ 落入 preload 兜底，
-    // 桩使其显式失败（不靠任意超时，返回值即已知结果）。
+    // E2：第二动作**独立桩** —— 第一动作的坐标/命中成功不得外溢。
+    // 坐标求值返回 null → 真实 _cdpPointerTarget 明确返回 target_missing，
+    // 不得再调用 preload 合成点击。
     evalSpy.mockImplementation((expr) => {
       seq.push('eval');
       const s = String(expr);
       if (s.includes('elementFromPoint')) return Promise.resolve(true);
       return Promise.resolve(null);                      // ax-9 坐标解析失败 → pointer null
     });
-    vi.spyOn(pm, '_executeViaPreload')
-      .mockResolvedValue({ success: false, error: 'preload-fallback-expected' });
+    const preload = vi.spyOn(pm, '_executeViaPreload')
+      .mockResolvedValue({ success: false, error: 'preload-fallback-forbidden' });
     const res2 = await pm._executeActionInner('click', 'ax-9', {}, tid);
     expect(prep).toHaveBeenCalledTimes(2);               // legacy 准备恰又一次
     expect(router.calls.filter((c) => c.method === 'Runtime.evaluate'
       && String(c.params?.expression || '').includes(probeRefExpr(JSON.stringify('ax-9'))))).toHaveLength(0);
     expect(seq.filter((s) => s === 'probe')).toHaveLength(1); // 零新探针（仍是第一动作那一条）
-    expect(res2.success).toBe(false);                    // 已知的 preload 兜底失败
-    expect(res2.error).toBe('preload-fallback-expected');
+    expect(res2).toMatchObject({ success: false, click_outcome: 'target_missing' });
+    expect(res2.error).toMatch(/target_not_found/);
+    expect(preload).not.toHaveBeenCalled();
   });
 
   it('ER10B-PM-47 T-ATT-39（探针后转 unknown）：Ready 通过 → 探针返回合格 DTO 的同时 wc 转 unknown → 动作 fail-closed（恰一探针、零准备、零 Input/CDP 动作、绝不 cdp-click）', async () => {
@@ -5527,7 +5568,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
       },
     });
     const prep = vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
-    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue('cdp-click'); // 若被调用即测试失败
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({ status: 'dispatched', clicked_via: 'cdp-click' }); // 若被调用即测试失败
     vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
     vi.spyOn(pm, '_executeViaPreload').mockResolvedValue({ success: true, clicked_via: 'preload-click' });
     try {
@@ -5538,10 +5579,634 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
       expect(router.calls.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(0);
       expect(router.calls.filter((c) => c.method === 'Accessibility.enable')).toHaveLength(0);
       expect(router.calls.filter((c) => c.method === 'DOM.enable')).toHaveLength(0);
-      expect(res.success).toBe(true);
-      expect(res.clicked_via).toBe('preload-click');  // 非 CDP 兜底，绝不 cdp-click
+      expect(res).toMatchObject({
+        success: false,
+        clicked_via: 'none',
+        click_outcome: 'unavailable_before_dispatch',
+      });
+      expect(pm._executeViaPreload).not.toHaveBeenCalled();
     } finally {
       wc.isDestroyed = origIsDestroyed;               // 还原 fake
     }
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Click dispatch contract: no synthetic fallback after any failed/uncertain
+// trusted-input path. URL matching is target resolution only, never execution.
+// ---------------------------------------------------------------------------
+describe('click dispatch contract — trusted input only', () => {
+  function tab() {
+    const tid = pm.newTab('https://click-contract.example/');
+    return { tid, view: pm.tabs.get(tid) };
+  }
+
+  function denyPreload(tid) {
+    const fallback = vi.spyOn(pm, '_executeViaPreload')
+      .mockResolvedValue({ success: true, clicked_via: 'preload-click' });
+    return fallback;
+  }
+
+  it('closed target-aware gate is terminal and never invokes preload click', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('closed');
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner('click', 'e:button-1', {}, tid);
+
+    expect(result).toMatchObject({
+      success: false,
+      clicked_via: 'none',
+      click_outcome: 'unavailable_before_dispatch',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('a hit-test block is terminal and never invokes preload click', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({
+      status: 'blocked',
+      reason: 'hit_test_miss',
+    });
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner('click', 'e:button-1', {}, tid);
+
+    expect(result).toMatchObject({
+      success: false,
+      clicked_via: 'none',
+      click_outcome: 'blocked',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('a missing target is terminal and never invokes preload click', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({
+      status: 'target_missing',
+      reason: 'target_not_found',
+    });
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner('click', 'e:button-1', {}, tid);
+
+    expect(result).toMatchObject({
+      success: false,
+      clicked_via: 'none',
+      click_outcome: 'target_missing',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('partial/unknown pointer dispatch is terminal and never invokes a second click', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({
+      status: 'partial_or_unknown',
+      reason: 'mouseReleased_rejected',
+    });
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner('click', 'e:button-1', {}, tid);
+
+    expect(result).toMatchObject({
+      success: false,
+      clicked_via: 'unknown',
+      click_outcome: 'partial_or_unknown',
+      retry: 'verify_first',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('URL matching resolves a target then delegates the actual click to the trusted pointer path', async () => {
+    const { tid } = tab();
+    const targetExpr = '(function(){return document.querySelector("a[href]")})()';
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    const resolve = vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({
+      success: true,
+      target_expr: targetExpr,
+      matched: 'https://x.example/',
+    });
+    const pointer = vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({
+      status: 'dispatched',
+      clicked_via: 'cdp-click',
+    });
+    vi.spyOn(pm, '_awaitOpenedTab').mockResolvedValue(null);
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner(
+      'click',
+      'e:card-1',
+      { url: 'https://x.example/' },
+      tid
+    );
+
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(pointer).toHaveBeenCalledWith(
+      pm.tabs.get(tid),
+      'click',
+      'e:card-1',
+      tid,
+      targetExpr
+    );
+    expect(result).toMatchObject({
+      success: true,
+      clicked_via: 'cdp-click',
+      click_outcome: 'dispatched',
+      matched: 'https://x.example/',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('URL miss/ambiguity fails without invoking pointer or preload', async () => {
+    const { tid } = tab();
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_resolveClickByUrl').mockResolvedValue({
+      success: false,
+      error: 'url_target_ambiguous',
+    });
+    const pointer = vi.spyOn(pm, '_cdpPointerTarget');
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner(
+      'click',
+      'e:card-1',
+      { url: 'https://x.example/' },
+      tid
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('url_target_ambiguous');
+    expect(pointer).not.toHaveBeenCalled();
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  it('a mouseReleased rejection after mousePressed is unknown and never dispatches preload', async () => {
+    const { tid, view } = tab();
+    const sent = [];
+    view.webContents.debugger.sendCommand = vi.fn(async (method, params) => {
+      sent.push({ method, params });
+      if (params.type === 'mouseReleased') throw new Error('ack lost after release');
+      return {};
+    });
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('legacy');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 20, y: 30 })
+      .mockResolvedValueOnce(true) // pre-move hit test
+      .mockResolvedValueOnce(true); // post-move hit test
+    const preload = denyPreload(tid);
+
+    const result = await pm._executeActionInner('click', 'ax-1', {}, tid);
+
+    expect(sent.filter((row) => row.method === 'Input.dispatchMouseEvent').map((row) => row.params.type))
+      .toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(result).toMatchObject({
+      success: false,
+      click_outcome: 'partial_or_unknown',
+      retry: 'verify_first',
+    });
+    expect(preload).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('click target identity fence', () => {
+  function tab() {
+    const tid = pm.newTab('https://identity-fence.example/');
+    return { tid, view: pm.tabs.get(tid) };
+  }
+
+  it('does not dispatch old-page coordinates into a replacement webContents', async () => {
+    const { tid, view } = tab();
+    const originalWc = view.webContents;
+    const originalSend = vi.fn(async () => ({}));
+    originalWc.debugger.sendCommand = originalSend;
+    const replacementWc = new electronMock.BrowserView().webContents;
+    const replacementSend = vi.fn(async () => ({}));
+    replacementWc.debugger.sendCommand = replacementSend;
+
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 20, y: 30 })
+      .mockImplementationOnce(async () => {
+        view.webContents = replacementWc;
+        return true;
+      });
+
+    const result = await pm._cdpPointerTarget(view, 'click', 'ax-1', tid);
+
+    expect(result).toMatchObject({
+      status: 'unavailable_before_dispatch',
+    });
+    expect(result.reason).toMatch(/view identity changed/);
+    expect(originalSend).not.toHaveBeenCalled();
+    expect(replacementSend).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('URL click resolver — resolution only', () => {
+  it('returns a unique target expression without invoking focus/click', async () => {
+    const tid = pm.newTab('https://url-resolver.example/');
+    const view = pm.tabs.get(tid);
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    const evaluate = vi.spyOn(pm, '_evaluateViaCdp').mockResolvedValue({
+      found: true,
+      ties: 1,
+      matched: 'https://target.example/path',
+    });
+
+    const result = await pm._resolveClickByUrl(
+      view,
+      'e:card-1',
+      'https://target.example/path',
+      tid
+    );
+
+    expect(result).toMatchObject({
+      success: true,
+      matched: 'https://target.example/path',
+    });
+    expect(result.target_expr).toContain('ties===1?best:null');
+    expect(result.target_expr).toContain('shadowRoot');
+    const resolverExpr = evaluate.mock.calls[0][1];
+    expect(resolverExpr).toContain('found:ties===1');
+    expect(resolverExpr).not.toMatch(/\.click\s*\(/);
+    expect(resolverExpr).not.toMatch(/\.focus\s*\(/);
+  });
+
+  it('rejects equally ranked matching links instead of choosing DOM order', async () => {
+    const tid = pm.newTab('https://url-resolver-ambiguous.example/');
+    const view = pm.tabs.get(tid);
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, '_evaluateViaCdp').mockResolvedValue({
+      found: false,
+      ties: 2,
+      matched: 'https://target.example/path',
+    });
+
+    const result = await pm._resolveClickByUrl(
+      view,
+      'e:card-1',
+      'https://target.example/path',
+      tid
+    );
+
+    expect(result).toMatchObject({ success: false });
+    expect(result.error).toMatch(/url_target_ambiguous/);
+    expect(result.target_expr).toBeUndefined();
+  });
+});
+
+describe('pointer hit test — blocked target emits no input', () => {
+  it('returns blocked when another element owns the point and dispatches zero mouse events', async () => {
+    const tid = pm.newTab('https://hit-blocked.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async () => ({}));
+    view.webContents.debugger.sendCommand = send;
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 10, y: 20 })
+      .mockResolvedValueOnce(false);
+
+    const result = await pm._cdpPointerTarget(view, 'click', 'ax-target', tid);
+
+    expect(result).toMatchObject({ status: 'blocked' });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('upload receipt semantics — file selection is not server completion', () => {
+  const file = () => process.cwd() + '/package.json';
+
+  it('CDP input selection is explicitly reported without claiming application completion', async () => {
+    const tid = pm.newTab('https://upload-receipt-cdp.example/');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue({
+      success: true,
+      uploaded: 'fixture.json',
+      size: 12,
+      selection_method: 'cdp',
+    });
+    vi.spyOn(pm, '_uploadViaFrameJs').mockResolvedValue(null);
+
+    const result = await pm._executeActionInner('upload', 'e:file-input', { file: file() }, tid);
+
+    expect(result).toMatchObject({
+      success: true,
+      uploaded: 'fixture.json',
+      file_selected: true,
+      upload_stage: 'input_selected',
+      upload_completion: 'unverified',
+      selection_method: 'cdp',
+      size: 12,
+    });
+    expect(result.upload_bytes).toBeGreaterThan(0);
+  });
+
+  it('frame input selection carries the same receipt semantics', async () => {
+    const tid = pm.newTab('https://upload-receipt-frame.example/');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue(null);
+    vi.spyOn(pm, '_uploadViaFrameJs').mockResolvedValue({
+      success: true,
+      uploaded: 'fixture.json',
+      size: 12,
+      method: 'frame-file-inject',
+      in_frame: true,
+      resolved_by: 'direct',
+    });
+
+    const result = await pm._executeActionInner('upload', 'e:file-input', { file: file() }, tid);
+
+    expect(result).toMatchObject({
+      success: true,
+      uploaded: 'fixture.json',
+      file_selected: true,
+      upload_stage: 'input_selected',
+      upload_completion: 'unverified',
+      selection_method: 'frame-file-inject',
+      in_frame: true,
+      resolved_by: 'direct',
+    });
+  });
+});
+
+
+describe('input action prerequisite click — never type after a failed focus click', () => {
+  it('blocked contenteditable focus click stops before any keyboard dispatch', async () => {
+    const tid = pm.newTab('https://input-click-blocked.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async () => ({}));
+    view.webContents.debugger.sendCommand = send;
+    vi.spyOn(pm, '_canCdp').mockReturnValue(true);
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate').mockResolvedValue({
+      ok: true,
+      focus_took: true,
+      kind: 'ce',
+    });
+    const pointer = vi.fn(async () => ({
+      status: 'blocked',
+      reason: 'hit_test_miss_or_occluded',
+    }));
+    pm._cdpPointerTarget = pointer;
+
+    const result = await pm._inputViaCdp(view, 'e:editor', 'must-not-type', tid, { replace: true });
+
+    expect(pointer).toHaveBeenCalledOnce();
+    expect(pointer).toHaveBeenCalledWith(view, 'click', 'e:editor', tid);
+    expect(result).toMatchObject({
+      success: false,
+      click_outcome: 'blocked',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('partial focus click returns unknown and stops before keyboard dispatch', async () => {
+    const tid = pm.newTab('https://input-click-unknown.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async () => ({}));
+    view.webContents.debugger.sendCommand = send;
+    vi.spyOn(pm, '_canCdp').mockReturnValue(true);
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate').mockResolvedValue({
+      ok: true,
+      focus_took: true,
+      kind: 'ce',
+    });
+    const pointer = vi.fn(async () => ({
+      status: 'partial_or_unknown',
+      reason: 'release_ack_lost',
+    }));
+    pm._cdpPointerTarget = pointer;
+
+    const result = await pm._inputViaCdp(view, 'e:editor', 'must-not-type', tid, { replace: true });
+
+    expect(result).toMatchObject({
+      success: false,
+      click_outcome: 'partial_or_unknown',
+      retry: 'verify_first',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('pointer debugger preflight — no input before CDP is attached', () => {
+  it('reports unavailable_before_dispatch when the debugger is detached', async () => {
+    const tid = pm.newTab('https://pointer-detached.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async () => ({}));
+    view.webContents.debugger.isAttached = vi.fn(() => false);
+    view.webContents.debugger.sendCommand = send;
+    vi.spyOn(pm, '_canCdp').mockReturnValue(false);
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+
+    const result = await pm._cdpPointerTarget(view, 'click', 'ax-target', tid);
+
+    expect(result).toMatchObject({ status: 'unavailable_before_dispatch' });
+    expect(send).not.toHaveBeenCalled();
+    expect(pm._owningFrameFor).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('_canCdp — require an attached debugger, not just its method', () => {
+  it('returns false when isAttached is false or throws, and true only when attached', () => {
+    const tid = pm.newTab('https://cdp-attachment.example/');
+    const view = pm.tabs.get(tid);
+    const isAttached = vi.fn(() => false);
+    view.webContents.debugger.isAttached = isAttached;
+    expect(pm._canCdp(view)).toBe(false);
+    expect(isAttached).toHaveBeenCalledOnce();
+
+    isAttached.mockReturnValue(true);
+    expect(pm._canCdp(view)).toBe(true);
+
+    isAttached.mockImplementation(() => { throw new Error('debugger destroyed'); });
+    expect(pm._canCdp(view)).toBe(false);
+  });
+});
+
+
+describe('upload dispatch uncertainty — never select the same file twice', () => {
+  it('CDP setFileInputFiles acknowledged but readback failed returns unknown', async () => {
+    const tid = pm.newTab('https://upload-uncertain-cdp.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async (method) => {
+      if (method === 'Runtime.evaluate') {
+        if (send.mock.calls.filter((call) => call[0] === 'Runtime.evaluate').length === 1) {
+          return { result: { objectId: 'file-input-object' } };
+        }
+        return { result: { value: null } };
+      }
+      if (method === 'DOM.setFileInputFiles') return {};
+      throw new Error('unexpected CDP method: ' + method);
+    });
+    view.webContents.debugger.isAttached = vi.fn(() => true);
+    view.webContents.debugger.sendCommand = send;
+
+    const result = await pm._uploadViaCdp(view, 'e:file-input', '/tmp/report.csv', tid);
+
+    expect(send).toHaveBeenCalledWith('DOM.setFileInputFiles', {
+      files: ['/tmp/report.csv'],
+      objectId: 'file-input-object',
+    });
+    expect(result).toMatchObject({
+      success: false,
+      selection_outcome: 'unknown',
+      retry: 'verify_first',
+    });
+  });
+
+  it('an uncertain CDP selection is terminal and does not invoke frame injection', async () => {
+    const tid = pm.newTab('https://upload-uncertain-fallback.example/');
+    vi.spyOn(pm, '_ensureAxHandles').mockResolvedValue({});
+    vi.spyOn(pm, '_uploadViaCdp').mockResolvedValue({
+      success: false,
+      selection_outcome: 'unknown',
+      retry: 'verify_first',
+      error: 'CDP file selection acknowledgement received but input.files readback failed',
+    });
+    const frame = vi.spyOn(pm, '_uploadViaFrameJs').mockResolvedValue({
+      success: true,
+      uploaded: 'report.csv',
+      size: 32,
+    });
+
+    const result = await pm._executeActionInner(
+      'upload',
+      'e:file-input',
+      { file: process.cwd() + '/package.json' },
+      tid
+    );
+
+    expect(frame).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      success: false,
+      selection_outcome: 'unknown',
+      retry: 'verify_first',
+      upload_completion: 'unverified',
+    });
+  });
+});
+
+
+describe('frame upload dispatch uncertainty — no second injection after lost acknowledgement', () => {
+  it('frame evaluation failure after injection begins is returned as unknown', async () => {
+    const tid = pm.newTab('https://upload-uncertain-frame.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = { framesInSubtree: [] };
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce(true)
+      .mockRejectedValueOnce(new Error('execution context destroyed after script dispatch'));
+
+    const result = await pm._uploadViaFrameJs(
+      view,
+      'e:file-input',
+      process.cwd() + '/package.json',
+      tid
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      selection_outcome: 'unknown',
+      upload_stage: 'selection_unknown',
+      upload_completion: 'unverified',
+      retry: 'verify_first',
+    });
+  });
+});
+
+
+describe('upload acknowledgements — empty or lost receipts are unknown', () => {
+  it('CDP setFileInputFiles rejection is not treated as a safe fallback signal', async () => {
+    const tid = pm.newTab('https://upload-set-command-error.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async (method) => {
+      if (method === 'Runtime.evaluate') return { result: { objectId: 'file-input-object' } };
+      if (method === 'DOM.setFileInputFiles') throw new Error('connection closed after dispatch');
+      throw new Error('unexpected CDP method: ' + method);
+    });
+    view.webContents.debugger.isAttached = vi.fn(() => true);
+    view.webContents.debugger.sendCommand = send;
+
+    const result = await pm._uploadViaCdp(
+      view,
+      'e:file-input',
+      process.cwd() + '/package.json',
+      tid
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      selection_outcome: 'unknown',
+      upload_stage: 'selection_unknown',
+      upload_completion: 'unverified',
+      retry: 'verify_first',
+    });
+  });
+
+  it('frame injection with no returned receipt is unknown, not a confirmed no-op', async () => {
+    const tid = pm.newTab('https://upload-empty-frame-receipt.example/');
+    const view = pm.tabs.get(tid);
+    view.webContents.mainFrame = { framesInSubtree: [] };
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(null);
+
+    const result = await pm._uploadViaFrameJs(
+      view,
+      'e:file-input',
+      process.cwd() + '/package.json',
+      tid
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      selection_outcome: 'unknown',
+      upload_stage: 'selection_unknown',
+      upload_completion: 'unverified',
+      retry: 'verify_first',
+    });
+  });
+});
+
+
+describe('click dispatch — revalidate target after pointer hover', () => {
+  it('does not press when mouseMoved causes the target to become covered', async () => {
+    const tid = pm.newTab('https://hover-cover-click.example/');
+    const view = pm.tabs.get(tid);
+    const events = [];
+    view.webContents.debugger.isAttached = vi.fn(() => true);
+    view.webContents.debugger.sendCommand = vi.fn(async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent') events.push(params.type);
+      return {};
+    });
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 60, y: 80 })
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+
+    const result = await pm._cdpPointerTarget(view, 'click', 'e:hover-target', tid);
+
+    expect(events).toEqual(['mouseMoved']);
+    expect(result).toMatchObject({ status: 'partial_or_unknown' });
+    expect(result.reason).toMatch(/after pointer move|after hover|after mouse move/i);
   });
 });

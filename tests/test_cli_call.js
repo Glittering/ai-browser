@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { startWSServer } from '../src/main/ws_server.js';
+import runtimeIdentity from '../src/shared/runtime_identity.cjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
@@ -190,5 +191,49 @@ describe('ai-browser status', () => {
     expect(r.stdout.startsWith('{')).toBe(true);
     expect(r.stdout).toContain('\n');       // 缩进过
     expect(JSON.parse(r.stdout).running).toBe(true);
+  });
+});
+
+
+describe('CLI runtime identity', () => {
+  it('CLI must reject a mismatched runtime before invoking a business method', async () => {
+    const badPm = makePageManager();
+    let evaluateCalls = 0;
+    badPm.evaluate = async (js) => {
+      evaluateCalls += 1;
+      return String(js);
+    };
+    const actual = runtimeIdentity.getRuntimeIdentity();
+    const wrongRuntime = { ...actual, version: '2.9.5' };
+    const wrongServer = startWSServer(badPm, 0, null, { runtimeIdentity: wrongRuntime });
+    await wrongServer.ready;
+    try {
+      const r = await run(
+        ['call', 'ui.evaluate', '{"js":"1"}', '--port', String(wrongServer.port), '--no-start']
+      );
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/runtime_mismatch/);
+      expect(evaluateCalls).toBe(0);
+    } finally {
+      wrongServer.close();
+    }
+  });
+});
+
+
+describe('CLI ensure runtime identity', () => {
+  it('ensure verifies the listening runtime instead of trusting an open port', async () => {
+    const wrongRuntime = { ...runtimeIdentity.getRuntimeIdentity(), version: '2.9.5' };
+    const wrongServer = startWSServer(makePageManager(), 0, null, { runtimeIdentity: wrongRuntime });
+    await wrongServer.ready;
+    try {
+      const r = await run(['ensure', '--port', String(wrongServer.port)]);
+      expect(r.code).toBe(1);
+      const out = JSON.parse(r.stdout);
+      expect(out.running).toBe(false);
+      expect(out.error).toBe('runtime_mismatch');
+    } finally {
+      wrongServer.close();
+    }
   });
 });

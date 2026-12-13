@@ -207,3 +207,29 @@ describe('HP — 命中探测穿透 shadow', () => {
     expect(got).not.toBe(deepest);
   });
 });
+
+
+describe('hitTestElementExpr — supplied target expression', () => {
+  it('uses the same shadow-aware hit semantics for a resolved link element', () => {
+    const host = document.createElement('div');
+    host.id = 'url-target-host';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const target = document.createElement('a');
+    target.id = 'url-target-link';
+    shadow.appendChild(target);
+    const cover = document.createElement('div');
+    cover.id = 'url-target-cover';
+    document.body.append(host, cover);
+    installHit(document, shadow);
+    const targetExpr = 'document.getElementById("url-target-host").shadowRoot.querySelector("#url-target-link")';
+
+    setHit(target);
+    expect(evalExpr(hp.hitTestElementExpr(targetExpr, '80', '100'))).toBe(true);
+    setHit(cover);
+    expect(evalExpr(hp.hitTestElementExpr(targetExpr, '80', '160'))).toBe(false);
+  });
+
+  it('returns false when the supplied target expression resolves to nothing', () => {
+    expect(evalExpr(hp.hitTestElementExpr('null', '80', '100'))).toBe(false);
+  });
+});

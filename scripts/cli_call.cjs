@@ -33,6 +33,7 @@
 
 const WS_PORT_DEFAULT = 9223;
 const TIMEOUT_DEFAULT = 30000;
+const runtimeIdentityUtil = require('../src/shared/runtime_identity.cjs');
 
 function parseArgs(argv) {
   const out = { port: null, timeout: TIMEOUT_DEFAULT, pretty: false, start: true, rest: [] };
@@ -83,41 +84,84 @@ function parsePayload(text) {
 function rpcCall({ port, timeout, method, params }) {
   // require 放在函数里：只有真的要连的时候才需要 ws（--help 之类不该加载它）。
   const WebSocket = require('ws');
+  const runtimeExpectation = runtimeIdentityUtil.makeRuntimeExpectation(runtimeIdentityUtil.getRuntimeIdentity());
   return new Promise((resolve, reject) => {
     let settled = false;
-    const done = (fn, arg) => { if (!settled) { settled = true; try { ws.close(); } catch (_) {} fn(arg); } };
+    let timer = null;
+    const done = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { ws.close(); } catch (_) {}
+      fn(arg);
+    };
     const ws = new WebSocket(`ws://127.0.0.1:${port}`);
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       done(reject, Object.assign(new Error(`no reply from ${method} within ${timeout}ms`), { code: 'timeout' }));
     }, timeout);
 
     ws.on('open', () => {
-      // 自报家门，但**不要**自动工作区：CLI 是人坐在终端前敲的，"不传 tab
-      // 就打当前页"才是他期望的语义。auto_workspace:false 只关掉"自动开一页"，
-      // 分组照旧 —— 它自己 new_tab 出来的页仍然归到 "Terminal" 组里。
-      //
-      // key/scope 必须是**固定值**（2026-11-29 修）：以前这里不带 key，服务端就
-      // 用连接 id 兜底，而 CLI 每条命令都是一个新连接 —— 于是每敲一次
-      // `ai-browser call ...` 就多一个 "Terminal" 组，只要开过页就永久留在标签栏上。
-      // 现在所有 CLI 调用共用一组；capped:false 让批量脚本不受 8 页上限约束。
+      // Establish the CLI identity first. Never send a business method until
+      // the connected browser proves it is the expected build and profile.
+      const hello = {
+        label: 'Terminal',
+        auto_workspace: false,
+        key: 'cli',
+        scope: 'cli',
+        capped: false,
+        runtime_expectation: runtimeExpectation,
+      };
       try {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0', method: 'ui.hello',
-          params: { label: 'Terminal', auto_workspace: false, key: 'cli', scope: 'cli', capped: false },
-        }));
-      } catch (_) { /* 发不出去就退化成匿名连接 */ }
-      ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ui.hello', params: hello }));
+      } catch (e) {
+        done(reject, Object.assign(new Error(e.message), { code: 'connect_failed' }));
+      }
     });
     ws.on('message', (data) => {
       let msg;
-      try { msg = JSON.parse(String(data)); } catch (_) { return; }  // 事件广播不是回包，忽略
-      if (msg.id !== 1) return;
-      clearTimeout(timer);
+      try { msg = JSON.parse(String(data)); } catch (_) { return; }
+      if (msg.id === 1) {
+        if (msg.error) {
+          const why = msg.error.message || 'runtime handshake failed';
+          done(reject, Object.assign(new Error(why + ' (ui.hello)'), {
+            code: 'runtime_handshake_failed',
+            rpc: msg.error,
+          }));
+          return;
+        }
+        const result = msg.result;
+        if (!result || result.ok !== true) {
+          const code = result && result.error ? result.error : 'runtime_handshake_rejected';
+          done(reject, Object.assign(new Error(code), { code, data: result || null }));
+          return;
+        }
+        if (!result.runtime) {
+          done(reject, Object.assign(new Error('runtime_identity_missing'), {
+            code: 'runtime_identity_missing',
+            data: result,
+          }));
+          return;
+        }
+        const mismatches = runtimeIdentityUtil.compareRuntimeIdentity(runtimeExpectation, result.runtime);
+        if (mismatches.length) {
+          done(reject, Object.assign(new Error('runtime_mismatch'), {
+            code: 'runtime_mismatch',
+            data: { mismatches, runtime: result.runtime },
+          }));
+          return;
+        }
+        try {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method, params }));
+        } catch (e) {
+          done(reject, Object.assign(new Error(e.message), { code: 'connect_failed' }));
+        }
+        return;
+      }
+
+      if (msg.id !== 2) return;
       if (msg.error) {
-        // 带上方法名：服务端只会说 "Method not found"，不带名字的话调用方还得自己
-        // 回想刚才打的是哪个（一条命令里可能有变量拼出来的方法名）。
         const why = msg.error.message || 'rpc error';
-        done(reject, Object.assign(new Error(`${why} (${method})`), { code: 'rpc_error', rpc: msg.error }));
+        done(reject, Object.assign(new Error(why + ' (' + method + ')'), { code: 'rpc_error', rpc: msg.error }));
       } else {
         done(resolve, msg.result);
       }
@@ -193,7 +237,21 @@ async function runEnsure(argv) {
       port: opt.port,
       log: (m) => process.stderr.write(m + '\n'),
     });
-    printResult({ ...info, port: info.port ?? opt.port }, opt.pretty);
+    // A listening TCP port is only transport availability. Confirm the exact
+    // AI Browser build/profile before reporting ensure success.
+    const serverInfo = await rpcCall({
+      port: opt.port,
+      timeout: Math.min(opt.timeout, 5000),
+      method: 'ui.server_info',
+      params: {},
+    });
+    printResult({
+      ...info,
+      port: info.port ?? opt.port,
+      pid: serverInfo && serverInfo.pid,
+      started_at: serverInfo && serverInfo.started_at,
+      runtime: serverInfo && serverInfo.runtime,
+    }, opt.pretty);
     return 0;
   } catch (e) {
     printResult({ running: false, port: opt.port, error: e.message }, opt.pretty);
@@ -213,6 +271,7 @@ async function runStatus(argv) {
       pid: info && info.pid,
       started_at: info && info.started_at,
       platform: info && info.platform,
+      runtime: info && info.runtime,
       tabs: tabs && tabs.tabs ? tabs.tabs.map((t) => ({ id: t.id, active: t.active, title: t.title, url: t.url })) : null,
     };
     printResult(out, opt.pretty);
