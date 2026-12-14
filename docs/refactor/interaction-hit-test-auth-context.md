@@ -149,3 +149,37 @@ The public auth-state response returns `auth_surface` separately from `auth_wall
 No site-specific DSM selectors, field IDs, classes, or special cases. No automatic overlay dismissal, waiting, retries, alternative-coordinate search, or business-action automation. No multipoint sampling or rendering-layer subsystem in this change.
 
 If an acceptance test or live browser observation proves one of these assumptions wrong, record the exact evidence in the findings log and update this document before changing implementation scope. Otherwise this contract is frozen for the implementation.
+
+## 7. Implementation and acceptance record (2026-12-14)
+
+### Landed implementation
+
+- Structured hit evidence is produced by the existing browser-native `elementFromPoint` + open-ShadowRoot descent. No second hit-test engine or CSS stacking reconstruction was introduced.
+- The pointer action gate requires `status === reachable` before it dispatches input. It repeats the same query after `mouseMoved`; a blocker appearing during hover prevents `mousePressed` and `mouseReleased`.
+- Public blocked/partial click receipts carry the bounded `hit_test` result. Existing `effect_state` and post-action verification semantics remain unchanged.
+- Preload now emits `auth_surface` separately from `auth_wall`. Password visibility includes the input's own computed style, ancestor rendering suppression, and viewport intersection. Native/ARIA disabled state is not used as a visibility shortcut.
+- Login classification uses only evidence local to the password field's form. A visible password field with no login context stays `unknown`; it does not veto the existing logged-in heuristic.
+
+### Automated verification
+
+- Full Vitest: **118 files passed, 2158 tests passed**.
+- Isolated Electron E2E: window-open **30/30**, lifecycle **9/9**, API contract **10/10**, trusted mouse/drag/wheel/keyboard interaction **31/31**.
+- `node --check` on changed runtime files and `git diff --check`: passed.
+- `npm pack --dry-run`: 131 package entries; all changed runtime source files are included. This repository intentionally excludes architecture docs from its npm `files` allowlist; the document is versioned in Git.
+
+### Live Synology DSM verification
+
+- Runtime: AI Browser 3.0.0 source build `007f4549245a4028921d49b769d449766dccebaa4cfe75c3b55ab4b64693ebb3`.
+- Shared-folder list: 13 options; all returned verified AX bounds. `docker` was selected at the end.
+- While the `docker` edit dialog was open, the page contained `enc_passwd`, `enc_passwd2`, and `keymanager_passphrase`. The first two had positive-sized boxes but were `visibility:hidden` and far outside the viewport; all were disabled/ARIA-disabled. The new context returned `auth_surface=none`, `auth_wall=null`, and retained the existing `auth_cookie` logged-in heuristic.
+- A click attempt on the `权限` tab was blocked before input. The public receipt identified the actual hit/blocker as `DIV.ext-el-mask.sds-window-mask`, recorded point `(394,123)`, `status=occluded`, and `effect_state=none`.
+- The same overlay temporarily blocked the Cancel button. No bypass was attempted. After the overlay naturally disappeared, a normal Cancel followed by `不要保存` closed the dialog. Final state: no dialogs, 13 folders, `docker` selected, auth heuristic still logged in. No settings were saved and no files were deleted.
+
+### Separate observation — not part of this change
+
+`ui.list_tabs` continued to label the DSM tab `blank-with-text` even though the contemporaneous CDP screenshot clearly showed the Control Panel window, sidebar, shared-folder rows, and selected `docker` row. The screenshot was 1280×694 CSS pixels (PNG source, DPR 2). The frame was predominantly white (about 72% near-white pixels), which appears to confuse the current blank-page heuristic. The DOM/AX tree and real interactions remained available. This is a separate visual-diagnostic issue; no blank-page detector or compositor code was changed in this work.
+
+### Final repository state
+
+- Implementation commit: `e9b5ef5 feat: expose hit blockers and auth surface context`.
+- Fast-forward merged to local `main`; not pushed.
