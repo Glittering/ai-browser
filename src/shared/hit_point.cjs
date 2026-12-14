@@ -69,6 +69,33 @@ function hitTestExpr(idJs, xJs, yJs) {
   return hitTestElementExpr(findRefExpr(idJs), xJs, yJs);
 }
 
+// Structured explanation of the same browser-native hit test. This does not
+// reconstruct CSS stacking or compositor layers: it reports the actual node
+// that Chromium's elementFromPoint/ShadowRoot.elementFromPoint selected.
+function hitTestResultExpr(targetExpr, xJs, yJs) {
+  return '(function(x,y){' +
+    'var point={x:x,y:y};' +
+    'var target=' + targetExpr + ';' +
+    'var info=function(n){if(!n)return null;' +
+      'var ai=null,c=n,g=0;' +
+      'while(c&&g++<128){try{var v=c.getAttribute&&c.getAttribute("data-ai-id");if(v){ai=String(v).slice(0,100);break;}}catch(e){}' +
+        'c=c.parentNode||c.host||null;}' +
+      'var attr=function(k,max){try{var v=n.getAttribute&&n.getAttribute(k);return v?String(v).slice(0,max):null;}catch(e){return null;}};' +
+      'var cls="";try{cls=n.className; if(cls&&typeof cls==="object"&&typeof cls.baseVal==="string")cls=cls.baseVal;}catch(e){cls="";}' +
+      'return {data_ai_id:ai,tag:String(n.tagName||"").slice(0,24),dom_id:attr("id",100),' +
+        'role:attr("role",64),aria_label:attr("aria-label",120),title:attr("title",120),' +
+        'class_name:String(cls||"").slice(0,120)};' +
+    '};' +
+    'if(!target)return {status:"target_missing",point:point,target:null,hit:null};' +
+    'if(!Number.isFinite(x)||!Number.isFinite(y))return {status:"unknown",point:point,target:info(target),hit:null};' +
+    'var hit=' + deepHitExpr('x', 'y') + ';' +
+    'if(!hit)return {status:"unknown",point:point,target:info(target),hit:null};' +
+    'var reachable=' + shadowAncestorOfExpr('target', 'hit') + ';' +
+    'var hitInfo=info(hit);' +
+    'return {status:reachable?"reachable":"occluded",point:point,target:info(target),hit:hitInfo,blocker:reachable?null:hitInfo};' +
+  '})(Number(' + xJs + '),Number(' + yJs + '))';
+}
+
 // "这个点上实际是哪个元素" —— 用于回执/错抓检测。
 // 返回 {el:"TAG cls", id:最近一个带 data-ai-id 的含 shadow 祖先的 id} 或 null。
 // 原来用 e.closest('[data-ai-id]')，同样跨不过 shadow：影子内部的元素 closest
@@ -81,4 +108,4 @@ function hitInfoExpr(xJs, yJs) {
     'return {el:(e.tagName||"")+" "+(typeof e.className==="string"?e.className:"").slice(0,60),id:id};})()';
 }
 
-module.exports = { deepHitExpr, hitTestExpr, hitTestElementExpr, hitInfoExpr, shadowAncestorOfExpr, MAX_DEPTH };
+module.exports = { deepHitExpr, hitTestExpr, hitTestElementExpr, hitTestResultExpr, hitInfoExpr, shadowAncestorOfExpr, MAX_DEPTH };

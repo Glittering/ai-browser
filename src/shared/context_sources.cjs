@@ -13,10 +13,10 @@
 // getTreeViaAx）。本模块不依赖 Electron / PageManager / env / fs，纯函数，
 // 每次返回**全新**对象与全新数组 —— 调用方改自己的结果不会污染常量或别的结果。
 
-const DOM_CONTEXT_FIELDS = ['title', 'url', 'auth_wall', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames'];
+const DOM_CONTEXT_FIELDS = ['title', 'url', 'auth_wall', 'auth_surface', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames'];
 const DOM_STATS_FIELDS = ['inputs', 'buttons', 'links', 'links_without_href', 'iframes', 'text_chars', 'same_origin_chars', 'shadow_chars', 'canvases'];
 const AX_CONTEXT_FIELDS = ['modals', 'session', 'stats'];
-const MERGE_FILL_KEYS = ['auth_wall', 'validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames'];
+const MERGE_FILL_KEYS = ['auth_wall', 'auth_surface', 'validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames'];
 
 const COMPLETE = 'complete';
 const NOT_REQUESTED = 'not_requested';

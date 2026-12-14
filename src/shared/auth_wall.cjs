@@ -14,12 +14,12 @@
 //
 // 所以这里做三件事：
 //   1. cookie 判定按**名字**匹配，并显式排除 csrf/xsrf 类（它们恰恰在未登录时也存在）；
-//   2. 提供显式的 auth_wall 信号 —— URL 命中登录域 / 页面上有密码输入框。它必须是
-//      一眼可见的前置信号，而不是埋在 context 里的某个小字段；
+//   2. 将认证界面 auth_surface 与工作流阻断 auth_wall 分离；密码框只有结合表单上下文
+//      才能升级为登录墙，单独存在时不改变登录态结论；
 //   3. logged_in 收紧：去掉"正文超过 1000 字就算登录"这种没有信息量的兜底
 //      （CSDN 登录页正文远超 1000 字，而误判方向是"说有登录"——代价最高的方向）。
 //
-// 诚实边界：这些都是启发式，权威信号只有 auth_wall.detected（URL / 密码框是硬事实）。
+// 诚实边界：这些都是启发式；URL、明确过期文案和带登录意图的凭据表单是墙证据。
 // logged_in 的语义是"看着像登录态"，宁紧勿松 —— 误报未登录只会让调用方多验一次，
 // 误报已登录会让它带着错误假设走完整条流程。
 
@@ -51,6 +51,8 @@ const AUTH_COOKIE_NAME_RE =
  */
 const CSRF_COOKIE_NAME_RE = /csrf|xsrf|_stm|stm_/i;
 
+const LOGIN_INTENT_RE = /\b(?:log[ -]?in|sign[ -]?in|authenticate|reauthenticate)\b|登录|登入|登陆|重新登录|重新认证/i;
+
 /**
  * 这个 cookie 名能不能作为"已登录"的证据。
  * @param {string} name cookie 名（不含值）
@@ -80,21 +82,94 @@ function parseCookieNames(cookieString) {
 }
 
 /**
+ * Whether a password input is actually rendered in the current viewport.
+ * `styles` is ordered from the input itself through its ancestors. Native or
+ * script-driven disabled/readonly flags deliberately do not affect visibility.
+ */
+function isVisibleInViewport(input) {
+  if (!input || !input.rect || !input.viewport) return false;
+  const r = input.rect;
+  const v = input.viewport;
+  const left = Number(r.left !== undefined ? r.left : r.x);
+  const top = Number(r.top !== undefined ? r.top : r.y);
+  const width = Number(r.width);
+  const height = Number(r.height);
+  const right = Number(r.right !== undefined ? r.right : left + width);
+  const bottom = Number(r.bottom !== undefined ? r.bottom : top + height);
+  const viewportWidth = Number(v.width);
+  const viewportHeight = Number(v.height);
+  if (![left, top, right, bottom, width, height, viewportWidth, viewportHeight].every(Number.isFinite)) return false;
+  if (!(width > 0 && height > 0 && viewportWidth > 0 && viewportHeight > 0)) return false;
+  if (!(right > 0 && bottom > 0 && left < viewportWidth && top < viewportHeight)) return false;
+
+  const styles = Array.isArray(input.styles) ? input.styles : [];
+  for (const style of styles) {
+    if (!style) continue;
+    const display = String(style.display || '').toLowerCase();
+    const visibility = String(style.visibility || '').toLowerCase();
+    const contentVisibility = String(style.contentVisibility || style.content_visibility || '').toLowerCase();
+    const opacity = Number.parseFloat(style.opacity);
+    if (style.hidden === true || display === 'none' || visibility === 'hidden' || visibility === 'collapse' || contentVisibility === 'hidden') return false;
+    if (Number.isFinite(opacity) && opacity <= 0) return false;
+  }
+  return true;
+}
+
+/**
+ * A visible password input creates a credential surface, not automatically an
+ * authentication wall. Login classification requires evidence local to the
+ * same form: login route/action, login-labelled action control, or an identity
+ * field paired with a submit/action control.
+ */
+function detectAuthSurface(input) {
+  const fields = input && Array.isArray(input.passwordFields) ? input.passwordFields.filter(Boolean) : [];
+  if (!fields.length) return { present: false, kind: 'none', evidence: [] };
+
+  const evidence = ['visible_password_field'];
+  let login = false;
+  for (const field of fields) {
+    const action = String(field.formAction || '');
+    if (action) {
+      try {
+        const u = new URL(action, 'http://relative.invalid');
+        if (AUTH_HOST_RE.test(u.hostname) || LOGIN_PATH_RE.test(u.pathname)) {
+          login = true;
+          evidence.push('login_form_action');
+        }
+      } catch (_) {}
+    }
+
+    const labels = Array.isArray(field.submitLabels) ? field.submitLabels : [];
+    if (labels.some((label) => LOGIN_INTENT_RE.test(String(label || '')))) {
+      login = true;
+      evidence.push('login_action_label');
+    }
+
+    if (field.hasIdentityField === true && field.hasSubmitControl === true) {
+      login = true;
+      evidence.push('identity_and_submit');
+    }
+  }
+
+  return { present: true, kind: login ? 'login' : 'unknown', evidence: Array.from(new Set(evidence)) };
+}
+
+/**
  * 登录墙探测。命中任一硬事实即 detected：
  *   - URL 的 host 命中登录/鉴权服务域名（passport.csdn.net、sso.example.com…）
  *   - URL 的 path 命中登录墙路径段（/login、/signin、/passport、/oauth/authorize…）
- *   - 页面上存在可见的密码输入框
+ *   - 页面上存在具备登录上下文的凭据表单（密码框本身不是硬证据）
  *
  * 纯文本"登录"字样**不**作为独立触发条件：大量正常页面都含这两个字。
  * 但明确的"登录已失效 / 会话已过期 / session expired"属于强信号，
  * 用于覆盖服务端已失效、但浏览器仍保留旧鉴权 cookie 的情况。
  *
- * @param {{url?: string, hasPasswordInput?: boolean, bodyText?: string}} input
+ * @param {{url?: string, authSurface?: object, bodyText?: string}} input
  * @returns {{detected: boolean, reason: string|null, matched: string|null}}
  */
 function detectAuthWall(input) {
   const url = String((input && input.url) || '');
-  const hasPasswordInput = !!(input && input.hasPasswordInput);
+  const authSurface = input && input.authSurface;
   const bodyText = String((input && input.bodyText) || '').slice(0, 20000);
 
   let host = '';
@@ -124,8 +199,8 @@ function detectAuthWall(input) {
   if (expiredMatch) {
     return { detected: true, reason: 'session_expired_text', matched: expiredMatch[0].slice(0, 80) };
   }
-  if (hasPasswordInput) {
-    return { detected: true, reason: 'password_field', matched: null };
+  if (authSurface && authSurface.present === true && authSurface.kind === 'login') {
+    return { detected: true, reason: 'login_surface', matched: null };
   }
   return { detected: false, reason: null, matched: null };
 }
@@ -138,7 +213,7 @@ function detectAuthWall(input) {
  *   - cookie 按名字判，csrf 类显式排除；
  *   - auth_wall.detected 是硬否决项：已经在登录墙上，不可能同时是登录态。
  *
- * @param {{url?: string, hasPasswordInput?: boolean, bodyText?: string, hasAvatar?: boolean,
+ * @param {{url?: string, authSurface?: object, bodyText?: string, hasAvatar?: boolean,
  *          cookieString?: string, cookieNames?: string[]}} input
  * @returns {{logged_in: boolean, evidence: string[]}}
  */
@@ -146,7 +221,7 @@ function looksLoggedIn(input) {
   const url = String((input && input.url) || '');
   const wall = detectAuthWall({
     url,
-    hasPasswordInput: input && input.hasPasswordInput,
+    authSurface: input && input.authSurface,
     bodyText: input && input.bodyText,
   });
   const evidence = [];
@@ -169,5 +244,7 @@ module.exports = {
   isAuthCookieName,
   parseCookieNames,
   detectAuthWall,
+  isVisibleInViewport,
+  detectAuthSurface,
   looksLoggedIn,
 };

@@ -19,10 +19,10 @@ const AX_CTX_EMPTY = { status: 'not_requested', reason_code: null, fields: [], s
 
 describe('context_sources — 字段集常量（冻结顺序）', () => {
   it('CS-CONST-1: 四个列表就是冻结的公开顺序', () => {
-    expect(DOM_CONTEXT_FIELDS).toEqual(['title', 'url', 'auth_wall', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames']);
+    expect(DOM_CONTEXT_FIELDS).toEqual(['title', 'url', 'auth_wall', 'auth_surface', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames']);
     expect(DOM_STATS_FIELDS).toEqual(['inputs', 'buttons', 'links', 'links_without_href', 'iframes', 'text_chars', 'same_origin_chars', 'shadow_chars', 'canvases']);
     expect(AX_CONTEXT_FIELDS).toEqual(['modals', 'session', 'stats']);
-    expect(MERGE_FILL_KEYS).toEqual(['auth_wall', 'validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames']);
+    expect(MERGE_FILL_KEYS).toEqual(['auth_wall', 'auth_surface', 'validation_errors', 'field_errors', 'required_hints', 'errors', 'hints', 'forms', 'cross_process_frames']);
   });
 });
 

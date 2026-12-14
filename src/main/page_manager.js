@@ -129,7 +129,7 @@ import hitPointUtil from '../shared/hit_point.cjs';
 const { expandValueFetchTree } = valueContract;
 const deepActiveExpr = deepActiveUtil.deepActiveExpr;
 const keyDispatchPlan = keyDispatchUtil.keyDispatchPlan;
-const { hitTestElementExpr, hitInfoExpr, deepHitExpr } = hitPointUtil;
+const { hitTestResultExpr, hitInfoExpr, deepHitExpr } = hitPointUtil;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2409,16 +2409,20 @@ class PageManager {
       tab: tid,
       url: ctx.url || null,
       auth_wall: wall,
+      auth_surface: ctx.auth_surface || null,
       // 兼容旧形状：session.logged_in 仍从 context 取，但语义已收紧（见
-      // shared/auth_wall.cjs）。auth_wall.detected 是硬事实，优先级高于它。
+      // shared/auth_wall.cjs）。确认的 auth_wall 是硬否决；credential surface
+      // 单独暴露，不会因存在密码框就推翻 cookie/avatar 启发式。
       logged_in: ctx.session ? !!ctx.session.logged_in : null,
       evidence: (ctx.session && ctx.session.evidence) || [],
       // 一句话结论，方便直接读：调用方不必自己组合字段。
       verdict: wall && wall.detected
         ? 'AUTH_WALL — this tab is on a login page, not the site you meant to operate'
-        : (ctx.session && ctx.session.logged_in
-          ? 'looks-logged-in (heuristic)'
-          : 'not-logged-in (heuristic) — verify before continuing'),
+        : (ctx.auth_surface && ctx.auth_surface.present && ctx.auth_surface.kind === 'unknown'
+          ? 'CREDENTIAL_SURFACE — password input is visible, but login context is not confirmed'
+          : (ctx.session && ctx.session.logged_in
+            ? 'looks-logged-in (heuristic)'
+            : 'not-logged-in (heuristic) — verify before continuing')),
     };
   }
 
@@ -4126,6 +4130,7 @@ class PageManager {
           clicked_via: 'none',
           click_outcome: 'blocked',
           error: 'click_blocked: pointer hit test did not reach the requested target (' + reason + ')',
+          ...(dispatch.hit_test ? { hit_test: dispatch.hit_test } : {}),
         };
       }
       if (status === 'target_missing') {
@@ -4134,6 +4139,7 @@ class PageManager {
           clicked_via: 'none',
           click_outcome: 'target_missing',
           error: 'target_not_found: ' + reason,
+          ...(dispatch.hit_test ? { hit_test: dispatch.hit_test } : {}),
         };
       }
       if (status === 'partial_or_unknown') {
@@ -4143,6 +4149,7 @@ class PageManager {
           click_outcome: 'partial_or_unknown',
           retry: 'verify_first',
           error: 'click_dispatch_unknown: input dispatch may have partially applied (' + reason + ')',
+          ...(dispatch.hit_test ? { hit_test: dispatch.hit_test } : {}),
         };
       }
       return {
@@ -4843,8 +4850,8 @@ class PageManager {
     const unavailable = (reason) => isClick
       ? { status: 'unavailable_before_dispatch', reason }
       : null;
-    const partial = (reason) => isClick
-      ? { status: 'partial_or_unknown', reason }
+    const partial = (reason, hitTest = null) => isClick
+      ? { status: 'partial_or_unknown', reason, ...(hitTest ? { hit_test: hitTest } : {}) }
       : null;
     const tid = tabId !== undefined ? tabId : this.activeTab;
 
@@ -4916,19 +4923,28 @@ class PageManager {
       this._focusWindow(view);
     } catch (e) {}
 
-    let hitJs = null;
+    let hitProbeJs = null;
     if (isClick) {
-      let hit;
+      let hitTest;
       try {
-        hitJs = hitTestElementExpr(resolveTarget, String(center.x), String(center.y));
-        hit = inFrame
-          ? await owning.executeJavaScript(hitJs)
-          : await this.evaluate(hitJs, tid);
+        hitProbeJs = hitTestResultExpr(resolveTarget, String(center.x), String(center.y));
+        hitTest = inFrame
+          ? await owning.executeJavaScript(hitProbeJs)
+          : await this.evaluate(hitProbeJs, tid);
       } catch (e) {
         return unavailable('pre-dispatch hit test failed: ' + String((e && e.message) || e));
       }
       if (!isCurrentView()) return unavailable('view identity changed during hit test');
-      if (!hit) return { status: 'blocked', reason: 'hit_test_miss_or_occluded' };
+      if (!hitTest || hitTest.status !== 'reachable') {
+        if (hitTest && hitTest.status === 'target_missing') {
+          return { status: 'target_missing', reason: 'target disappeared during hit test', hit_test: hitTest };
+        }
+        return {
+          status: 'blocked',
+          reason: hitTest && hitTest.status === 'occluded' ? 'hit_test_miss_or_occluded' : 'hit_test_unknown',
+          hit_test: hitTest || { status: 'unknown', point: center, target: null, hit: null },
+        };
+      }
     }
 
     // The target and coordinate evidence are now bound to the captured view.
@@ -4946,17 +4962,17 @@ class PageManager {
         // mouseMoved can itself run page code (hover menus, overlays, layout
         // changes). Revalidate at the cursor before pressing; otherwise a layer
         // shown by hover could receive the click while the old target was tested.
-        let stillHit;
+        let postMoveHit;
         try {
-          stillHit = inFrame
-            ? await owning.executeJavaScript(hitJs)
-            : await this.evaluate(hitJs, tid);
+          postMoveHit = inFrame
+            ? await owning.executeJavaScript(hitProbeJs)
+            : await this.evaluate(hitProbeJs, tid);
         } catch (e) {
-          return partial('post-move hit test failed: ' + String((e && e.message) || e));
+          return partial('post-move hit test failed: ' + String((e && e.message) || e), { status: 'unknown', point: center, target: null, hit: null });
         }
-        if (!isCurrentView()) return partial('view identity changed during post-move hit test');
-        if (!stillHit) {
-          return partial('target no longer owns the pointer after pointer move; mousePressed was not sent');
+        if (!isCurrentView()) return partial('view identity changed during post-move hit test', postMoveHit || { status: 'unknown', point: center, target: null, hit: null });
+        if (!postMoveHit || postMoveHit.status !== 'reachable') {
+          return partial('target no longer owns the pointer after pointer move; mousePressed was not sent', postMoveHit || { status: 'unknown', point: center, target: null, hit: null });
         }
 
         await send('Input.dispatchMouseEvent', {
@@ -5820,6 +5836,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
           method: 'cdp-input-focus-click',
           click_outcome: clickOutcome,
           ...(clickOutcome === 'partial_or_unknown' ? { retry: 'verify_first' } : {}),
+          ...(focusOutcome && focusOutcome.hit_test ? { hit_test: focusOutcome.hit_test } : {}),
         };
       }
       await new Promise((r) => setTimeout(r, 150)); // 等编辑器切进编辑态

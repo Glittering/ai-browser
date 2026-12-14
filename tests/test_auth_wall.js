@@ -12,6 +12,8 @@ import {
   parseCookieNames,
   detectAuthWall,
   looksLoggedIn,
+  isVisibleInViewport,
+  detectAuthSurface,
 } from '../src/shared/auth_wall.cjs';
 
 // CSDN 未登录态下 document.cookie 的真实内容（2026-10-17 抓取）。
@@ -129,10 +131,14 @@ describe('detectAuthWall — URL 判定', () => {
     }
   });
 
-  it('密码输入框是独立硬事实', () => {
-    const r = detectAuthWall({ url: 'https://example.com/weird/entry', hasPasswordInput: true });
-    expect(r.detected).toBe(true);
-    expect(r.reason).toBe('password_field');
+  it('密码框本身不是认证墙；有登录上下文才升级为 hard wall', () => {
+    const surface = detectAuthSurface({ passwordFields: [{ formAction: '', formText: '', hasIdentityField: false, hasSubmitControl: false, submitLabels: [] }] });
+    expect(surface).toMatchObject({ present: true, kind: 'unknown' });
+    expect(detectAuthWall({ url: 'https://example.com/weird/entry', authSurface: surface }).detected).toBe(false);
+
+    const loginSurface = detectAuthSurface({ passwordFields: [{ formAction: '', formText: '登录', hasIdentityField: false, hasSubmitControl: true, submitLabels: ['登录'] }] });
+    expect(loginSurface).toMatchObject({ present: true, kind: 'login' });
+    expect(detectAuthWall({ url: 'https://example.com/weird/entry', authSurface: loginSurface })).toMatchObject({ detected: true, reason: 'login_surface' });
   });
 
   it('没有 URL 也不炸', () => {
@@ -195,23 +201,50 @@ describe('looksLoggedIn — 收紧后的启发式', () => {
   });
 });
 
-// ---- P1-1 验收中抓到的误报：CSDN 文章页有视觉隐藏的登录表单 ----
-// 纯函数层的契约：调用方（extractor）负责只把**可见**密码框报上来。
-// 这里锁死"没有密码框 → 不判登录墙"，防止有人再把探测放宽回去。
-describe('password_field 只应由可见密码框触发', () => {
-  it('AW-PWD-1: 无密码框时不判登录墙（已登录工作页的常态）', () => {
-    const r = detectAuthWall({ url: 'https://blog.csdn.net/weixin_39287419/article/details/168241019', hasPasswordInput: false });
-    expect(r.detected).toBe(false);
+describe('credential surface visibility and login-context classification', () => {
+  const viewport = { width: 1280, height: 800 };
+  const rect = { left: 100, top: 100, right: 280, bottom: 128, width: 180, height: 28 };
+  const visibleStyles = [{ display: 'inline-block', visibility: 'visible', opacity: '1', contentVisibility: 'visible', hidden: false }];
+
+  it('AW-VIS-1: current-viewport geometry and the input own style define visual presence', () => {
+    expect(isVisibleInViewport({ rect, viewport, styles: visibleStyles })).toBe(true);
+    expect(isVisibleInViewport({ rect, viewport, styles: [{ ...visibleStyles[0], visibility: 'hidden' }] })).toBe(false);
+    expect(isVisibleInViewport({ rect: { ...rect, left: -9597, right: -9417 }, viewport, styles: visibleStyles })).toBe(false);
   });
 
-  it('AW-PWD-2: 有可见密码框才判（调用方已过滤隐藏表单）', () => {
-    const r = detectAuthWall({ url: 'https://example.com/some/page', hasPasswordInput: true });
-    expect(r.detected).toBe(true);
-    expect(r.reason).toBe('password_field');
+  it('AW-VIS-2: ancestor rendering suppression hides the field; disabled flags do not define visibility', () => {
+    expect(isVisibleInViewport({ rect, viewport, styles: [visibleStyles[0], { display: 'none', visibility: 'visible', opacity: '1' }] })).toBe(false);
+    expect(isVisibleInViewport({ rect, viewport, styles: [{ ...visibleStyles[0], disabled: true, ariaDisabled: true, readOnly: true }] })).toBe(true);
+  });
+
+  it('AW-SURFACE-1: no visible password fields means no credential surface', () => {
+    expect(detectAuthSurface({ passwordFields: [] })).toEqual({ present: false, kind: 'none', evidence: [] });
+  });
+
+  it('AW-SURFACE-2: password-only surface stays unknown, not a login wall', () => {
+    const surface = detectAuthSurface({ passwordFields: [{ formAction: '', formText: '', hasIdentityField: false, hasSubmitControl: false, submitLabels: [] }] });
+    expect(surface).toMatchObject({ present: true, kind: 'unknown' });
+  });
+
+  it('AW-SURFACE-3: explicit login submit text establishes login intent', () => {
+    expect(detectAuthSurface({ passwordFields: [{ formAction: '', formText: '', hasIdentityField: false, hasSubmitControl: true, submitLabels: ['Sign in'] }] })).toMatchObject({ present: true, kind: 'login' });
+  });
+
+  it('AW-SURFACE-4: identity + submit in the same form establishes login; JS/native disabled flags do not hide context', () => {
+    expect(detectAuthSurface({ passwordFields: [{ disabled: true, ariaDisabled: true, formAction: '', formText: '', hasIdentityField: true, hasSubmitControl: true, submitLabels: ['Continue'] }] })).toMatchObject({ present: true, kind: 'login' });
+  });
+
+  it('AW-SURFACE-5: visible configuration password with no login context stays unknown', () => {
+    expect(detectAuthSurface({ passwordFields: [{ formAction: '', formText: '编辑加密设置', hasIdentityField: false, hasSubmitControl: false, submitLabels: [] }] })).toMatchObject({ present: true, kind: 'unknown' });
+  });
+
+  it('AW-SURFACE-6: unknown credential surface does not veto an existing cookie heuristic', () => {
+    const surface = detectAuthSurface({ passwordFields: [{ formAction: '', formText: '', hasIdentityField: false, hasSubmitControl: false, submitLabels: [] }] });
+    expect(looksLoggedIn({ url: 'https://nas.local/', cookieString: 'session=active', authSurface: surface })).toMatchObject({ logged_in: true, evidence: ['auth_cookie'] });
   });
 
   it('AW-PWD-3: URL 命中登录域时无需密码框也判（优先级高于一切）', () => {
-    const r = detectAuthWall({ url: 'https://passport.csdn.net/login', hasPasswordInput: false });
+    const r = detectAuthWall({ url: 'https://passport.csdn.net/login' });
     expect(r.detected).toBe(true);
     expect(r.reason).toBe('auth_host');
   });

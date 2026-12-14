@@ -243,3 +243,41 @@ describe('context.modals[].fields[] — 与 forms[].fields[] 同构', () => {
     }
   });
 });
+
+describe('authentication surface — visual presence and local form context', () => {
+  it('CTX-AUTH-1: hidden/offscreen DSM encryption passwords do not become a credential surface', () => {
+    document.body.innerHTML =
+      '<form id="encryption-settings">' +
+      '<input type="password" id="enc_passwd" name="enc_passwd" disabled aria-disabled="true" style="visibility:hidden;position:absolute;left:-9600px">' +
+      '<input type="password" id="enc_passwd2" name="enc_passwd2" disabled aria-disabled="true" style="visibility:hidden;position:absolute;left:-9600px">' +
+      '<input type="checkbox" name="encryption" aria-label="加密此共享文件夹">' +
+      '</form>';
+    renderAll();
+    for (const id of ['enc_passwd', 'enc_passwd2']) {
+      const el = document.getElementById(id);
+      el.getBoundingClientRect = () => ({ left: -9597, top: -9866, right: -9417, bottom: -9838, x: -9597, y: -9866, width: 180, height: 28 });
+    }
+
+    const ctx = ns.extractPageContext();
+
+    expect(ctx.auth_surface).toEqual({ present: false, kind: 'none', evidence: [] });
+    expect(ctx.auth_wall).toBeNull();
+  });
+
+  it('CTX-AUTH-2: visible password-only settings surface is unknown, not a login wall', () => {
+    const ctx = page('<form><input type="password" name="encryption_key"></form>');
+    expect(ctx.auth_surface).toMatchObject({ present: true, kind: 'unknown' });
+    expect(ctx.auth_wall).toBeNull();
+  });
+
+  it('CTX-AUTH-3: visible identity + password + submit establishes login intent, even when JS disables controls', () => {
+    const ctx = page(
+      '<form action="/session/start">' +
+      '<input type="text" name="username" autocomplete="username" disabled aria-disabled="true">' +
+      '<input type="password" name="password" disabled aria-disabled="true">' +
+      '<button type="submit" aria-disabled="true">Continue</button>' +
+      '</form>');
+    expect(ctx.auth_surface).toMatchObject({ present: true, kind: 'login' });
+    expect(ctx.auth_wall).toMatchObject({ detected: true, reason: 'login_surface' });
+  });
+});

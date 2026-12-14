@@ -956,7 +956,7 @@ describe('跨进程 iframe 的可信点击', () => {
     const frame = {
       executeJavaScript: vi.fn(async (expression) => {
         if (expression.includes('getBoundingClientRect')) return { x: 30, y: 40 };
-        if (expression.includes('elementFromPoint')) return true;
+        if (expression.includes('elementFromPoint')) return { status: 'reachable', point: { x: 30, y: 40 } };
         return null;
       }),
     };
@@ -3207,7 +3207,7 @@ describe('ER-007 — frame read outcomes / shared budget / frame_hints', () => {
 //   E. authState 失败对象精确形状；MCP 透传（test_mcp_forwarding.js）。
 // ============================================================================
 describe('ER-008 — context provenance / 失败 / 覆盖率', () => {
-  const DOM_FIELDS = ['title', 'url', 'auth_wall', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames'];
+  const DOM_FIELDS = ['title', 'url', 'auth_wall', 'auth_surface', 'forms', 'modals', 'errors', 'field_errors', 'validation_errors', 'hints', 'required_hints', 'session', 'cross_process_frames'];
   const DOM_STATS = ['inputs', 'buttons', 'links', 'links_without_href', 'iframes', 'text_chars', 'same_origin_chars', 'shadow_chars', 'canvases'];
   const HINT_TREE = 'Tree observation is unavailable; page coverage cannot be measured.';
   const HINT_DOM = 'DOM context observation is unavailable; page coverage cannot be measured.';
@@ -4842,8 +4842,8 @@ describe('ER-010B Phase A：动作分支三态路由（T-ATT + T-PRB + T-UP + T-
     }, false); // 不桩 pointer：快路径必须跑真实受信指针（见 stubBranch 注）
     vi.spyOn(pm, 'evaluate')
       .mockResolvedValueOnce({ x: 10, y: 10 })   // 中心坐标
-      .mockResolvedValueOnce(true)               // 派发前命中探测
-      .mockResolvedValueOnce(true);              // mouseMoved 后目标仍命中
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 10, y: 10 } }) // 派发前命中探测
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 10, y: 10 } }); // mouseMoved 后目标仍命中
     const res = await pm._executeActionInner('click', 'e:1', {}, tid);
     expect(res.success).toBe(true);
     expect(res.clicked_via).toBe('cdp-click');
@@ -5603,7 +5603,7 @@ describe('ER-010B Phase A：纠正轮 C（T-ATT-12/23/31/34/38/39/41/44/45/46/55
     const evalSpy = vi.spyOn(pm, 'evaluate').mockImplementation((expr) => {
       seq.push('eval');
       const s = String(expr);
-      if (s.includes('elementFromPoint')) return Promise.resolve(true);  // 命中探测
+      if (s.includes('elementFromPoint')) return Promise.resolve({ status: 'reachable', point: { x: 10, y: 10 } });  // 命中探测
       return Promise.resolve({ x: 10, y: 10 });                          // 中心定位（含 legacy 解析器）
     });
     vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
@@ -5877,8 +5877,8 @@ describe('click dispatch contract — trusted input only', () => {
     vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
     vi.spyOn(pm, 'evaluate')
       .mockResolvedValueOnce({ x: 20, y: 30 })
-      .mockResolvedValueOnce(true) // pre-move hit test
-      .mockResolvedValueOnce(true); // post-move hit test
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 20, y: 30 } }) // pre-move hit test
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 20, y: 30 } }); // post-move hit test
     const preload = denyPreload(tid);
 
     const result = await pm._executeActionInner('click', 'ax-1', {}, tid);
@@ -5990,17 +5990,70 @@ describe('pointer hit test — blocked target emits no input', () => {
     const send = vi.fn(async () => ({}));
     view.webContents.debugger.sendCommand = send;
     vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    const hitTest = {
+      status: 'occluded',
+      point: { x: 10, y: 20 },
+      target: { data_ai_id: 'ax-target', tag: 'BUTTON' },
+      hit: { tag: 'DIV', class_name: 'modal-mask' },
+      blocker: { tag: 'DIV', class_name: 'modal-mask' },
+    };
     vi.spyOn(pm, 'evaluate')
       .mockResolvedValueOnce({ x: 10, y: 20 })
-      .mockResolvedValueOnce(false);
+      .mockResolvedValueOnce(hitTest);
 
     const result = await pm._cdpPointerTarget(view, 'click', 'ax-target', tid);
 
-    expect(result).toMatchObject({ status: 'blocked' });
+    expect(result).toMatchObject({ status: 'blocked', hit_test: hitTest });
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks after mouseMoved and returns the new blocker without mousePressed', async () => {
+    const tid = pm.newTab('https://hit-after-move.example/');
+    const view = pm.tabs.get(tid);
+    const send = vi.fn(async () => ({}));
+    view.webContents.debugger.sendCommand = send;
+    vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
+    const afterMove = { status: 'occluded', point: { x: 10, y: 20 }, hit: { tag: 'DIV', class_name: 'hover-overlay' }, blocker: { tag: 'DIV', class_name: 'hover-overlay' } };
+    vi.spyOn(pm, 'evaluate')
+      .mockResolvedValueOnce({ x: 10, y: 20 })
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 10, y: 20 } })
+      .mockResolvedValueOnce(afterMove);
+
+    const result = await pm._cdpPointerTarget(view, 'click', 'ax-target', tid);
+
+    expect(result).toMatchObject({ status: 'partial_or_unknown', hit_test: afterMove });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1].type).toBe('mouseMoved');
+    expect(send.mock.calls.some(([, params]) => params.type === 'mousePressed' || params.type === 'mouseReleased')).toBe(false);
   });
 });
 
+
+describe('public click receipt includes hit-test evidence', () => {
+  it('preserves the blocker object returned by the pointer gate', async () => {
+    const tid = pm.newTab('https://hit-public-receipt.example/');
+    const evidence = { status: 'occluded', point: { x: 22, y: 33 }, blocker: { tag: 'DIV', class_name: 'modal-mask' } };
+    vi.spyOn(pm, '_targetAwareGate').mockResolvedValue('fast');
+    vi.spyOn(pm, '_cdpPointerTarget').mockResolvedValue({ status: 'blocked', reason: 'hit_test_miss_or_occluded', hit_test: evidence });
+    const result = await pm._executeActionInner('click', 'e:target', {}, tid);
+    expect(result).toMatchObject({ success: false, click_outcome: 'blocked', hit_test: evidence });
+  });
+});
+
+describe('authState keeps credential-surface evidence separate', () => {
+  it('returns the uncertain surface while preserving the cookie heuristic', async () => {
+    const tid = pm.newTab('https://credential-surface.example/');
+    const surface = { present: true, kind: 'unknown', evidence: ['visible_password_field'] };
+    vi.spyOn(pm, '_readContext').mockResolvedValue({
+      status: 'complete',
+      reason_code: null,
+      context: { url: 'https://credential-surface.example/', auth_wall: null, auth_surface: surface, session: { logged_in: true, evidence: ['auth_cookie'] } },
+    });
+    const result = await pm.authState(tid);
+    expect(result).toMatchObject({ ok: true, auth_wall: null, auth_surface: surface, logged_in: true });
+    expect(result.verdict).toMatch(/CREDENTIAL_SURFACE/);
+  });
+});
 
 describe('upload receipt semantics — file selection is not server completion', () => {
   const file = () => process.cwd() + '/package.json';
@@ -6315,8 +6368,8 @@ describe('click dispatch — revalidate target after pointer hover', () => {
     vi.spyOn(pm, '_owningFrameFor').mockResolvedValue(null);
     vi.spyOn(pm, 'evaluate')
       .mockResolvedValueOnce({ x: 60, y: 80 })
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false);
+      .mockResolvedValueOnce({ status: 'reachable', point: { x: 60, y: 80 } })
+      .mockResolvedValueOnce({ status: 'occluded', point: { x: 60, y: 80 }, hit: { tag: 'DIV', class_name: 'hover-overlay' }, blocker: { tag: 'DIV', class_name: 'hover-overlay' } });
 
     const result = await pm._cdpPointerTarget(view, 'click', 'e:hover-target', tid);
 

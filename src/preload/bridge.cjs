@@ -94,7 +94,7 @@ var TREE_FALLBACK_LABEL = "[error: tree extraction failed]";
 function failureContextEnvelope() {
   // 桥声明失败时的兼容壳。modals:[] 保留旧形状，但它的语义由 DTO 的
   // status=failed 说话 —— 调用方不许把这个数组当成"确认没有弹窗"。
-  return { modals: [], forms: [], session: {}, auth_wall: null, stats: {} };
+  return { modals: [], forms: [], session: {}, auth_wall: null, auth_surface: null, stats: {} };
 }
 function fallbackTree() {
   // 兜底必须**声明自己是兜底**。

@@ -1653,46 +1653,82 @@ function extractPageContext() {
     pushVE(fieldErrors[vei].text, fieldErrors[vei].field);
   }
 
-  // SESSION / AUTH WALL — 见 src/shared/auth_wall.cjs 顶部的事故注释。
-  // 旧实现在这里犯过两个错，都已修正：
-  //   1. document.cookie.indexOf("token") >= 0 —— CSDN 未登录时 cookie 里有
-  //      csrfToken，子串命中，于是 logged_in 被判成 true（主动谎报）；
-  //   2. bodyText.length > 1000 也算登录证据 —— CSDN 登录页正文远超 1000 字。
-  // 现在 cookie 按名字判（csrf 类显式排除），并且新增顶层 auth_wall 硬信号。
-  // 密码框必须**可见才算**。旧实现是裸 querySelector：CSDN 文章页常驻一个
-  // display:none 的登录表单（视觉隐藏但 DOM 在），于是每篇文章页都被误报成
-  // "登录墙"—— 一个把已登录工作页说成登录墙的信号，比没有信号更糟：它会
-  // 让调用方在正确页面上停下"重新登录"，或干脆不信任这个字段。
-  // 判定与 ui.screenshot 的密码框探测同一口径：有尺寸 + 不在隐藏祖先链上。
-  var hasPwdInput = false;
+  // AUTH SURFACE / AUTH WALL — credential UI and a page-blocking auth wall
+  // are separate facts. A password input alone is not a login signal.
+  var passwordFields = [];
   try {
-    var pwdEls = document.querySelectorAll("input[type=password]");
+    var pwdEls = document.querySelectorAll('input[type=password]');
     for (var pi = 0; pi < pwdEls.length; pi++) {
       var pe = pwdEls[pi];
-      var pr = pe.getBoundingClientRect ? pe.getBoundingClientRect() : { width: 0, height: 0 };
-      if (!(pr.width > 0 && pr.height > 0)) continue;
-      var pHidden = false;
-      var pp = pe.parentElement;
-      while (pp && pp !== document.body) {
-        var pst = window.getComputedStyle(pp);
-        if (pst && (pst.display === "none" || pst.visibility === "hidden")) { pHidden = true; break; }
-        if (pp.hidden === true || pp.getAttribute("aria-hidden") === "true") { pHidden = true; break; }
-        pp = pp.parentElement;
+      var pr = pe.getBoundingClientRect ? pe.getBoundingClientRect() : null;
+      if (!pr) continue;
+
+      // Include the input itself, not just its ancestors. Hidden form controls
+      // can retain a positive layout box while their own visibility is hidden.
+      var styleChain = [];
+      var styleNode = pe;
+      var styleDepth = 0;
+      while (styleNode && styleNode.nodeType === 1 && styleDepth++ < 32) {
+        var ps = window.getComputedStyle(styleNode);
+        styleChain.push({
+          display: ps && ps.display,
+          visibility: ps && ps.visibility,
+          opacity: ps && ps.opacity,
+          contentVisibility: ps && ps.contentVisibility,
+          hidden: styleNode.hidden === true,
+        });
+        styleNode = styleNode.parentElement;
       }
-      if (!pHidden) { hasPwdInput = true; break; }
+      var isVisiblePassword = authWallLib.isVisibleInViewport({
+        rect: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom, width: pr.width, height: pr.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        styles: styleChain,
+      });
+      if (!isVisiblePassword) continue;
+
+      // Only inspect the password field's own form/role-form. Page-wide login
+      // words or unrelated navigation controls must not turn settings into auth.
+      var credentialForm = pe.form || (pe.closest ? pe.closest('[role="form"]') : null);
+      var formAction = '';
+      var hasIdentityField = false;
+      var submitLabels = [];
+      var hasSubmitControl = false;
+      if (credentialForm) {
+        formAction = String(credentialForm.getAttribute('action') || '').slice(0, 300);
+        var identityEls = credentialForm.querySelectorAll('input:not([type=password]):not([type=hidden]),select');
+        for (var ii = 0; ii < identityEls.length; ii++) {
+          var ie = identityEls[ii];
+          var identityType = String(ie.type || '').toLowerCase();
+          if (identityType && identityType !== 'text' && identityType !== 'email' && identityType !== 'tel') continue;
+          var identityHint = [ie.name, ie.id, ie.getAttribute('aria-label'), ie.placeholder, ie.autocomplete].join(' ');
+          if (/username|user_name|account|email|e-mail|phone|mobile|login|identifier|用户名|账号|账户|邮箱|手机号|手机/i.test(identityHint)) {
+            hasIdentityField = true;
+            break;
+          }
+        }
+        var submitEls = credentialForm.querySelectorAll('button,input[type=submit],[role=button]');
+        for (var si = 0; si < submitEls.length; si++) {
+          var se = submitEls[si];
+          hasSubmitControl = true;
+          var submitLabel = String(se.getAttribute('aria-label') || se.value || se.innerText || se.title || '').trim();
+          if (submitLabel) submitLabels.push(submitLabel.slice(0, 120));
+        }
+      }
+      passwordFields.push({ formAction: formAction, hasIdentityField: hasIdentityField, hasSubmitControl: hasSubmitControl, submitLabels: submitLabels });
     }
-  } catch (ePwd) { /* 探测失败按"没有密码框"处理：宁可漏报也不要误报登录墙 */ }
-  var hasAvatar = !!document.querySelector("[class*=avatar],img[class*=avatar],img[class*=user]");
+  } catch (ePwd) { /* probe failure gives no surface evidence */ }
+  var authSurface = authWallLib.detectAuthSurface({ passwordFields: passwordFields });
+  var hasAvatar = !!document.querySelector('[class*=avatar],img[class*=avatar],img[class*=user]');
   var authBodyText = '';
   try { authBodyText = String(document.body && document.body.innerText || '').slice(0, 20000); } catch (eAuthText) {}
   var authWall = authWallLib.detectAuthWall({
     url: document.URL,
-    hasPasswordInput: hasPwdInput,
+    authSurface: authSurface,
     bodyText: authBodyText,
   });
   var login = authWallLib.looksLoggedIn({
     url: document.URL,
-    hasPasswordInput: hasPwdInput,
+    authSurface: authSurface,
     bodyText: authBodyText,
     hasAvatar: hasAvatar,
     cookieString: readCookieSafely(),
@@ -1703,10 +1739,11 @@ function extractPageContext() {
     url: document.URL,
     // 登录墙硬信号。detected=true 时，任何"操作怎么没生效"的排查都该先停下：
     // 当前 tab 大概率不在目标站点的工作页，而在它的登录页。
-    // reason: 'auth_host' | 'login_path' | 'password_field'；matched 是命中的那一段。
+    // reason: 'auth_host' | 'login_path' | 'session_expired_text' | 'login_surface'；matched 是命中的那一段。
     auth_wall: authWall.detected
       ? { detected: true, reason: authWall.reason, matched: authWall.matched, url: document.URL }
       : null,
+    auth_surface: authSurface,
     forms: formList.length ? formList : null,
     modals: modals.length ? modals : null,
     // 顶层报错/提示/必填：都不依赖容器 class 是否含 modal 关键词，普通页面也能读到。

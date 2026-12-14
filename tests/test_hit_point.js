@@ -185,6 +185,38 @@ describe('HP — 命中探测穿透 shadow', () => {
     expect(() => new Function('return ' + src)).not.toThrow();
   });
 
+  it('HP-13 returns structured blocker evidence without losing Shadow-aware hit semantics', () => {
+    plain.setAttribute('role', 'button');
+    plain.setAttribute('aria-label', 'Open target');
+    lid.id = 'modal-mask';
+    lid.className = 'ext-el-mask sds-window-mask';
+    lid.setAttribute('role', 'presentation');
+    setHit(lid);
+    const result = evalExpr(hp.hitTestResultExpr('document.getElementById("plain")', '80', '160'));
+    expect(result).toMatchObject({
+      status: 'occluded',
+      point: { x: 80, y: 160 },
+      target: { data_ai_id: 'A-plain', tag: 'DIV', role: 'button', aria_label: 'Open target' },
+      hit: { data_ai_id: 'X-lid', tag: 'DIV', dom_id: 'modal-mask', class_name: 'ext-el-mask sds-window-mask' },
+      blocker: { dom_id: 'modal-mask', class_name: 'ext-el-mask sds-window-mask' },
+    });
+  });
+
+  it('HP-14 structured result marks a Shadow DOM descendant as reachable', () => {
+    setHit(inner);
+    const result = evalExpr(hp.hitTestResultExpr('document.getElementById("host2").shadowRoot.querySelector("button")', '80', '40'));
+    expect(result.status).toBe('reachable');
+    expect(result.hit.tag).toBe('BUTTON');
+  });
+
+  it('HP-15 missing hit is unknown and missing target is explicit', () => {
+    const noHit = evalExpr(hp.hitTestResultExpr('document.getElementById("plain")', '80', '160'));
+    expect(noHit.status).toBe('unknown');
+    setHit(plain);
+    const noTarget = evalExpr(hp.hitTestResultExpr('null', '80', '160'));
+    expect(noTarget.status).toBe('target_missing');
+  });
+
   // HP-12 防御：页面里套娃 shadow 时不能转不出来（这段 JS 是在页面上下文同步跑的）。
   it('HP-12 下钻有上限，套娃 shadow 不死循环', () => {
     let cur = document.body;

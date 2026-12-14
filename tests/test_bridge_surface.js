@@ -163,7 +163,7 @@ describe('ER-008 桥采集边界与 read_observation DTO', () => {
   }
 
   const realTree = { id: 'root', role: 'generic', label: '主文档', children: [] };
-  const realCtx = { modals: [], forms: [], session: {}, auth_wall: null, stats: {} };
+  const realCtx = { modals: [], forms: [], session: {}, auth_wall: null, auth_surface: { present: false, kind: 'none', evidence: [] }, stats: {} };
 
   it('ER8-B1 双采集器成功：回执带 complete/complete DTO，无 read_ok/read_error', () => {
     const { sends, listeners } = loadWithCollectors(() => realTree, () => realCtx);
@@ -183,7 +183,7 @@ describe('ER-008 桥采集边界与 read_observation DTO', () => {
     listeners.find((l) => l.channel === 'ai:extract').fn({}, { id: 2 });
     const s = sends.find((x) => x.channel === 'ai:tree');
     expect(s.payload.tree).toEqual(realTree); // 树没被兜底占位替换
-    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, stats: {} });
+    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, auth_surface: null, stats: {} });
     expect(s.payload.__read_observation.tree).toEqual({ status: 'complete', reason_code: null });
     expect(s.payload.__read_observation.dom_context).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
     // 异常原文一个字都不进公开载荷（含内部 DTO）
@@ -220,7 +220,7 @@ describe('ER-008 桥采集边界与 read_observation DTO', () => {
     listeners.find((l) => l.channel === 'ai:context').fn({}, { id: 5 });
     const s = sends.find((x) => x.channel === 'ai:tree');
     expect(s.payload.tree).toBeNull();
-    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, stats: {} });
+    expect(s.payload.context).toEqual({ modals: [], forms: [], session: {}, auth_wall: null, auth_surface: null, stats: {} });
     expect(s.payload.__read_observation.tree).toEqual({ status: 'not_requested', reason_code: null });
     expect(s.payload.__read_observation.dom_context).toEqual({ status: 'failed', reason_code: 'bridge_read_error' });
     expect(JSON.stringify(s.payload)).not.toContain('boomSecret');
