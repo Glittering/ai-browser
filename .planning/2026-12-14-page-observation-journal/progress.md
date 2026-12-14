@@ -32,3 +32,5 @@
 - MCP budget evidence: standalone browse_changes failed hard existing 18-tool/17,200-byte limits, so WS retains ui.get_changes and MCP reuses browse_get_tree.changes_since. Final MCP: 18 tools / 17,158 bytes, instructions 1,482 chars.
 - Full Vitest final: 119 files / 2208 tests passed. Existing E2E: 30+9+10+31 = 80/80. New observation E2E: 16/16. npm pack dry-run 132 entries; syntax/diff checks pass.
 - Next: final review and docs/plan commit, fast-forward to main, restart source runtime and verify DSM read-only baseline.
+- Live DSM smoke on merged source runtime: existing auth retained; watcher-ready observation token returned; 13 shared-folder AX rows and docker selected; `ui.get_changes` cursor read succeeded; same-row docker click with `based_on` was accepted; no save/delete/configuration action; final no dialog and logged in.
+- All phases complete. Local main remains unpushed.

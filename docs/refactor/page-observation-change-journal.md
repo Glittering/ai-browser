@@ -221,3 +221,9 @@ The contract is frozen for this implementation. If a test or real-browser observ
 - AX volatile recognition is limited to roles/roledescription exposed by Chromium's AX tree.
 - Notice capture is best-effort for ARIA alert/status/live regions and bounded common toast patterns. Non-semantic, unmarked transient UI cannot be guaranteed to be detected on every site.
 - Calls without `based_on` remain compatible but are not freshness-protected. Agent instructions recommend the token for normal actions.
+
+### Source-runtime smoke test — Synology DSM (2026-12-14)
+
+- Restarted the project source runtime from the merged local `main` branch, preserving the existing `/Users/Zhuanz/.ai-browser` userData directory.
+- The DSM tab remained authenticated by its existing auth-cookie heuristic. The AX shared-folder tree returned 13 options with available bounds; `docker` remained selected; the observation token was present and `watcher_ready=true`.
+- `ui.get_changes` from the just-issued tree cursor returned a valid journal response. A normal click on the already-selected `docker` row with `based_on` from that observation was authorized (`observation_check.allowed=true`). No save, delete, permission change, or other server-side configuration action was performed. Final auth remained logged in and no dialog remained.

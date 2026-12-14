@@ -97,4 +97,7 @@ Any other file requires direct evidence and a plan update before editing. `packa
 - Phase 5: complete (per-tab exact-WebContents state, DOM/AX tokens, document/frame epochs, flush ACK, action double guard).
 - Phase 6: complete (WS ui.get_changes, MCP browse_get_tree.changes_since, browse_act.based_on; hard MCP budget preserved).
 - Phase 7: complete (119 files / 2208 Vitest; existing E2E 80/80; observation E2E 16/16; package/syntax/diff checks).
-- Phase 8: pending (final review, isolated commit/merge, source runtime and live DSM read-only validation).
+- Phase 8: complete (reviewed, committed in isolation, fast-forward merged to local main, source runtime restarted, DSM read-only smoke passed).
+
+## Final status
+Implementation, automated verification, isolated E2E, and live DSM smoke complete. No push.

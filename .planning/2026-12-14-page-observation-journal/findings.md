@@ -46,3 +46,7 @@
 ## MCP schema budget evidence and adjustment
 - First full Vitest run passed 118/119 files and 2204/2206 tests. The only failures were `tests/test_api_budget.js`: MCP tool count 19 > 18 and schema size 17,813 B > 17,200 B. All implementation, watcher, PageManager, and integration tests in that run passed.
 - This is a hard existing product constraint, not a test to relax. Remove the standalone MCP `browse_changes` tool. Retain the independent WS `ui.get_changes` endpoint and route MCP journal reads through the existing `browse_get_tree` tool with an optional `changes_since` cursor. `browse_get_tree` then returns the journal page instead of a tree when that option is supplied. Keep `browse_act.based_on`.
+
+## Live source-runtime DSM smoke
+- Restarted the merged source build while retaining the existing userData. Real DSM auth remained valid; AX tree reported 13 shared-folder rows, `docker` selected, and a ready observation token.
+- Read the change journal from the issued cursor. A non-destructive click on the already-selected docker row using `based_on` was accepted by the observation guard. No save/delete/configuration operation occurred; final state had no dialog and retained the logged-in heuristic.
