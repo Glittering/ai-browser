@@ -219,13 +219,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case 'browse_get_tree': {
-      const result = await wsClient.call('ui.get_tree', {
-        focusedOnly: args.focused_only || false,
-        ax: args.ax === true ? true : undefined,
-        subset: args.subset || undefined,
-        mode: args.mode || undefined,
-        tab: args.tab
-      });
+      const result = args.changes_since !== undefined
+        ? await wsClient.call('ui.get_changes', { since: args.changes_since, tab: args.tab })
+        : await wsClient.call('ui.get_tree', {
+          focusedOnly: args.focused_only || false,
+          ax: args.ax === true ? true : undefined,
+          subset: args.subset || undefined,
+          mode: args.mode || undefined,
+          tab: args.tab
+        });
       // Don't truncate mid-JSON — a sliced JSON string is unparseable and
       // worse than no data. Return the full tree; MCP transport handles
       // large messages fine.

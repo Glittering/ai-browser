@@ -133,6 +133,10 @@ describe('actParams — 其余动作', () => {
     expect(p.timeout_ms).toBe(30000);
   });
 
+  it('OBS-1: based_on observation token is preserved through act param mapping', () => {
+    expect(actParams({ action: 'click', based_on: 'obs-abc123' }).based_on).toBe('obs-abc123');
+  });
+
   it('T-2: 空参数不炸，只产出空值字段', () => {
     expect(() => actParams()).not.toThrow();
     const p = actParams({});

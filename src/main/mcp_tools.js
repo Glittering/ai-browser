@@ -26,7 +26,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_get_tree',
     title: 'Read semantic tree',
-    description: 'Use to read the page: every element as a node with role, label, id and its actions. This is how you see the screen and find click targets. subset:"interactive" saves tokens.',
+    description: 'Use to read the page tree; set changes_since for journal updates/notices.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -35,6 +35,7 @@ export const MCP_TOOLS = [
         ax: { type: 'boolean', description: 'Use the AX read layer (links carry url).', default: false },
         subset: { type: 'string', enum: ['interactive', 'full'], description: 'Prune layout-only branches (token saver).' },
         mode: { type: 'string', enum: ['diff', 'full'], description: 'Return only new/hidden interactive nodes since last read.' },
+        changes_since: { type: 'integer', minimum: 0 },
         tab: { type: 'integer', description: 'Tab id; omit → session default.' }
       }
     }
@@ -42,13 +43,14 @@ export const MCP_TOOLS = [
   {
     name: 'browse_act',
     title: 'Act on element',
-    description: 'Use to click, type, fill, select, upload or press keys — the act that does the work. target = an id from browse_get_tree, never visible text. type appends at caret; setContent replaces all.',
+    description: 'Use to act on a page. target = id from browse_get_tree, never visible text. Pass based_on=observation.id to block stale actions.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['click', 'type', 'setContent', 'clear', 'focus', 'hover', 'scroll_to', 'upload', 'get_value', 'drag', 'press', 'wheel', 'paste'], description: 'Verb. Verb-specific params live in the group of the same name.' },
         target: { type: 'string', description: 'data-ai-id from the tree (e.g. e:button-12) — NOT the visible label. Optional for press; drag may use drag.from; upload also takes a CSS selector.' },
+        based_on: { type: 'string', description: 'Observation id from tree; stale tokens fail before input.' },
         text: { type: 'string', description: 'type: appended at the caret. setContent: replaces all. paste: plain fallback when html is absent.' },
         html: { type: 'string', description: 'paste: HTML, preferred (keeps headings/bold). landed_chars:null = unreadable.' },
         value: { type: 'string', description: 'Option value for a <select>.' },

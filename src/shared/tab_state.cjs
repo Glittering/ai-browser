@@ -52,6 +52,7 @@ const PER_TAB = [
   { field: '_dialogWatchArming' },  // 正在补装 Page.enable 的 tab；漏清 = 新 tab 直接被当成"有人在装"
   // ---- 增量 diff / ref 纪元 ----
   { field: '_axDiffCache' },
+  { field: '_observationStates' },       // 版本 token + 变化日志；必须随 tab/WebContents 一起清理
   { field: '_refTrackers' },
   { field: '_failureGuard' },
   // ---- 白屏自检 / 崩溃自救 ----

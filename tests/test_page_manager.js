@@ -32,6 +32,7 @@ import { PageManager } from '../src/main/page_manager.js';
 import { recentErrors } from '../src/main/error_log.js';
 import { config } from '../src/shared/config.js';
 import tabState from '../src/shared/tab_state.cjs';
+import pageObservation from '../src/shared/page_observation.cjs';
 import frameProbe from '../src/shared/frame_probe.cjs';
 // ER-010B：探针表达式要与生产同一份（§4 —— 探针只允许复用 findRefExpr 的解析器）。
 import { findRefExpr, probeRefExpr } from '../src/shared/find_ref.cjs';
@@ -6028,6 +6029,143 @@ describe('pointer hit test — blocked target emits no input', () => {
   });
 });
 
+
+
+describe('PageManager page observation guard', () => {
+  function observationFixture() {
+    const tid = pm.newTab('https://observation-guard.example/');
+    const view = pm.tabs.get(tid);
+    const state = pageObservation.createState({ tabId: tid, webContents: view.webContents, initialDocumentEpoch: 1, watcherReady: true });
+    pm._observationStates.set(tid, state);
+    const tree = {
+      id: 'root', role: 'root', children: [
+        { id: 'e:main', role: 'main', children: [
+          { id: 'e:continue', role: 'button', label: 'Continue', states: ['visible', 'enabled'], actions: ['click'], children: [] },
+          { id: 'e:other', role: 'button', label: 'Other', states: ['visible', 'enabled'], actions: ['click'], children: [] },
+        ] },
+      ],
+    };
+    const observation = pageObservation.registerObservation(state, tree, {});
+    vi.spyOn(pm, '_flushObservationWatcher').mockResolvedValue({ ready: true, pending: 0 });
+    return { tid, view, state, tree, observation };
+  }
+
+  it('OB-PM-1: fresh based_on is carried in the receipt and action proceeds', async () => {
+    const { tid, observation } = observationFixture();
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true, value: 'ok' });
+    const result = await pm.executeAction('get_value', 'e:continue', { based_on: observation.id }, tid);
+    expect(inner).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ success: true, observation_check: { status: 'fresh', allowed: true } });
+    expect(inner.mock.calls[0][2]).not.toHaveProperty('based_on');
+  });
+
+  it('OB-PM-2: unread notice rejects before touchTab, draft accounting or action dispatch', async () => {
+    const { tid, state, observation } = observationFixture();
+    pageObservation.appendChange(state, { type: 'notice', severity: 'error', text: 'Permission denied' });
+    const touch = vi.spyOn(pm, 'touchTab');
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true });
+    const result = await pm.executeAction('click', 'e:continue', { based_on: observation.id }, tid);
+    expect(result).toMatchObject({ success: false, dispatched: false, retry: 'refresh_observation', effect_state: 'none', observation_check: { status: 'stale', allowed: false, reason: 'unread_notice' } });
+    expect(touch).not.toHaveBeenCalled();
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('OB-PM-3: unrelated semantic change is reported without blocking the action', async () => {
+    const { tid, state, observation } = observationFixture();
+    pageObservation.appendChange(state, { type: 'target_state_changed', target_id: 'e:other', attribute: 'disabled', value: 'true' });
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true, value: 'ok' });
+    const result = await pm.executeAction('get_value', 'e:continue', { based_on: observation.id }, tid);
+    expect(inner).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ success: true, observation_check: { status: 'changed', allowed: true, changes: [{ target_id: 'e:other' }] } });
+  });
+
+  it('OB-PM-4: document replacement rejects the old observation before action', async () => {
+    const { tid, state, observation } = observationFixture();
+    pageObservation.appendDocumentReplacement(state, { frame_id: 'main', url: 'https://observation-guard.example/next' });
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true });
+    const result = await pm.executeAction('click', 'e:continue', { based_on: observation.id }, tid);
+    expect(result).toMatchObject({ success: false, dispatched: false, observation_check: { status: 'stale', reason: 'document_replaced' } });
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('OB-PM-5: unknown or evicted observation is fail-closed; legacy action remains compatible', async () => {
+    const { tid } = observationFixture();
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true });
+    const stale = await pm.executeAction('click', 'e:continue', { based_on: 'obs-unknown' }, tid);
+    expect(stale).toMatchObject({ success: false, dispatched: false, observation_check: { status: 'stale', reason: 'unknown_observation' } });
+    expect(inner).not.toHaveBeenCalled();
+    const legacy = await pm.executeAction('get_value', 'e:continue', {}, tid);
+    expect(inner).toHaveBeenCalledOnce();
+    expect(legacy).not.toHaveProperty('observation_check');
+  });
+
+  it('OB-PM-7: a notice arriving during preflight is caught by the second check before dispatch', async () => {
+    const { tid, state, observation } = observationFixture();
+    vi.spyOn(pm, '_isDialogWatched').mockReturnValue(true);
+    vi.spyOn(pm, '_pageProbe').mockResolvedValue(null);
+    vi.spyOn(pm, '_inputGate').mockImplementation(async () => {
+      pageObservation.appendChange(state, { type: 'notice', severity: 'error', text: 'Session expired' });
+      return null;
+    });
+    const touch = vi.spyOn(pm, 'touchTab');
+    const inner = vi.spyOn(pm, '_executeActionInner').mockResolvedValue({ success: true });
+    const result = await pm.executeAction('click', 'e:continue', { based_on: observation.id }, tid);
+    expect(result).toMatchObject({ success: false, dispatched: false, effect_state: 'none', retry: 'refresh_observation', observation_check: { status: 'stale', reason: 'unread_notice' } });
+    expect(touch).not.toHaveBeenCalled();
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('OB-PM-6: getChanges flushes first and returns the bounded per-tab journal', async () => {
+    const { tid, state } = observationFixture();
+    pageObservation.appendChange(state, { type: 'notice', text: 'Upload complete', severity: 'success' });
+    const changes = await pm.getChanges(0, tid);
+    expect(pm._flushObservationWatcher).toHaveBeenCalledOnce();
+    expect(changes).toMatchObject({ ok: true, tab: tid, watcher_ready: true, events: [{ type: 'notice', text: 'Upload complete' }] });
+  });
+});
+
+describe('PageManager change journal IPC ingress', () => {
+  it('OB-IPC-1: watcher events are retained without subscribers and untrusted senders are ignored', () => {
+    const tid = pm.newTab('https://observation-ipc.example/');
+    const view = pm.tabs.get(tid);
+    const state = pm._observationState(tid, view, true);
+    const payload = { event: 'observation_change', data: { changes: [{ type: 'target_state_changed', target_id: 'e:button', attribute: 'disabled' }] } };
+    electronMock.ipcMain.emit('ai:event', { sender: view.webContents }, payload);
+    expect(state.journal).toHaveLength(1);
+    expect(state.journal[0]).toMatchObject({ type: 'target_state_changed', target_id: 'e:button' });
+
+    const before = state.eventCursor;
+    electronMock.ipcMain.emit('ai:event', { sender: new EventEmitter() }, payload);
+    expect(state.eventCursor).toBe(before);
+  });
+
+  it('OB-IPC-2: watcher readiness and Document/frame lifecycle are versioned', () => {
+    const tid = pm.newTab('https://observation-ipc.example/');
+    const view = pm.tabs.get(tid);
+    const state = pm._observationState(tid, view, true);
+    expect(state.watcherReady).toBe(false);
+    electronMock.ipcMain.emit('ai:event', { sender: view.webContents }, { event: 'observation_watcher_ready', data: { ready: true } });
+    expect(state.watcherReady).toBe(true);
+    const epoch = state.documentEpoch;
+    view.webContents.emit('did-frame-navigate', {}, 'https://observation-ipc.example/frame', 200, 'OK', false, 8, 9);
+    expect(state.documentEpoch).toBe(epoch + 1);
+    expect(state.journal[state.journal.length - 1]).toMatchObject({ type: 'document_replaced', frame_id: '8:9' });
+  });
+
+  it('OB-IPC-3: flush acknowledgement must come from the exact WebContents', async () => {
+    const tid = pm.newTab('https://observation-ipc.example/');
+    const view = pm.tabs.get(tid);
+    const state = pm._observationState(tid, view, true);
+    pageObservation.setWatcherReady(state, true);
+    const pending = pm._flushObservationWatcher(tid);
+    const request = view.webContents.sent.find(([channel]) => channel === 'ai:observation_flush');
+    expect(request).toBeTruthy();
+    const requestId = request[1].id;
+    electronMock.ipcMain.emit('ai:observation_flush_result', { sender: new EventEmitter() }, { id: requestId, ready: true, pending: 3 });
+    electronMock.ipcMain.emit('ai:observation_flush_result', { sender: view.webContents }, { id: requestId, ready: true, pending: 3 });
+    await expect(pending).resolves.toEqual({ ready: true, pending: 3 });
+  });
+});
 
 describe('public click receipt includes hit-test evidence', () => {
   it('preserves the blocker object returned by the pointer gate', async () => {

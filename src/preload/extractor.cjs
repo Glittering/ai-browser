@@ -790,7 +790,38 @@ function extractTree() {
     try { walk(el, true); } catch (e) { return ''; }
     return parts.join('');
   }
+  var volatileDescendantCache = new WeakMap();
+  function hasVolatileDescendant(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (volatileDescendantCache.has(el)) return volatileDescendantCache.get(el);
+    var found = false;
+    var kids = childrenOf(el);
+    for (var i = 0; i < kids.length; i++) {
+      if (isVolatileElement(kids[i]) || hasVolatileDescendant(kids[i])) { found = true; break; }
+    }
+    volatileDescendantCache.set(el, found);
+    return found;
+  }
+
+  // Preserve the visible-text contract while excluding only explicitly volatile
+  // descendants. This is used only for ancestors that aggregate such descendants;
+  // ordinary elements continue to use the browser's native innerText unchanged.
+  function renderedTextWithoutVolatile(el) {
+    if (!el || el.nodeType !== 1 || isHidden(el)) return '';
+    var parts = [ownTextOf(el)];
+    var kids = childrenOf(el);
+    for (var i = 0; i < kids.length; i++) {
+      var child = kids[i];
+      var tag = String(child.tagName || '').toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || isVolatileElement(child) || isHidden(child)) continue;
+      var text = renderedTextWithoutVolatile(child);
+      if (text) parts.push(text);
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
   function renderedText(el) {
+    if (!isVolatileElement(el) && hasVolatileDescendant(el)) return renderedTextWithoutVolatile(el);
     var t = "";
     try { t = el.innerText; } catch (e) { t = ""; }
     if (t && t.trim()) return t;
@@ -853,6 +884,27 @@ function extractTree() {
       }
     } catch(e) {}
     return attrs;
+  }
+
+  // Mark semantic nodes inside high-confidence volatile regions. This is a
+  // read-only annotation in the returned tree (no DOM attributes are written).
+  // It lets snapshot hashing and watcher suppression share one boundary.
+  function isVolatileElement(el) {
+    var current = el;
+    var depth = 0;
+    while (current && current.nodeType === 1 && depth++ < 32) {
+      var tag = String(current.tagName || "").toLowerCase();
+      if (tag === "video" || tag === "audio" || tag === "canvas") return true;
+      try {
+        if (current.hasAttribute("data-ai-volatile")) return true;
+        if (String(current.getAttribute("aria-roledescription") || "").toLowerCase() === "carousel") return true;
+      } catch (e) {}
+      var cls = "";
+      try { cls = typeof current.className === "string" ? current.className : ""; } catch (e) {}
+      if (/(^|\s)(swiper-wrapper|slick-track|splide__list|owl-stage)(\s|$)/i.test(cls)) return true;
+      current = current.parentElement || (current.getRootNode && current.getRootNode().host) || null;
+    }
+    return false;
   }
 
   function process(el) {
@@ -1017,6 +1069,7 @@ function extractTree() {
       actions: actions,
       bounds: bounds
     };
+    if (isVolatileElement(el)) node.volatile = true;
     // 只有当 label **不是**页面上渲染出来的文字时才写这一位。coverage 分子靠它
     // 把 aria-label / alt / title / placeholder 排除掉（它们不在 innerText 里）。
     // 正常节点不写，省 token。

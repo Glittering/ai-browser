@@ -7,7 +7,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 const { extractTree, extractPageContext } = require("./extractor.cjs");
 const { executeAction } = require("./actions.cjs");
-const { startTracking } = require("./watcher.cjs");
+const { startTracking, flushTracking } = require("./watcher.cjs");
 
 // ER-013 故障注入闸门（三重 env 门，见 shared/test_faults.cjs 顶部）。
 //
@@ -189,14 +189,29 @@ ipcRenderer.on("ai:action", function(_event, data) {
 // 2026-10-31 删除：evaluate 只走 CDP（页面主世界，无 Node），失败就如实报错。
 // 判据见 src/shared/eval_route.cjs 与 tests/test_eval_route.js。
 
-// Start watchers only after page is fully loaded.
-// Observing during DOM construction causes massive mutation queues that block
-// the renderer (each flush runs expensive querySelectorAll via scanCaptcha/scanMessages).
+// Observation freshness: drain pending MutationObserver records before the
+// main-process action guard runs. Events are sent before the ACK on this sender.
+ipcRenderer.on("ai:observation_flush", function(_event, params) {
+  params = params || {};
+  var result = flushTracking();
+  ipcRenderer.send("ai:observation_flush_result", {
+    id: params.id,
+    ready: result.ready === true,
+    pending: Number(result.pending) || 0
+  });
+});
+
+// Start after DOMContentLoaded rather than waiting for `load` (which can be
+// held open by long-lived resources). The observer is lightweight; legacy
+// captcha/message scans retain their existing 1s/5s cadence.
+var watchersStarted = false;
 function startWatchers() {
+  if (watchersStarted) return;
+  watchersStarted = true;
   startTracking({ onEvent: sendEvent });
 }
-if (document.readyState === "complete") {
-  setTimeout(startWatchers, 100);
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", function() { setTimeout(startWatchers, 100); }, { once: true });
 } else {
-  window.addEventListener("load", function() { setTimeout(startWatchers, 100); });
+  setTimeout(startWatchers, 100);
 }

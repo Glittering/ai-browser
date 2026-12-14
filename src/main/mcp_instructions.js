@@ -29,7 +29,7 @@ export const MCP_INSTRUCTIONS = [
   '',
   'Prefer it over headless/screenshot tools for JS-rendered or already logged-in pages, or when the user should watch and take over. Use it instead of desktop-automation / computer-use tools for page work; users can click and type at any time.',
   '',
-  'Loop: browse_navigate {url} -> browse_get_tree {subset:"interactive"} -> browse_act {action,target:<tree id>}. success:true means the action was dispatched, not done; use browse_diff to verify.',
+  'Loop: browse_navigate -> browse_get_tree {subset:"interactive"} -> browse_act {action,target:<tree id>,based_on:<observation.id>}. based_on blocks stale actions. Use browse_get_tree {changes_since:<cursor>} for changes/notices; refresh when stale. success:true means the action was dispatched, not done; use browse_diff to verify.',
   'Upload: file_selected=true means the file is only in the page input; upload_completion=unverified. Check the app queue and final server artifact before claiming completion.',
   '',
   'Use browse_fill {field,value} to type, blur and read back; it does not click Save. Never use el.value = ... or raw setContent via evaluate: direct DOM writes skip framework state/blur, so the UI may change while Save submits the old value.',

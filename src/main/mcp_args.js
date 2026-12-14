@@ -38,6 +38,7 @@ export function actParams(args = {}) {
     value: args.value,
     file: args.file,
     timeout_ms: args.timeout_ms,
+    based_on: args.based_on,
     offset: pick(read.offset, args.offset),
     limit: pick(read.limit, args.limit),
     url: pick(click.url, args.url),

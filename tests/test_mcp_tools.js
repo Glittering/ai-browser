@@ -101,6 +101,8 @@ describe('MCP tool list (token-cost guard)', () => {
   it('browse_act exposes the read-only get_value action', () => {
     const act = MCP_TOOLS.find((t) => t.name === 'browse_act');
     expect(act.inputSchema.properties.action.enum).toContain('get_value');
+    expect(act.inputSchema.properties.based_on).toBeTruthy();
+    expect(MCP_TOOLS.find((t) => t.name === 'browse_get_tree').inputSchema.properties.changes_since).toMatchObject({ type: 'integer', minimum: 0 });
     // 2026-10-19：get_value 的 offset/limit 收进 read 分组（顶层参数 27→13）。
     // 分组只是"读起来更省"；旧的扁平 offset/limit 仍被 mcp_args.actParams 接受，
     // 见 tests/test_mcp_args.js 的 G-1。

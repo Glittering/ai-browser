@@ -17,7 +17,7 @@ const ACTION_KEYS = [
   'text', 'html', 'value', 'offset', 'limit', 'url', 'keep_tab', 'file', 'files',
   'timeout_ms', 'to_target', 'from_anchor', 'to_anchor', 'hold', 'button', 'key', 'keys',
   'dx', 'dy', 'to_x', 'to_y', 'from_x', 'from_y', 'delta_x', 'delta_y', 'steps',
-  'from', 'to', 'path',
+  'from', 'to', 'path', 'based_on',
 ];
 
 const num = (v) => typeof v === 'number' && Number.isFinite(v);

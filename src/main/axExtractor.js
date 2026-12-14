@@ -119,23 +119,31 @@ function statesFor(node, ctx) {
 // the text under them is real content — dropping the wrapper must not drop the
 // subtree. This is the P2-1 cause: a list row's title lives in such a span, so
 // the row came back as `[button] 编辑` and nothing else.
-function buildThroughIgnored(node, idFor, ctx) {
+function isAxVolatile(node, ctx) {
+  const description = String(valueOf(prop(ctx.nodeStore, node.nodeId, 'roledescription')) || '').toLowerCase();
+  const role = String((node.role && node.role.value) || '').toLowerCase();
+  return description === 'carousel' || role === 'video' || role === 'audio' || role === 'canvas';
+}
+
+function buildThroughIgnored(node, idFor, ctx, volatileAncestor = false) {
   const out = [];
   for (const cid of node.childIds || []) {
     const c = ctx.nodeStore.get(cid);
     if (!c || ctx.seenNodes.has(c.nodeId)) continue;
-    if (c.ignored) { out.push(...buildThroughIgnored(c, idFor, ctx)); continue; }
+    const volatile = volatileAncestor || isAxVolatile(c, ctx);
+    if (c.ignored) { out.push(...buildThroughIgnored(c, idFor, ctx, volatile)); continue; }
     ctx.seenNodes.add(c.nodeId);
-    out.push(build(c, idFor, ctx));
+    out.push(build(c, idFor, ctx, volatile));
   }
   return out;
 }
 
-function build(node, idFor, ctx) {
+function build(node, idFor, ctx, volatileAncestor = false) {
   const rawRole = (node.role && node.role.value) || 'generic';
   const editable = valueOf(prop(ctx.nodeStore, node.nodeId, 'editable'));
   const editorType = editorTypeFrom(rawRole, editable);
   const role = (rawRole === 'generic' && editorType === 'richtext') ? 'textbox' : rawRole;
+  const volatile = volatileAncestor || isAxVolatile(node, ctx);
 
   const tn = {
     id: idFor(node),
@@ -151,6 +159,7 @@ function build(node, idFor, ctx) {
     },
   };
   if (node.boundsStatus) tn.bounds_status = node.boundsStatus;
+  if (volatile) tn.volatile = true;
   if (node.backendDOMNodeId != null) tn.backendDOMNodeId = node.backendDOMNodeId;
   if (editorType) {
     tn.editor_type = editorType;
@@ -189,7 +198,7 @@ function build(node, idFor, ctx) {
     if (!c || ctx.seenNodes.has(c.nodeId)) continue;
     // 被 AX 标为 ignored 的只是包裹层（见 buildThroughIgnored）；它的子节点
     // 才是内容，必须被提升上来而不是连同子树一起丢掉。
-    if (c.ignored) { kids.push(...buildThroughIgnored(c, idFor, ctx)); continue; }
+    if (c.ignored) { kids.push(...buildThroughIgnored(c, idFor, ctx, volatile)); continue; }
     if (isRedundantInlineBox(c, tn.label)) {
       // 也要登记 seen：剪掉的节点如果还能从别的路径（被提升上来的 ignored
       // 包裹层）走一遍，就会重新出现在树里，剪枝变成随机的。
@@ -197,7 +206,7 @@ function build(node, idFor, ctx) {
       continue;
     }
     ctx.seenNodes.add(c.nodeId);
-    kids.push(build(c, idFor, ctx));
+    kids.push(build(c, idFor, ctx, volatile));
   }
   if (kids.length) tn.children = kids;
   return tn;

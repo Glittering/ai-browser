@@ -97,6 +97,14 @@ describe('MCP 转发闸门 — schema 声明的参数必须真的被送到 RPC',
     ).toEqual([]);
   });
 
+  it('MF-OBS-1: browse_get_tree.changes_since uses the journal read route', () => {
+    const block = blocks['browse_get_tree'];
+    expect(block).toContain('args.changes_since');
+    expect(block).toContain("call('ui.get_changes'");
+    expect(block).toContain('since: args.changes_since');
+    expect(block).toContain("call('ui.get_tree'");
+  });
+
   it('MF-3: frame_ref 是 P1-1 的回归点 —— browse_evaluate 必须真的把它传下去', () => {
     const block = blocks['browse_evaluate'];
     expect(block, 'browse_evaluate 的 case 块找不到').toBeTruthy();

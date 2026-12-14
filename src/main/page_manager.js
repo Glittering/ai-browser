@@ -38,6 +38,7 @@ import { wrapperHintExpr, wrapperHintText } from '../shared/wrapper_hint.js';
 // normalizeAxTree 里已经自带，这条补的是默认路径 —— 见文件内注释。
 import editorsProbe from '../shared/editors_probe.js';
 import { newTracker, noteTree, diagnoseMissingRef } from '../shared/ref_epoch.js';
+import pageObservation from '../shared/page_observation.cjs';
 // "这一页到底画出来没有"的判定口径（纯函数）。此前没有任何检测覆盖"加载成功但
 // 屏幕纯白"这一类 —— 见 shared/blank_page.cjs 顶部（2026-10-25 用户报百度白屏）。
 import blankPage from '../shared/blank_page.cjs';
@@ -454,6 +455,7 @@ class PageManager {
     // tabId -> 当前**仍然打开**的对话框（manual 策略下会长期存在）
     this._openDialogs = new Map();
     this._axDiffCache = new Map();  // tabId -> lite interactive snapshot (get_tree {mode:'diff'})
+    this._observationStates = new Map(); // tabId -> exact-WebContents Observation + bounded Change Journal
     // ER-008：frame_coverage 私有 sidecar。按 **_readOopifFrames 返回的那个确切
     // result 对象**（引用相等）登记 {known, text_chars} 聚合 —— 冻结契约不许改
     // result 的形状（frames/ledger/enumeration_status/frames_enumerated 四键不变），
@@ -770,22 +772,150 @@ class PageManager {
     // 暴露面在 2026-10-31 被移除（页面可借它伪造 dom_change）。通道一并删掉，
     // 免得留下"能收但没人发"的死路。
 
+    ipcMain.on('ai:observation_flush_result', (_event, result) => {
+      const id = result && result.id;
+      const pending = (id !== undefined) ? self._pendingRequests.get(id) : null;
+      const senderTab = self._tabIdForContents(_event.sender);
+      if (!acceptResult({ senderTab, pending, expectedKind: 'observation_flush' })) return;
+      // tabId alone is insufficient: it can be reused while a timed-out renderer
+      // is still alive. The ACK must come from the exact WebContents that we flushed.
+      if (pending.webContents !== _event.sender) return;
+      self._pendingRequests.delete(id);
+      pending.resolve({ ready: result.ready === true, pending: Number(result.pending) || 0 });
+    });
+
     ipcMain.on('ai:event', (_event, payload) => {
-      // Tag events with the tab that produced them. 归属不明的事件不许广播 ——
-      // 否则一个不该发事件的上下文也能把 agent 引到别的页面上。
+      // Tag events by the exact WebContents that produced them. Unknown senders
+      // cannot publish page changes into another Agent's workspace.
       const tab = eventFromTab({ senderTab: self._tabIdForContents(_event.sender) });
-      if (tab === null) return;
-      // 页内验证码盖层：URL 一点没变，只有 DOM 里多了一层滑块 —— 只挂导航等于永远
-      // 看不见这一类（`recent_requests` 里能看出它是哪一发触发的）。
-      if (payload && payload.event === 'captcha_appeared') {
-        const els = (payload.data && payload.data.elements) || [];
+      if (tab === null || !payload || typeof payload.event !== 'string') return;
+      const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+      const state = self._observationState(tab, self._getView(tab), true);
+
+      if (payload.event === 'observation_watcher_ready') {
+        pageObservation.setWatcherReady(state, data.ready === true);
+        self._broadcast('observation_ready', {
+          tab, ready: state.watcherReady, coverage: 'main-document-mutations; all-frame-document-navigation',
+          document_epoch: state.documentEpoch,
+        });
+        return;
+      }
+
+      if (payload.event === 'observation_change') {
+        const recorded = [];
+        const changes = Array.isArray(data.changes) ? data.changes.slice(0, pageObservation.CHANGE_LIMIT) : [];
+        for (const change of changes) {
+          const entry = pageObservation.appendChange(state, change);
+          if (entry) recorded.push(entry);
+        }
+        if (data.overflow === true || changes.length === 0 && data.unknown_change === true) {
+          const entry = pageObservation.appendChange(state, {
+            type: 'content_changed', scope: 'document', source: 'mutation_overflow', reason: 'observer_batch_overflow',
+          });
+          if (entry) recorded.push(entry);
+        }
+        if (recorded.length) {
+          self._broadcast('observation_change', {
+            tab, events: recorded, next_cursor: state.eventCursor,
+            document_epoch: state.documentEpoch, semantic_revision: state.semanticRevision,
+          });
+        }
+        return;
+      }
+
+      if (payload.event === 'notice_appeared') {
+        const entry = pageObservation.appendChange(state, { ...data, type: 'notice' });
+        if (entry) self._broadcast('notice_appeared', {
+          ...entry, tab, next_cursor: state.eventCursor,
+          document_epoch: state.documentEpoch, semantic_revision: state.semanticRevision,
+        });
+        return;
+      }
+
+      // Keep the pre-existing captcha and legacy event contracts unchanged.
+      if (payload.event === 'captcha_appeared') {
+        const els = (data && data.elements) || [];
         self._recordCaptchaWall('dom', tab, {
           elements: (Array.isArray(els) ? els : []).slice(0, 6).map((el) => String((el && (el.text || el.tag || el.selector)) || '').slice(0, 80)),
         });
       }
-      self._broadcast(payload.event, { ...(payload.data || {}), tab });
+      self._broadcast(payload.event, { ...data, tab });
     });
 
+  }
+
+  _observationState(tabId, view = this._getView(tabId), create = false) {
+    if (tabId === undefined || tabId === null || !view || !view.webContents) return null;
+    let state = this._observationStates.get(tabId);
+    if (state && state.webContents !== view.webContents) {
+      this._observationStates.delete(tabId);
+      state = null;
+    }
+    if (!state && create) {
+      let initialDocumentEpoch = 0;
+      try {
+        if (view.webContents.getURL && view.webContents.getURL()) initialDocumentEpoch = 1;
+      } catch (_) { /* unknown initial URL remains epoch zero */ }
+      state = pageObservation.createState({ tabId, webContents: view.webContents, initialDocumentEpoch });
+      this._observationStates.set(tabId, state);
+    }
+    return state || null;
+  }
+
+  async _flushObservationWatcher(tabId, timeoutMs = 750) {
+    const view = this._getView(tabId);
+    if (!view || !view.webContents || view.webContents.isDestroyed()) return { ready: false, reason: 'view_unavailable' };
+    const wc = view.webContents;
+    const state = this._observationState(tabId, view, true);
+    if (!state) return { ready: false, reason: 'observation_state_unavailable' };
+    if (!state.watcherReady) return { ready: false, reason: 'watcher_not_ready' };
+    const id = ++this._requestId;
+    const result = await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const pending = {
+        tabId, webContents: wc, kind: 'observation_flush',
+        resolve: (value) => finish(value),
+      };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (this._pendingRequests.get(id) === pending) this._pendingRequests.delete(id);
+        resolve(value);
+      };
+      this._pendingRequests.set(id, pending);
+      timer = setTimeout(() => finish({ ready: false, reason: 'flush_timeout' }), timeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      try { wc.send('ai:observation_flush', { id }); }
+      catch (_) { finish({ ready: false, reason: 'flush_send_failed' }); }
+    });
+    return result;
+  }
+
+  _attachObservation(res, tabId, view, options = {}) {
+    if (!res || !res.tree) return res;
+    const state = this._observationState(tabId, view, true);
+    if (!state) return res;
+    res.observation = pageObservation.registerObservation(state, res.tree, {
+      coverage: 'main-document-mutations; all-frame-document-navigation',
+      projection: options.projection || 'full',
+    });
+    return res;
+  }
+
+  async getChanges(since, tabId) {
+    const tid = tabId !== undefined ? tabId : this.activeTab;
+    const view = this._getView(tid);
+    if (!view || !view.webContents || view.webContents.isDestroyed()) return { ok: false, tab: tid, error: 'no-such-tab' };
+    await this._flushObservationWatcher(tid);
+    const state = this._observationState(tid, view, true);
+    const result = pageObservation.getChanges(state, since);
+    return {
+      ...result,
+      watcher_ready: !!state.watcherReady,
+      coverage: 'main-document-mutations; all-frame-document-navigation',
+    };
   }
 
   // webContents -> tabId 反查。window.open 垫片需要知道是哪个 tab 发起的
@@ -1982,6 +2112,10 @@ class PageManager {
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { tree: null, context: null };
+    const observationState = this._observationState(tid, view, true);
+    // Preserve the legacy synchronous IPC-send point for pages whose watcher
+    // is not ready yet. Once ready, flush queued MutationObserver records first.
+    if (observationState && observationState.watcherReady) await this._flushObservationWatcher(tid);
 
     let res;
     try {
@@ -2062,6 +2196,7 @@ class PageManager {
         res.context = { ...(res.context || {}), focused_only: { found: false, hint: 'No element has focus on this page. Click into a field first, or read without focused_only.' } };
       }
     }
+    if (!focusedOnly) this._attachObservation(res, tid, view, { projection: 'dom:' + String(opts.subset || 'full') });
     return res;
   }
 
@@ -3026,6 +3161,8 @@ class PageManager {
     const tid = tabId !== undefined ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { tree: null, context: null };
+    const observationState = this._observationState(tid, view, true);
+    if (observationState && observationState.watcherReady) await this._flushObservationWatcher(tid);
     try {
       this._ensureCdp(tid, view, 'Accessibility');
       this._ensureCdp(tid, view, 'DOM');
@@ -3112,6 +3249,7 @@ class PageManager {
         delete out.__frame_coverage;
         this._annotateCoverage(out, framesForCoverage, { ax: true, frameCoverage });
       }
+      this._attachObservation(out, tid, view, { projection: 'ax:full' });
       return out;
     } catch (e) {
       if (e && e.__deadline) {
@@ -3817,12 +3955,14 @@ class PageManager {
    * 不点保存：fill 不知道哪个按钮是保存，也不该替调用方做业务决策。
    */
   async fill(field, value, tabId) {
+    let basedOn = null;
     return fillEngine.runFill({
       getTree: async (tid) => {
         const r = await this.getTree(false, tid, { subset: 'interactive' });
+        basedOn = r && r.observation ? r.observation.id : null;
         return r && r.tree;
       },
-      setContent: (id, text) => this.executeAction('setContent', id, { text }, tabId),
+      setContent: (id, text) => this.executeAction('setContent', id, { text, ...(basedOn ? { based_on: basedOn } : {}) }, tabId),
       getValue: (id) => this.executeAction('get_value', id, {}, tabId),
     }, field, value, tabId);
   }
@@ -3830,13 +3970,62 @@ class PageManager {
   async executeAction(action, target, params = {}, tabId) {
     const ms = actionDeadlineMs(action, params);
     const tid = tabId !== undefined ? tabId : this.activeTab;
-    this.touchTab(tid);
-    // 草稿保护：把文字送进页面的动作会留下一份"还没提交的东西"。判据只有一份
-    // （shared/tab_group.cjs 的 draftEffect），这里只负责记账。
-    const draftEffect = tabGroup.draftEffect(action);
-    if (draftEffect) this._setDraft(tid, draftEffect === 'mark');
-    // 见 navigate 里的同一句：动过手的页面不再是"启动页"。
-    this._spendStartupPrivilege();
+    const basedOn = params && params.based_on;
+    const guarded = basedOn !== undefined && basedOn !== null;
+    let observationCheck = null;
+
+    const runObservationGuard = async () => {
+      if (typeof basedOn !== 'string' || !basedOn) {
+        return { status: 'stale', allowed: false, reason: 'invalid_observation_token', changes: [] };
+      }
+      const flush = await this._flushObservationWatcher(tid);
+      const view = this._getView(tid);
+      const state = this._observationState(tid, view, true);
+      if (!flush.ready) {
+        return { status: 'stale', allowed: false, reason: flush.reason || 'watcher_flush_failed', changes: [] };
+      }
+      return pageObservation.checkAction(state, {
+        observationId: basedOn,
+        tabId: tid,
+        webContents: view && view.webContents,
+        action,
+        target,
+      });
+    };
+
+    const rejectStaleObservation = (check) => {
+      const stale = this._annotateActResult({
+        success: false,
+        dispatched: false,
+        action,
+        error: 'stale_observation: ' + check.reason + ' — refresh the page observation before retrying',
+      }, action, target, tid);
+      // This rejection is before browser input. Do not let generic action-result
+      // heuristics turn a known non-dispatch into effect_state=unknown.
+      return {
+        ...stale,
+        success: false,
+        dispatched: false,
+        effect_state: 'none',
+        retry: 'refresh_observation',
+        observation_check: check,
+      };
+    };
+
+    if (guarded) {
+      observationCheck = await runObservationGuard();
+      if (!observationCheck.allowed) return rejectStaleObservation(observationCheck);
+    } else {
+      // Preserve the legacy unguarded call ordering exactly.
+      this.touchTab(tid);
+      const draftEffect = tabGroup.draftEffect(action);
+      if (draftEffect) this._setDraft(tid, draftEffect === 'mark');
+      this._spendStartupPrivilege();
+    }
+
+    const actionParams = { ...(params || {}) };
+    delete actionParams.based_on;
+    const addObservationCheck = (result) => observationCheck ? { ...result, observation_check: observationCheck } : result;
     // 本次动作的起始时刻：用来判断"有没有对话框是在这一次动作里被应答的"，
     // 并把结果写进回执（否则 agent 不知道点击中间弹过确认框）。
     const startedAt = Date.now();
@@ -3857,15 +4046,6 @@ class PageManager {
     // 动作前先拍一张。为什么拍在 withDeadline 外面：deadline 只应该盖住动作
     // 本身，探针有它自己的 1.5s 上限，混进同一个预算会让"动作超时"和
     // "探针慢"两种完全不同的故障共用一个错误码。
-    // canvas 页要先量一次"空闲时画布在不在动、动的时候内容一样不一样"。
-    //
-    // 采**三个**样本（仍在 IDLE_WINDOW_MS 附近，不是三倍等待），因为只看指纹差
-    // 分不清两件事：页面在画**同一个**画面（稳定的动画循环），还是在画**不同**的
-    // 画面（时钟指针、协作光标、直播）。前者用完整帧哈希照样能判"变了没有"，
-    // 后者只能老实说"不可判"。判据在 page_probe.canvasVerdict 里，输入就是这三个样本。
-    //
-    // 代价只在有 canvas 指纹的页面上发生（普通页面一次都不多等）：这一层存在的
-    // 意义是**不把"点了没反应"变成永远为真**——那是 page_probe 的原始动机。
     let idleSamples = [];
     if (pageProbe.shouldProbe(action)) {
       const first = await this._pageProbe(tid, action);
@@ -3880,28 +4060,31 @@ class PageManager {
       }
     }
     const probeBefore = await this._pageProbe(tid, action);
-    // 这道闸在做的事与为什么必须做，见 _inputGate 的注释（一句话版：hidden 文档会被
-    // Chromium 丢弃模拟输入，而旧回执照样写 success:true）。
     const gate = await this._inputGate(action, target, tid);
-    if (gate) return gate;
+    if (gate) return addObservationCheck(gate);
+
+    if (guarded) {
+      // The first guard rejects already-stale work before any action bookkeeping.
+      // This second drain closes changes that arrived during Page arming, probes,
+      // or the input gate; it is immediately before entering the action dispatcher.
+      observationCheck = await runObservationGuard();
+      if (!observationCheck.allowed) return rejectStaleObservation(observationCheck);
+      this.touchTab(tid);
+      const draftEffect = tabGroup.draftEffect(action);
+      if (draftEffect) this._setDraft(tid, draftEffect === 'mark');
+      this._spendStartupPrivilege();
+    }
+
     try {
       const res = await withDeadline(
-        this._executeActionInner(action, target, params, tabId),
+        this._executeActionInner(action, target, actionParams, tabId),
         ms,
         `action:${action}`
       );
       let out = this._annotateActResult(res, action, target, tid);
-      // 动作后拍第二张。settle 是必须的：paste/type 内部已经等过一轮，但 click
-      // 触发的弹窗/路由要等框架提交 + 一帧渲染，立刻拍必然拿到旧指纹 ——
-      // 那会把每一次成功的弹窗点击都误报成"页面没变"，比不报更糟。
       if (probeBefore) {
         await new Promise((r) => setTimeout(r, pageProbe.settleMs(action)));
         const probeAfter = await this._pageProbe(tid, action);
-        // 动作之后再采一次。画面在动作结束后还在自己变 → 这一页会自漂，画布的
-        // 变化不能归因给我的动作。为什么必须补这一刀：动作前的空闲窗口可能正好
-        // 落在页面被后台节流冻住的时刻（Chromium 对不可见标签页把 rAF 降到 ~1fps），
-        // 那时"空闲期没动"不代表"它不会动"，而动作本身会唤醒页面。
-        // 只有画布页付这 150ms；其它页面的 probeAfter.c 是 null，直接跳过。
         let postBaseline = null;
         if (probeAfter && typeof probeAfter.c === 'string') {
           await new Promise((r) => setTimeout(r, pageProbe.IDLE_WINDOW_MS));
@@ -3911,25 +4094,15 @@ class PageManager {
       }
       const dlg = this._dialogSince(tid, startedAt);
       if (dlg) out = { ...out, dialog: dlg };
-      // 点"成功"了但页面没变，而目标自身不带文字（文字是从子节点拼出来的）——
-      // 这是"树里有、点不动"最常见的一种：点在了包着一整段文字的容器上。
-      // 只在这种组合下才去页面里找真正的归属节点：正常成功的点击不付这份代价。
       if (action === 'click' && out && out.success && out.page_changed === false && target) {
         const w = await this._wrapperHint(tid, target).catch(() => null);
         if (w) out = { ...out, wrapper: w, effect_hint: wrapperHintText(w) };
       }
-      return out;
+      return addObservationCheck(out);
     } catch (e) {
       if (e && e.__deadline) {
-        // 超时的第一种解释是"主线程忙"，但更常见也更致命的是**有对话框把渲染器
-        // 冻住了**（alert/confirm 是原生 sheet，agent 看不见、也点不到）。
-        // 这里先探测并按策略解开，再回报；不解开的话这条 tab 之后每条命令都会
-        // 以同样的方式超时，agent 只会一路重试到放弃。
         const dlg = await this.recoverBlockedTab(tid).catch(() => null);
-        // 明确告诉 agent 两件事：① 它该重试/换策略；② 这个动作**可能已经部分生效**
-        // （超时时指针可能已经按下、字符可能已经输入了一半）—— 后者必须说，否则
-        // agent 会以为页面没被动过而直接重试，造成双倍输入。
-        return this._annotateActResult({
+        return addObservationCheck(this._annotateActResult({
           success: false,
           error: dlg
             ? `blocked by a browser-level JS dialog (${dlg.type}) — it is a native sheet, not page DOM, and the page is frozen while it is open. It has been ${dlg.accept ? 'accepted' : 'dismissed'} automatically; re-read the tree before retrying.`
@@ -3938,8 +4111,7 @@ class PageManager {
           deadline_ms: ms,
           action,
           ...(dlg ? { dialog: dlg, retry: 'verify_first' } : {}),
-        ...(dlg ? { dialog: dlg, retry: 'verify_first' } : {}),
-        }, action, target, tid);
+        }, action, target, tid));
       }
       throw e;
     }
@@ -6240,6 +6412,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
       },
     });
     this.tabs.set(tabId, view);
+    this._observationStates.set(tabId, pageObservation.createState({ tabId, webContents: view.webContents, initialDocumentEpoch: opts.navDone === true ? 1 : 0 }));
     // ⚠️ 表面必须不透明 —— "谁可见"不能只靠 z 序（2026-11-02 根因修复）。
     //
     // 所有标签页的视图都常驻窗口、叠在**同一块 bounds** 上（为什么不"不显示就不挂"
@@ -6321,7 +6494,19 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 风控墙的导航侧记录 + "上一页"追踪（判据要拿这一发对差，见 _recordCaptchaWall）。
     // 用 did-frame-navigate 而不是只挂 did-navigate：百度的验证经常藏在**子帧**里，
     // 主框架 URL 一个字都不变。
-    view.webContents.on('did-frame-navigate', (_e, navUrl, httpCode, _statusText, isMainFrame) => {
+    view.webContents.on('did-frame-navigate', (_e, navUrl, httpCode, _statusText, isMainFrame, frameProcessId, frameRoutingId) => {
+      const observation = self._observationState(tabId, view, true);
+      const frameId = frameProcessId !== undefined && frameRoutingId !== undefined
+        ? String(frameProcessId) + ':' + String(frameRoutingId)
+        : (isMainFrame ? 'main' : undefined);
+      const replaced = pageObservation.appendDocumentReplacement(observation, {
+        frame_id: frameId, url: String(navUrl || ''), reason: 'frame_navigation',
+      });
+      if (isMainFrame) pageObservation.setWatcherReady(observation, false);
+      if (replaced) self._broadcast('observation_change', {
+        tab: tabId, events: [replaced], next_cursor: observation.eventCursor,
+        document_epoch: observation.documentEpoch, semantic_revision: observation.semanticRevision,
+      });
       try {
         const u = String(navUrl || '');
         // 只看真实的网络导航：我们自己的 loading.html 占位页把目标 URL 塞在 query 里，
@@ -6332,6 +6517,17 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         }
         if (isMainFrame) this._lastMainUrl.set(tabId, u);
       } catch (_) { /* 记录不许影响导航 */ }
+    });
+    view.webContents.on('did-navigate-in-page', (_e, navUrl, isMainFrame) => {
+      const observation = self._observationState(tabId, view, true);
+      const entry = pageObservation.appendChange(observation, {
+        type: 'url_changed', url: String(navUrl || ''),
+        frame_id: isMainFrame === false ? undefined : 'main', source: 'same_document_navigation',
+      });
+      if (entry) self._broadcast('observation_change', {
+        tab: tabId, events: [entry], next_cursor: observation.eventCursor,
+        document_epoch: observation.documentEpoch, semantic_revision: observation.semanticRevision,
+      });
     });
 
     // 将一次真实用户输入记成一个短暂、单次消费的 popup activation。

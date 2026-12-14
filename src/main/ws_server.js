@@ -511,6 +511,11 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             send({ jsonrpc: '2.0', id, result });
             break;
           }
+          case 'ui.get_changes': {
+            const result = await pageManager.getChanges(params.since, tabId);
+            send({ jsonrpc: '2.0', id, result });
+            break;
+          }
           case 'ui.fill': {
             // 语义级写操作：field(字段名) + value(文本) → 内部按 label 定位 →
             // 复用 act(setContent) 的受信输入 → get_value 回读 → 回执带 matched。

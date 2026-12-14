@@ -398,6 +398,23 @@ describe('mergeFrameTrees() — OOPIF down-drill (P0)', () => {
   });
 });
 
+describe('AX volatile-region markers', () => {
+  it('AX-VOL-1: roledescription=carousel marks descendants through ignored wrappers', () => {
+    const ignored = node(41, 'generic', '', { props: [], childIds: [42] });
+    ignored.ignored = true;
+    const raw = [
+      node(40, 'generic', 'Slides', { props: [{ name: 'roledescription', value: str('carousel') }], childIds: [41] }),
+      ignored,
+      node(42, 'button', 'Slide action', { props: [{ name: 'focusable', value: bool(true) }] }),
+      node(43, 'button', 'Continue', { props: [{ name: 'focusable', value: bool(true) }] }),
+    ];
+    const tree = normalizeAxTree(raw);
+    expect(byId(tree, 'ax-40')?.volatile).toBe(true);
+    expect(byId(tree, 'ax-42')?.volatile).toBe(true);
+    expect(byId(tree, 'ax-43')?.volatile).toBeUndefined();
+  });
+});
+
 describe('filterInteractive() — prune layout-only branches (fix #4)', () => {
   it('FX-001: strips a pure layout-only branch', () => {
     const tree = normalizeAxTree([

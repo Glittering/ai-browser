@@ -82,6 +82,19 @@ describe('图片 alt / 提交按钮 value 作为名字', () => {
   });
 });
 
+describe('page-observation volatile DOM markers', () => {
+  it('AN-VOL-1: semantic descendants of explicitly volatile and carousel regions are marked', () => {
+    document.body.innerHTML = `<div data-ai-volatile><button id="volatile-button" data-rect="10,10,120,36">Slide action</button></div>
+      <div aria-roledescription="carousel"><button id="carousel-button" data-rect="10,60,120,36">Next slide</button></div>
+      <button id="normal-button" data-rect="10,110,120,36">Continue</button>`;
+    const tree = extractTree();
+    const nodes = flatten(tree);
+    expect(nodes.find((n) => n.id === 'volatile-button')?.volatile).toBe(true);
+    expect(nodes.find((n) => n.id === 'carousel-button')?.volatile).toBe(true);
+    expect(nodes.find((n) => n.id === 'normal-button')?.volatile).toBeUndefined();
+  });
+});
+
 describe('label 关联控件的选中态', () => {
   it('AN-5: label 包着已选中的 radio → label 节点带 checked', () => {
     document.body.innerHTML = `<div data-rect="0,0,600,200">
