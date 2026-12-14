@@ -19,6 +19,7 @@ const { spawn } = require('node:child_process');
 const harness = require('./_harness.cjs');
 const guard = require('./_spawn_guard.cjs');
 const { windowEnv } = require('./_window_mode.cjs');
+const { runtimeExpectation } = require('./_runtime_identity.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const { Browser } = require(path.join(ROOT, 'tools/browser.cjs'));
@@ -118,7 +119,7 @@ async function main() {
   await harness.waitPortOpen(WS_PORT, 60000);
   const b = new Browser(WS_PORT);
   await b.ready();
-  await harness.assertIdentity(b, child, 'profile');
+  await harness.assertIdentity(b, child, 'profile', childEnv.AI_BROWSER_USER_DATA);
 
   // ---- helpers -------------------------------------------------------
   const call = async (m, p) => b.call(m, p);
@@ -344,7 +345,7 @@ async function main() {
     return { ws, c, hello: h };
   };
 
-  const c2 = await openClient({ label: 'e2e-default', key: 'e2e-default-key', profile: 'a1', auto_workspace: true });
+  const c2 = await openClient({ label: 'e2e-default', key: 'e2e-default-key', profile: 'a1', auto_workspace: true, runtime_expectation: runtimeExpectation(childEnv.AI_BROWSER_USER_DATA) });
   const h2 = resultOf(c2.hello);
   check('hello 回执带归一杯里的 profile', h2 && h2.profile === 'a1', JSON.stringify(h2));
   // 第一条"需要 tab 的调用"会触发自动工作页

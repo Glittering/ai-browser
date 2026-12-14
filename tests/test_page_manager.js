@@ -309,6 +309,24 @@ describe('PageManager 真的能构造起来（闸门）', () => {
   });
 });
 
+describe('screenshot 附属元数据探测', () => {
+  it('无有效 evaluate 结果时标记 password_probe=skipped，不得默认为没有密码框', async () => {
+    const tid = pm.newTab('https://screenshot-probe.example/');
+    pm._shotFromSurface = vi.fn().mockResolvedValue({
+      source: 'surface',
+      data: Buffer.from('png').toString('base64'),
+      meta: { width: 1, height: 1, devicePixelRatio: 1 },
+    });
+    pm.evaluate = vi.fn().mockResolvedValue(undefined);
+
+    const shot = await pm.screenshot(tid, { source: 'surface' });
+
+    expect(shot.ok).toBe(true);
+    expect(shot.password_probe).toBe('skipped');
+    expect(shot.warning).toContain('may contain typed secrets');
+  });
+});
+
 describe('关 tab 的 per-tab 清理（Bug 5 / tab_state.cjs 的真实行为）', () => {
   it('PM-3 closeTab 之后，所有 Map/Set 容器里都不再有这个 tabId', () => {
     const tid = pm.newTab('https://a.example/');
@@ -4187,6 +4205,29 @@ describe('ER-010B Phase A：CDP 生命周期（T-ATT）', () => {
     expect(rec.entry).toBe(entry);
     expect(rec.wcId).toBe(wc.id);
     expect(pm._dialogWatchArming.size).toBe(0); // 结清后不留 arming 记录
+  });
+
+  it('ER10B-PM-WATCH-1：非 Page 域 attempt 结清不得删除已确认的 Page dialog watch', async () => {
+    const tid = pm.newTab('https://er10b-watch-domain-cleanup.example/');
+    const view = pm.tabs.get(tid);
+    const router = installRouter(view);
+    const ready = await pm._ensurePageReady(tid, view);
+    expect(ready.ready).toBe(true);
+    const entry = pm._cdpTabs.get(tid);
+    const watch = pm._dialogWatched.get(tid);
+    expect(watch).toBeTruthy();
+    expect(watch.entry).toBe(entry);
+
+    await pm._ensureAxHandles(view, tid);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(router.calls.some((call) => call.method === 'Accessibility.enable')).toBe(true);
+    expect(router.calls.some((call) => call.method === 'DOM.enable')).toBe(true);
+    expect(pm._dialogWatched.get(tid)).toBe(watch);
+    expect(pm._isDialogWatched(tid, view)).toBe(true);
+    const stillReady = await pm._ensurePageReady(tid, view);
+    expect(stillReady.ready).toBe(true);
+    expect(router.calls.filter((c) => c.method === 'Page.enable')).toHaveLength(1);
   });
 
   it('ER10B-PM-DETACH-1：debugger 意外 detach 后废弃旧 Ready 账本，并允许下一次独立 Ready 安全重建', async () => {

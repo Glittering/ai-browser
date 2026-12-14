@@ -10,11 +10,12 @@
 //
 // 两条保障：
 //   1. waitPortFree —— 真等到端口空闲，而不是"探一次没通就认为空闲"
-//   2. assertIdentity —— 连上之后核对服务端 pid 是不是自己 spawn 的那个
+//   2. assertIdentity —— 核对 PID、构建/协议身份；已知 userDataDir 时还核对数据目录身份
 //
 // 两者都不做的话，"测的是不是我以为的东西"就只能靠运气。
 
 const net = require('node:net');
+const runtimeIdentity = require('../src/shared/runtime_identity.cjs');
 
 const WS_HOST = '127.0.0.1';
 
@@ -64,15 +65,27 @@ async function waitPortOpen(port, timeoutMs = 30000) {
  * @param {object} child    spawn 出来的子进程（要有 pid）
  * @param {string} suite    套件名，只用于报错信息
  */
-async function assertIdentity(browser, child, suite = 'e2e') {
+async function assertIdentity(browser, child, suite = 'e2e', expectedUserDataDir) {
   const expectPid = child && child.pid;
   if (!expectPid) throw new Error(suite + ': assertIdentity 拿不到子进程 pid，无法核对身份');
   const res = await browser.call('ui.server_info', {});
   const info = (res && res.result) || null;
-  if (!info || info.pid !== expectPid) {
+  const expectedRuntime = runtimeIdentity.getRuntimeIdentity(
+    expectedUserDataDir ? { userDataDir: expectedUserDataDir } : {}
+  );
+  const identityFields = ['version', 'build_id', 'protocol_version'];
+  if (expectedUserDataDir) identityFields.push('user_data_id');
+  const mismatches = info && info.runtime
+    ? identityFields.filter((field) => expectedRuntime[field] !== info.runtime[field])
+      .map((field) => ({ field, expected: expectedRuntime[field], actual: info.runtime[field] ?? null }))
+    : [{ field: 'runtime', expected: 'identity object', actual: info && info.runtime }];
+  if (info && info.runtime && (typeof info.runtime.user_data_id !== 'string' || !info.runtime.user_data_id)) {
+    mismatches.push({ field: 'user_data_id', expected: 'non-empty identity', actual: info.runtime.user_data_id ?? null });
+  }
+  if (!info || info.pid !== expectPid || !info.runtime || info.runtime.pid !== expectPid || mismatches.length) {
     console.error('');
     console.error('!! ' + suite + ': 连上的服务端不是本次拉起的进程 —— 测的会是别人的实例，结果毫无意义。');
-    console.error('   期望 pid=' + expectPid + '，实际 ' + JSON.stringify(info));
+    console.error('   期望 pid=' + expectPid + '，身份差异=' + JSON.stringify(mismatches) + '，实际 ' + JSON.stringify(info));
     console.error('   常见原因：端口被上一个没退干净的实例（或别的东西）占着。');
     console.error('   处理：换一个 AI_BROWSER_PORT，或先杀掉占用该端口的进程。');
     console.error('');

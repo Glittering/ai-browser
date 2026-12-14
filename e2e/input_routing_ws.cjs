@@ -34,13 +34,13 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
 const guard = require('./_spawn_guard.cjs');
+const { runtimeExpectation } = require('./_runtime_identity.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const { Browser } = require(path.join(ROOT, 'tools/browser.cjs'));
-// 端口跟着 security 的规矩走：**不用 AI_BROWSER_PORT**。run_all 是按
-// `BASE_PORT + 套件序号` 连续分配端口的，而这个套件要两个实例 —— 用 +1 就会撞上
-// 下一个套件。自己占一段（默认 9256/9257），要换给 `AI_BROWSER_INPUT_ROUTING_PORT`。
-const PORT = Number(process.env.AI_BROWSER_INPUT_ROUTING_PORT) || 9256;
+// 本套件要两个实例，run_all 会为它预留连续的两个端口；单独运行时仍可用
+// AI_BROWSER_INPUT_ROUTING_PORT 覆盖，或由 AI_BROWSER_PORT 指定起始端口。
+const PORT = Number(process.env.AI_BROWSER_INPUT_ROUTING_PORT || process.env.AI_BROWSER_PORT) || 9256;
 const PORT_B = PORT + 1;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -89,6 +89,7 @@ async function spawnInstance(port, extraEnv) {
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.NODE_OPTIONS;
   env.AI_BROWSER_USER_DATA = path.join(os.tmpdir(), `ai-browser-e2e-input-${port}`);
+  const userDataDir = env.AI_BROWSER_USER_DATA;
   if (!await harness.waitPortFree(port, 15000)) throw new Error('端口 ' + port + ' 被占用 —— 给一个 AI_BROWSER_INPUT_ROUTING_PORT');
   const child = spawn(require('electron'), ['.'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'pipe'], detached: true, env });
   const lines = [];
@@ -98,8 +99,8 @@ async function spawnInstance(port, extraEnv) {
   await harness.waitPortOpen(port, 30000);
   const b = new Browser(port);
   await b.ready(10000);
-  await harness.assertIdentity(b, child, 'input_routing');
-  return { child, b };
+  await harness.assertIdentity(b, child, 'input_routing', userDataDir);
+  return { child, b, userDataDir };
 }
 
 async function call(b, method, params = {}) {
@@ -159,7 +160,7 @@ async function main() {
     const inst = await spawnInstance(PORT, { AI_BROWSER_INPUT_FOCUS: '0' });
     const b = inst.b;
     stage('A:checks');
-    await call(b, 'ui.hello', { label: 'Input-A' });
+    await call(b, 'ui.hello', { label: 'Input-A', runtime_expectation: runtimeExpectation(inst.userDataDir) });
     const pair = await openPair(b, base, 'off');
     check('A 两页就绪（前台页 + 出生起就在后台的那一页）', pair.ready, JSON.stringify(pair).slice(0, 200));
     const vis = await setVisibility(b, pair.back, 'hidden');
@@ -205,7 +206,7 @@ async function main() {
     const inst = await spawnInstance(PORT_B, { AI_BROWSER_FOCUS: 'never' });
     const b = inst.b;
     stage('B:checks');
-    await call(b, 'ui.hello', { label: 'Input-B' });
+    await call(b, 'ui.hello', { label: 'Input-B', runtime_expectation: runtimeExpectation(inst.userDataDir) });
     const pair = await openPair(b, base, 'never');
     check('B 两页就绪', pair.ready, JSON.stringify(pair).slice(0, 200));
     const rows = ((await call(b, 'ui.list_tabs', {})).result.tabs || []);

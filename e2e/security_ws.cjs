@@ -115,7 +115,7 @@ async function boot(port, label, extraEnv = {}) {
 }
 
 async function main() {
-  const PORT = Number(process.env.AI_BROWSER_SECURITY_PORT) || 9234;
+  const PORT = Number(process.env.AI_BROWSER_SECURITY_PORT || process.env.AI_BROWSER_PORT) || 9410;
   const PORT_OPEN = PORT + 1;
   const srv = await startServer(PORT);
   const srv2 = await startServer(PORT_OPEN);

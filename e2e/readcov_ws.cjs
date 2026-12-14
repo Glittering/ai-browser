@@ -106,7 +106,7 @@ var r = document.getElementById('host').attachShadow({ mode: 'open' });
 r.innerHTML = '<h2>影子树里的标题</h2><p>影子树里的正文，一共二十来个字。</p><button>影子按钮</button>';
 </script></body></html>`,
 
-  // 10. 虚拟列表：DOM 里只有可视区的几条，页面"看起来"有 500 条
+  // 10. 虚拟列表：页面总量 500 条，但当前 DOM 只渲染 6 条可视行。
   "/virtual.html": `<!doctype html><html><head><meta charset="utf-8"><title>virtual</title></head><body>
 <div id="hud">共 500 条，当前只渲染了 6 条</div>
 <div id="list" style="height:240px;overflow:auto"></div>
@@ -175,9 +175,12 @@ const EXPECT = [
   { path: "/sr-only.html", band: [0.9, 1], name: "屏幕阅读器专用文本进入 DOM/AX",
     mustContain: ["SROMARK"], mustHaveState: "screen_reader_only", axMustContain: ["SROMARK"] },
   { path: "/shadow.html", band: [0.5, 1], name: "open shadow root 要能读", mustContain: ["影子树里的标题"] },
-  // 虚拟列表的行是 <div>，DOM 树不采 div 文字 → 只有 hud 一句。AX 读得到全部 6 行。
-  { path: "/virtual.html", band: [0.2, 0.8], name: "虚拟列表：DOM 树只到 hud，AX 要到每一行",
-    axMustContain: ["第 6 行"] },
+  // 重复的可见文本 div 叶节点属于 DOM 树；六行必须逐条可读。
+  // 独立 HUD 不满足重复叶节点规则，因此覆盖率不是本用例的正确性判据。
+  // 低覆盖率时仍须给出 AX 读取路径，AX 至少要能读到末行。
+  { path: "/virtual.html", band: null, name: "虚拟列表：当前渲染的六行都可读，AX 能读到末行",
+    mustContain: ["第 1 行", "第 2 行", "第 3 行", "第 4 行", "第 5 行", "第 6 行"],
+    needHint: /ax:true/, axMustContain: ["第 6 行"] },
   { path: "/table.html", band: [0.9, 1], name: "表格每个 cell 都要读到", mustContain: ["课程", "成绩"] },
   { path: "/empty.html", band: null, name: "空页给 null 而不是 0", needNull: true },
   { path: "/late.html", band: [0.4, 0.95], name: "晚注入的内容等一会儿要读到", waitMs: 8000,

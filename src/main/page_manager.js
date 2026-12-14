@@ -2678,8 +2678,16 @@ class PageManager {
         `if(r.width>0&&r.height>0)pwd=true;}return JSON.stringify({pwd:pwd,dpr:window.devicePixelRatio||1});})()`, tid);
       const p = await withDeadline(probe, probeBudgetMs, 'shot_probe');
       let parsed = null;
-      try { parsed = typeof p === 'string' ? JSON.parse(p) : p; } catch (_) { /* evaluate 可能返回 undefined */ }
-      if (parsed) { hasPwd = parsed.pwd === true; dpr = Number(parsed.dpr) || null; }
+      try { parsed = typeof p === 'string' ? JSON.parse(p) : p; } catch (_) { /* evaluate 可能返回 undefined 或非 JSON */ }
+      if (parsed && typeof parsed.pwd === 'boolean') {
+        hasPwd = parsed.pwd;
+        dpr = Number(parsed.dpr) || null;
+      } else {
+        // Promise fulfilled is not proof the probe ran: CDP can return undefined
+        // when the renderer did not produce the expected value. Never turn that
+        // into the stronger claim "there is no visible password input".
+        probeSkipped = true;
+      }
     } catch (_) {
       // 探测失败（含超时）不影响截图交付，但必须承认"密码框这件事没查成" ——
       // 不能把"没探到"当成"没有密码框"。
@@ -9214,9 +9222,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
         if (managed && entry.armRequested === true) entry.armRetryPermit = true;
       }
 
-      // 退休 entry 只摘它自己的 watch/arming 记录；身份守卫让它对新 entry 是 no-op。
-      this._dropWatchRecordIfOwned(tabId, entry, entry.wc);
-      this._dropArmingRecordIfOwned(tabId, entry, entry.wc);
+      // Page watch/arming records belong to the Page attempt. An unrelated domain
+      // settling on the live entry must not invalidate that independent readiness.
+      // A retired entry still releases its own records when any pending attempt settles.
+      if (domain === 'Page' || retired) {
+        this._dropWatchRecordIfOwned(tabId, entry, entry.wc);
+        this._dropArmingRecordIfOwned(tabId, entry, entry.wc);
+      }
       if (entry.retired && entry.pending.size === 0) this._finalizeRetiredEntry(entry);
       return 'cleaned';
     } catch (_) {

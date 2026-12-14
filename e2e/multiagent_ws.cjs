@@ -31,6 +31,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const guard = require('./_spawn_guard.cjs');
+const { runtimeExpectation } = require('./_runtime_identity.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const { Browser } = require(path.join(ROOT, 'tools/browser.cjs'));
@@ -160,6 +161,7 @@ async function spawnElectron(port) {
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.NODE_OPTIONS;
   if (!env.AI_BROWSER_USER_DATA) env.AI_BROWSER_USER_DATA = path.join(require('node:os').tmpdir(), `ai-browser-e2e-multi-${port}`);
+  const userDataDir = env.AI_BROWSER_USER_DATA;
   const child = spawn(require('electron'), ['.'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'pipe'], detached: true, env });
   const lines = [];
   child.stderr.on('data', (d) => {
@@ -167,6 +169,7 @@ async function spawnElectron(port) {
     if (lines.length > 200) lines.splice(0, lines.length - 200);
   });
   child.__stderrLines = lines;
+  child.__aiBrowserUserDataDir = userDataDir;
   guard.track(child);
   await harness.waitPortOpen(port, 30000);
   return child;
@@ -249,7 +252,7 @@ async function main() {
     A = null; B = null;
   }
   if (!A || !B) throw new Error('三次都没能连上本次拉起的实例');
-  await harness.assertIdentity(A, child, 'multiagent');
+  await harness.assertIdentity(A, child, 'multiagent', child.__aiBrowserUserDataDir);
 
   // ---- M1 各自的工作标签页 ----
   stage('M1');
@@ -391,7 +394,7 @@ async function main() {
   const C = new Browser(WS_PORT);
   await C.ready();
   {
-    const hello = await rpc(C, 'ui.hello', { label: 'Probe-C' });
+    const hello = await rpc(C, 'ui.hello', { label: 'Probe-C', runtime_expectation: runtimeExpectation(child.__aiBrowserUserDataDir) });
     check('M7 hello 被接受并回执', hello.ok && hello.result && hello.result.ok === true, JSON.stringify(hello).slice(0, 160));
     const humanBefore = (await rpc(A, 'ui.list_tabs', {})).result.tabs.filter((t) => t.active).map((t) => t.id);
     const first = await rpc(C, 'ui.get_tree', {});
@@ -459,7 +462,7 @@ async function main() {
   {
     const D = new Browser(WS_PORT);
     await D.ready(10000);
-    await rpc(D, 'ui.hello', { label: 'Probe-D' });
+    await rpc(D, 'ui.hello', { label: 'Probe-D', runtime_expectation: runtimeExpectation(child.__aiBrowserUserDataDir) });
     const ids = [];
     for (let i = 0; i < 4; i++) {
       const r = await rpc(D, 'ui.new_tab', { url: `${base}/popup-host-${i}` });
@@ -565,7 +568,7 @@ async function main() {
   {
     const F = new Browser(WS_PORT);
     await F.ready(10000);
-    await rpc(F, 'ui.hello', { label: 'Probe-F' });
+    await rpc(F, 'ui.hello', { label: 'Probe-F', runtime_expectation: runtimeExpectation(child.__aiBrowserUserDataDir) });
     const rAud = await rpc(F, 'ui.new_tab', { url: `${base}/audio-host` });
     const aud = rAud.result && rAud.result.tab;
     check('M10 agent 的后台页已就绪', !!aud && await waitPath(F, aud, '/audio-host'), JSON.stringify(rAud).slice(0, 160));
@@ -651,7 +654,7 @@ async function main() {
   {
     const G = new Browser(WS_PORT);
     await G.ready(10000);
-    await rpc(G, 'ui.hello', { label: 'Probe-G' });
+    await rpc(G, 'ui.hello', { label: 'Probe-G', runtime_expectation: runtimeExpectation(child.__aiBrowserUserDataDir) });
     // 本组的**第一**页会自动显示出来（替换启动页），M11 要的是"出生起就在后台"的那种
     // 形状 —— 所以先占住前台那一页，再开第二页并明确 show:false。
     const rFront = await rpc(G, 'ui.new_tab', { url: `${base}/front-page` });

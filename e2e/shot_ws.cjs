@@ -275,14 +275,17 @@ async function main() {
   // 用户现场正是这样：活动 tab 是登录页，出问题的截图请求打在**后台**那个百度 tab 上。
   // 这里前台是一整屏白色（/normal），后台是整屏品红（/busy）—— 如果 surface 拿的是
   // "窗口上那块矩形现在显示的东西"，回执会是一张白图，而它不会报错。
+  const backMs = 9000;
+  const backUrl = `${base}/busy?ms=${backMs}`;
+  // 先让目标页成为活动视图并完成首帧，再切到前台白页覆盖它。
+  // 从未激活过的 hidden view 可能根本没有 compositor surface；那种情况下
+  // surface 返回空帧、auto 回落 CDP 是正确行为，不是本用例要验证的场景。
+  const back = unwrap(await b.call('ui.new_tab', { url: backUrl, show: true })).tab;
+  await waitShown(b, back, backUrl);
+  await sleep(450);
   const front = unwrap(await b.call('ui.new_tab', { url: `${base}/normal`, show: true })).tab;
   const wasShown = await waitShown(b, front, `${base}/normal`);
   check('S5 前置：前台那一页（白底）已经在屏幕上', wasShown, 'waitShown 超时');
-  const backMs = 9000;
-  const backUrl = `${base}/busy?ms=${backMs}`;
-  const back = unwrap(await b.call('ui.new_tab', { url: backUrl, show: false })).tab;
-  await waitShown(b, back, backUrl);
-  await sleep(450);
   const bT0 = Date.now();
   const backShot = unwrap(await b.call('ui.screenshot', { tab: back, format: 'png' }, 45000));
   const backShotMs = Date.now() - bT0;

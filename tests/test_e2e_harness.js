@@ -12,10 +12,15 @@ import net from 'node:net';
 const require = createRequire(import.meta.url);
 const harness = require('../e2e/_harness.cjs');
 const runner = require('../e2e/run_all.cjs');
+const runtimeIdentity = require('../src/shared/runtime_identity.cjs');
 
-// 假 browser：只实现 assertIdentity 用到的 call()
-function fakeBrowser(pid) {
-  return { call: async () => ({ result: pid === null ? null : { pid, started_at: 1 } }) };
+// 假 browser：返回真实形状的运行时身份，避免只测 PID 而漏掉构建/协议/数据目录。
+function fakeBrowser(pid, runtimeOverride) {
+  const runtime = pid === null ? null : {
+    ...runtimeIdentity.getRuntimeIdentity({ pid }),
+    ...(runtimeOverride || {}),
+  };
+  return { call: async () => ({ result: pid === null ? null : { pid, started_at: 1, runtime } }) };
 }
 
 // 捕获 process.exit：记录码并抛异常，模拟"进程真的停下来了"
@@ -52,7 +57,22 @@ describe('assertIdentity — 连的是不是自己起的进程', () => {
     expect(code === 4).toBe(false);
   });
 
-  it('HR-02d 拿不到子进程 pid 时抛错（不是静默放行）', async () => {
+  it('HR-02d 运行时 build 不匹配时拒绝（PID 相同也不能放行）', async () => {
+    const code = await captureExit(() => harness.assertIdentity(
+      fakeBrowser(4242, { build_id: 'wrong-build' }), { pid: 4242 }, 't'
+    ));
+    expect(code).toBe(4);
+  });
+
+  it('HR-02e 指定 userDataDir 时必须匹配数据目录身份', async () => {
+    const actual = runtimeIdentity.getRuntimeIdentity({ pid: 4242, userDataDir: '/tmp/other-user-data' });
+    const code = await captureExit(() => harness.assertIdentity(
+      fakeBrowser(4242, actual), { pid: 4242 }, 't', '/tmp/expected-user-data'
+    ));
+    expect(code).toBe(4);
+  });
+
+  it('HR-02f 拿不到子进程 pid 时抛错（不是静默放行）', async () => {
     await expect(harness.assertIdentity(fakeBrowser(1), null, 't')).rejects.toThrow(/pid/);
   });
 });
@@ -107,5 +127,11 @@ describe('run_all 摘要解析 — 不靠 shell grep', () => {
 
   it('HR-05d 阳性对照：解析真的会报错(不是恒返回 null 蒙混)', () => {
     expect(runner.parseVerdict('==== x PASS=3 FAIL=1 ====').fail).toBe(1);
+  });
+
+  it('HR-06 多实例套件声明并预留完整端口数', () => {
+    expect(runner.portCountForSuite('input_routing')).toBe(2);
+    expect(runner.portCountForSuite('security')).toBe(2);
+    expect(runner.portCountForSuite('profile')).toBe(1);
   });
 });

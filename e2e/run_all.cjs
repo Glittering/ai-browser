@@ -24,6 +24,11 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..');
 const BASE_PORT = Number(process.env.BASE_PORT) || 9410;
 
+// Each suite declares how many consecutive WebSocket ports it owns.
+// Multi-instance suites reserve their full range so the next suite cannot overlap.
+const SUITE_PORT_COUNTS = Object.freeze({ input_routing: 2, security: 2 });
+const portCountForSuite = (suite) => SUITE_PORT_COUNTS[suite] || 1;
+
 const SUITES = [
   'smoke', 'capabilities', 'richtext', 'network', 'value', 'canvas',
   'modeldiff', 'audit', 'nav', 'focus', 'interact', 'upload', 'view',
@@ -107,19 +112,23 @@ function portHolder(port) {
   } catch { return null; }
 }
 
-function runOne(suite, port) {
-  const holderBefore = portHolder(port);
+function runOne(suite, ports) {
+  const port = ports[0];
+  const holdersBefore = ports.map((p) => ({ port: p, pid: portHolder(p) }));
   return new Promise((resolve) => {
     const t0 = Date.now();
+    const env = { ...process.env, AI_BROWSER_PORT: String(port) };
+    if (suite === 'input_routing') env.AI_BROWSER_INPUT_ROUTING_PORT = String(port);
+    if (suite === 'security') env.AI_BROWSER_SECURITY_PORT = String(port);
     execFile(process.execPath, [path.join(ROOT, 'e2e', suite + '_ws.cjs')], {
       cwd: ROOT, encoding: 'utf8', timeout: 420000,
-      env: { ...process.env, AI_BROWSER_PORT: String(port) },
+      env,
       maxBuffer: 40 * 1024 * 1024,
     }, (err, stdout, stderr) => {
       const out = (stdout || '') + (stderr || '');
       const verdict = parseVerdict(out);
       resolve({
-        suite, port, ms: Date.now() - t0, holderBefore,
+        suite, port, ports, ms: Date.now() - t0, holdersBefore,
         code: err ? (String(err.code) === 'TIMEOUT' ? 'TIMEOUT' : err.code) : 0,
         verdict,
         fails: out.split('\n').filter((l) => l.indexOf('FAIL |') >= 0).map((l) => l.trim().slice(0, 180)),
@@ -138,14 +147,18 @@ async function main() {
   console.log('e2e 全量验收 —— 每个套件独立端口（base ' + BASE_PORT + '），共 ' + only.length + ' 个\n');
 
   const rows = [];
-  for (let i = 0; i < only.length; i++) {
-    const r = await runOne(only[i], BASE_PORT + i);
+  let portCursor = BASE_PORT;
+  for (const suite of only) {
+    const count = portCountForSuite(suite);
+    const ports = Array.from({ length: count }, (_, i) => portCursor + i);
+    portCursor += count;
+    const r = await runOne(suite, ports);
     rows.push(r);
     const v = r.verdict;
     const tag = v ? `PASS=${v.pass} FAIL=${v.fail}` : '无摘要(未知)';
     const ok = v && v.fail === 0 && r.code === 0;
     console.log(
-      `${r.suite.padEnd(13)} port=${r.port} ${String(r.ms + 'ms').padEnd(8)} exit=${String(r.code).padEnd(6)} ${tag.padEnd(16)} ${ok ? '' : '  <<<'}`
+      `${r.suite.padEnd(13)} ports=${r.ports.join(',')} ${String(r.ms + 'ms').padEnd(8)} exit=${String(r.code).padEnd(10)} ${tag.padEnd(16)} ${ok ? '' : '  <<<'}`
     );
     r.fails.forEach((f) => console.log('      ! ' + f));
     if (!v && r.tail && r.tail.length) {
@@ -155,8 +168,8 @@ async function main() {
     r.notes.forEach((n) => console.log('      ~ ' + n));
     // 起跑前端口就被别人占着 → 这套件根本没机会跑。必须说清是谁占的，
     // 否则结论是"这个套件坏了"，而真相是"上一个套件没收拾干净"。
-    if (r.holderBefore) {
-      console.log(`      ~ 起跑前 port=${r.port} 已被 pid ${r.holderBefore} 占用（不是本次拉起的，套件会拒绝跑）`);
+    for (const holder of r.holdersBefore.filter((x) => x.pid)) {
+      console.log(`      ~ 起跑前 port=${holder.port} 已被 pid ${holder.pid} 占用（不是本次拉起的）`);
     }
   }
 
@@ -165,7 +178,7 @@ async function main() {
   // "没摘要"绝不能算通过 —— 上次就是把"没摘要"当成了"跑完了但崩溃"。
   const unknown = rows.filter((r) => !r.verdict).map((r) => r.suite);
   // 端口被占 ≠ 产品坏了。分开报，否则"环境脏"会一直伪装成"代码回归"。
-  const envBad = rows.filter((r) => r.holderBefore || r.notes.some((n) => /一直被占用/.test(n)))
+  const envBad = rows.filter((r) => r.holdersBefore.some((x) => x.pid) || r.notes.some((n) => /一直被占用/.test(n)))
     .map((r) => r.suite);
   const bad = rows.filter((r) => !r.verdict || r.verdict.fail > 0 || r.code !== 0).map((r) => r.suite);
 
@@ -177,6 +190,6 @@ async function main() {
   process.exit(bad.length ? 1 : 0);
 }
 
-module.exports = { parseVerdict, SUITES };
+module.exports = { parseVerdict, SUITES, SUITE_PORT_COUNTS, portCountForSuite };
 
 if (require.main === module) main();
