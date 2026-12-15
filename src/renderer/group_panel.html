@@ -30,7 +30,14 @@
   #dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #666; }
   #title {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 11px; color: #e8e8e8;
+    border: 0; padding: 0; background: transparent; text-align: left;
+    font: inherit; font-size: 11px; color: #e8e8e8; cursor: text;
+  }
+  #title:hover { color: #fff; text-decoration: underline dotted #777; text-underline-offset: 3px; }
+  #title:focus-visible { outline: 1px solid #62626a; border-radius: 3px; }
+  #title-editor {
+    flex: 1; min-width: 0; height: 23px; border: 1px solid #58799a; border-radius: 4px;
+    padding: 0 5px; background: #17171a; color: #fff; font: inherit; font-size: 11px;
   }
   #count {
     font-size: 10px; color: #999; background: #333338;
@@ -104,9 +111,24 @@
     color: #55555c; font-size: 11px;
   }
   .thumb .live {
-    position: absolute; top: 5px; right: 5px; font-size: 9px; color: #9ad0ff;
+    position: absolute; top: 5px; left: 5px; font-size: 9px; color: #9ad0ff;
     background: rgba(0,0,0,.55); border-radius: 3px; padding: 1px 4px;
   }
+  .cell-close {
+    position: absolute; z-index: 2; top: 5px; right: 5px;
+    width: 22px; height: 22px; display: flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 4px; background: rgba(0,0,0,.72); color: #fff;
+    font: inherit; font-size: 17px; line-height: 1; cursor: pointer; opacity: 0;
+    transition: opacity 90ms ease;
+  }
+  .cell:hover .cell-close, .cell-close:focus-visible { opacity: 1; }
+  .cell-close svg { display: block; width: 10px; height: 10px; flex: none; }
+  .cell-close path {
+    fill: none; stroke: currentColor; stroke-width: 1.6;
+    stroke-linecap: round; vector-effect: non-scaling-stroke;
+  }
+  .cell-close:hover { background: #d9534f; }
+  .cell-close:focus-visible { outline: 1px solid #fff; }
   .cap {
     height: 20px; line-height: 20px; font-size: 11px; color: #a9a9b0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -118,7 +140,7 @@
 <body>
 <div id="head">
   <span id="dot"></span>
-  <span id="title"></span>
+  <button id="title" type="button" title="点击修改组名" aria-label="点击修改标签组名称"></button>
   <span id="count"></span>
   <span id="hint"></span>
 </div>
@@ -186,7 +208,9 @@ function scheduleMeasure(seq) {
 
 /** "可滚动"由渲染层自己判断：溢出了才说，免得让人以为少了几页。 */
 function syncHint() {
-  const base = (current && current.mode === 'grid') ? '点击切换页面' : '点击组名看缩略图';
+  const base = (current && current.mode === 'grid')
+    ? '点缩略图切换 · 点名称改名'
+    : '点页面切换 · 点名称改名';
   const over = bodyEl.scrollHeight > bodyEl.clientHeight + 1;
   hintEl.textContent = base + (over ? ' · 可滚动' : '');
 }
@@ -206,7 +230,7 @@ window.__render = function (p) {
   current = p;
   dotEl.style.background = p.color || '#666';
   titleEl.textContent = p.label || '';
-  titleEl.title = p.label || '';
+  titleEl.title = p.label ? '点击修改组名：' + p.label : '';
   countEl.textContent = String((p.items || []).length) +
     (p.limit ? '/' + p.limit : '');
   // 提示文案由渲染层自己判断（溢出了才说"可滚动"）：主进程不知道也不需要知道
@@ -243,7 +267,10 @@ window.__render = function (p) {
       cell.innerHTML =
         '<div class="thumb">' +
         (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
-        (it.active ? '<span class="live">当前</span>' : '') + '</div>' +
+        (it.active ? '<span class="live">当前</span>' : '') +
+        '<button class="cell-close" type="button" data-close="' + it.id + '" title="关闭这一页" aria-label="关闭这一页">' +
+          '<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg></button>' +
+        '</div>' +
         '<div class="cap">' + esc(it.title) + '</div>';
       grid.appendChild(cell);
     }
@@ -306,6 +333,49 @@ window.__thumb = function (id, dataUrl) {
   }
   img.src = dataUrl;
 };
+
+// 组名在列表与缩略图两种模式共用同一标题入口：点击后原位编辑。
+// Enter 保存，Esc 取消，失焦保存；空名称由主进程拒绝并通过标签栏提示。
+async function finishRename(editor, commit) {
+  if (editor.dataset.finished === '1') return;
+  editor.dataset.finished = '1';
+  const next = String(editor.value || '').trim();
+  if (editor.parentNode) editor.replaceWith(titleEl);
+  if (!commit || !next || next === current.label || !current.group) return;
+  if (!ipcRenderer || typeof ipcRenderer.invoke !== 'function') return;
+  try {
+    const result = await ipcRenderer.invoke('gp:rename-group', { group: current.group, label: next });
+    if (result && result.ok) {
+      current.label = result.label;
+      titleEl.textContent = result.label;
+      titleEl.title = '点击修改组名：' + result.label;
+    }
+  } catch (e) { /* 主进程会把失败原因提示到标签栏 */ }
+}
+
+function beginRename() {
+  if (!current.group || !ipcRenderer || typeof ipcRenderer.invoke !== 'function' ||
+      document.getElementById('title-editor')) return;
+  const editor = document.createElement('input');
+  editor.id = 'title-editor';
+  editor.type = 'text';
+  editor.maxLength = 32;
+  editor.value = String(current.label || '');
+  editor.setAttribute('aria-label', '修改标签组名称');
+  titleEl.replaceWith(editor);
+  editor.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); finishRename(editor, true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finishRename(editor, false); }
+  });
+  editor.addEventListener('blur', function () { finishRename(editor, true); });
+  editor.focus();
+  editor.select();
+}
+
+titleEl.addEventListener('click', beginRename);
+titleEl.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); beginRename(); }
+});
 
 bodyEl.addEventListener('click', function (e) {
   // 「+」必须先判：它的 data-act 不是 switch，但里面没有 tab id，

@@ -996,7 +996,7 @@ class PageManager {
       const bound = this._sessionGroup.get(sid);
       const bg = bound ? this._groups.get(bound) : null;
       if (bg && (bg.profile || null) === wantProfile) {
-        if (wantLabel) bg.label = wantLabel;
+        if (wantLabel && !bg.customLabel) bg.label = wantLabel;
         if (o.capped === true) bg.capped = true;
         if (scope && !bg.scope) bg.scope = scope;
         return bg;
@@ -1033,7 +1033,9 @@ class PageManager {
         scope,
         profile: wantProfile,
         seq,
-        label: wantLabel || (ident && ident.label) || ('Agent ' + seq),
+        label: ident && ident.customLabel ? ident.label : (wantLabel || (ident && ident.label) || ('Agent ' + seq)),
+        // 用户手动改过名后，agent 重连不能再用客户端自动名称覆盖它。
+        customLabel: !!(ident && ident.customLabel),
         // 颜色按组的诞生顺序取，不按 key 哈希：人记的是"紫色的那个"，
         // 哈希出来每组都可能撞色。
         color: (ident && ident.color) || tabGroup.colorFor(seq - 1),
@@ -1055,9 +1057,9 @@ class PageManager {
         g.label = `${String(g.label).replace(/ #\d+$/, '')} #${seq}`;
       }
       this._groups.set(gid, g);
-      this._groupIdent.set(identKey, { seq, color: g.color, label: g.label, at: Date.now(), gid });
+      this._groupIdent.set(identKey, { seq, color: g.color, label: g.label, customLabel: g.customLabel === true, at: Date.now(), gid });
     } else {
-      if (wantLabel) g.label = wantLabel;
+      if (wantLabel && !g.customLabel) g.label = wantLabel;
       if (scope && !g.scope) g.scope = scope;
       g.lastUsedAt = Date.now();
     }
@@ -1201,6 +1203,7 @@ class PageManager {
       seq: Number(g.seq) || 0,
       color: g.color,
       label: g.label,
+      customLabel: g.customLabel === true,
       at: Date.now(),
       gid: g.id,
     });
@@ -1221,6 +1224,44 @@ class PageManager {
       return { id, kind: 'human', label: '我的标签页', color: null, limit: null };
     }
     return this._groups.get(id) || { id, kind: 'agent', label: id, color: null, limit: null };
+  }
+
+  /** Rename a live group without allowing subsequent agent refreshes to undo it. */
+  renameGroup(groupId, label) {
+    const id = String(groupId || '');
+    const g = id && id !== tabGroup.HUMAN_GROUP ? this._groups.get(id) : null;
+    if (!g) return { ok: false, error: 'group_not_found', message: '标签组已不存在' };
+
+    const next = String(label == null ? '' : label)
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+      .slice(0, 32);
+    if (!next) return { ok: false, error: 'empty_label', message: '组名不能为空' };
+
+    const folded = next.toLocaleLowerCase();
+    for (const other of this._groups.values()) {
+      if (other.id !== id && String(other.label || '').toLocaleLowerCase() === folded) {
+        return { ok: false, error: 'label_in_use', message: '已经有另一个标签组使用这个名称' };
+      }
+    }
+
+    g.label = next;
+    g.customLabel = true;
+    g.lastUsedAt = Date.now();
+    if (g.kind !== 'private') {
+      const key = g.scope || g.id;
+      const old = this._groupIdent.get(key) || {};
+      this._groupIdent.set(key, {
+        ...old,
+        seq: Number(g.seq) || Number(old.seq) || 0,
+        color: g.color || old.color,
+        label: next,
+        customLabel: true,
+        at: Date.now(),
+        gid: g.id,
+      });
+    }
+    return { ok: true, label: next };
   }
 
   /** 组里还有哪些页（按 tabId 升序 = 创建顺序）。 */

@@ -936,6 +936,17 @@ function createWindow() {
     if (!groupPanel) return;
     groupPanel.show(req || {});
   });
+  // 组名属于主进程元数据：标签栏、悬停列表和缩略图宫格都从这里读取同一个值。
+  ipcMain.handle('gp:rename-group', (_e, req) => {
+    const r = req || {};
+    const result = pageManager.renameGroup(String(r.group || ''), r.label);
+    if (!result || result.ok !== true) {
+      notifyTabBar('无法修改标签组名称：', (result && result.message) || '操作失败');
+      return result || { ok: false, error: 'rename_failed' };
+    }
+    refreshTabBar();
+    return result;
+  });
   // 标签栏报「鼠标离开 pill」：延时收起，不是立刻 —— 面板自己的 enter 能取消。
   // 这样"pill → 面板""pill A → pill B"两路都不会闪。
   ipcMain.on('group:panel-hide', () => { if (groupPanel) groupPanel.scheduleHide(); });

@@ -1,0 +1,46 @@
+services:
+  ai-browser:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${AI_BROWSER_IMAGE:-ai-browser:local}
+    restart: unless-stopped
+    shm_size: 2gb
+    ports:
+      - "${AI_BROWSER_WEB_BIND_IP:-0.0.0.0}:${AI_BROWSER_WEB_PORT:-6080}:6080"
+      - "${AI_BROWSER_MCP_BIND_IP:-0.0.0.0}:${AI_BROWSER_MCP_HOST_PORT:-9233}:9233"
+    volumes:
+      - ai-browser-data:/data
+    environment:
+      DISPLAY: ":1"
+      SCREEN_WIDTH: "1600"
+      SCREEN_HEIGHT: "1000"
+      AI_BROWSER_GPU: "off"
+      AI_BROWSER_SANDBOX: "0"
+      AI_BROWSER_PUBLIC_HOST: "${AI_BROWSER_PUBLIC_HOST:?Set AI_BROWSER_PUBLIC_HOST to the NAS LAN IPv4 address used in the Viewer URL}"
+      AI_BROWSER_USER_DATA: /data/user-data
+      AI_BROWSER_DOWNLOAD_DIR: /data/downloads
+      AI_BROWSER_PORT: "9223"
+      AI_BROWSER_AGENT_NAME: "${AI_BROWSER_AGENT_NAME:-${COMPOSE_PROJECT_NAME:-ai-browser}}"
+      AI_BROWSER_AGENT_SCOPE: "${AI_BROWSER_AGENT_SCOPE:-${COMPOSE_PROJECT_NAME:-ai-browser}}"
+      AI_BROWSER_MCP_TRANSPORT: "http"
+      AI_BROWSER_MCP_HTTP_PORT: "9233"
+      AI_BROWSER_MCP_BIND_HOST: "0.0.0.0"
+      AI_BROWSER_MCP_HOST_PORT: "${AI_BROWSER_MCP_HOST_PORT:-9233}"
+      AI_BROWSER_MCP_TOKEN_FILE: /data/auth/mcp-token
+      AI_BROWSER_VIEWER_ADMIN_TOKEN_FILE: /data/auth/viewer-admin-token
+      AI_BROWSER_VIEWER_HOST_PORT: "${AI_BROWSER_WEB_PORT:-6080}"
+      AI_BROWSER_VIEWER_PASSWORD: "${AI_BROWSER_VIEWER_PASSWORD:-}"
+      AI_BROWSER_VIEWER_PASSWORD_FILE: "${AI_BROWSER_VIEWER_PASSWORD_FILE:-}"
+      AI_BROWSER_MCP_ALLOWED_HOSTS: "${AI_BROWSER_MCP_ALLOWED_HOSTS:-}"
+      AI_BROWSER_TLS_CERT_FILE: /data/tls/server.crt
+      AI_BROWSER_TLS_KEY_FILE: /data/tls/server.key
+    healthcheck:
+      test: ["CMD", "node", "/app/docker/healthcheck.cjs"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  ai-browser-data:

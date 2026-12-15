@@ -59,6 +59,19 @@ function openStderrFd() {
  * Returns the child process. Callers may attach their own exit handling; when
  * run as a script the exit code is forwarded so npm/npx sees real failures.
  */
+function buildElectronArgs(appRoot, env = process.env, platform = process.platform) {
+  const args = [];
+  // The app defaults to its restricted-container compatibility mode on Linux.
+  // Pass the switch on the initial Electron argv, before Chromium creates its
+  // zygote/sandbox helpers. app.commandLine.appendSwitch in main is retained
+  // as a second explicit guard, but runs too late for early sandbox setup.
+  if (platform === 'linux' && env.AI_BROWSER_SANDBOX !== '1') {
+    args.push('--no-sandbox');
+  }
+  args.push(appRoot);
+  return args;
+}
+
 function launchElectron() {
   const { resolveElectronBinary } = require('./electron_resolve.cjs');
   const electron = resolveElectronBinary();
@@ -73,12 +86,12 @@ function launchElectron() {
     stdio = ['inherit', 'inherit', err.fd];
     console.log('[start] Electron stderr → ' + err.path + '（崩溃时的 FATAL 原文会落到这里）');
   }
-  const child = spawn(electron, [root], { cwd: root, stdio, env });
+  const child = spawn(electron, buildElectronArgs(root, env), { cwd: root, stdio, env });
   if (err) { try { fs.closeSync(err.fd); } catch {} }
   return child;
 }
 
-module.exports = { launchElectron, appRoot: root };
+module.exports = { launchElectron, buildElectronArgs, appRoot: root };
 
 if (require.main === module) {
   const child = launchElectron();

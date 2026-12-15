@@ -1,0 +1,110 @@
+# Run the existing Electron AI Browser in one Linux container and expose its
+# real desktop through KasmVNC's browser-native remote desktop client.
+FROM node:22-bookworm-slim
+
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:1 \
+    SCREEN_WIDTH=1600 \
+    SCREEN_HEIGHT=1000 \
+    LANG=C.UTF-8 \
+    AI_BROWSER_GPU=off \
+    AI_BROWSER_USER_DATA=/data/user-data \
+    AI_BROWSER_DOWNLOAD_DIR=/data/downloads \
+    AI_BROWSER_PORT=9223
+
+# Pin KasmVNC and verify the architecture-specific upstream release artifact.
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) \
+        KASM_ARCH=amd64; \
+        KASM_SHA256=5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993 \
+        ;; \
+      arm64) \
+        KASM_ARCH=arm64; \
+        KASM_SHA256=b847429cbcf95736fdd5c3be682eea38cae4d689f012eec9c2d5f221b175d1c2 \
+        ;; \
+      *) echo "Unsupported Debian architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      dbus-x11 \
+      fonts-liberation \
+      fonts-noto-cjk \
+      fonts-noto-color-emoji \
+      libasound2 \
+      libatk-bridge2.0-0 \
+      libatk1.0-0 \
+      libatspi2.0-0 \
+      libcups2 \
+      libdbus-1-3 \
+      libdrm2 \
+      libgbm1 \
+      libglib2.0-0 \
+      libgtk-3-0 \
+      libnotify4 \
+      libnspr4 \
+      libnss3 \
+      libpango-1.0-0 \
+      libpangocairo-1.0-0 \
+      libx11-6 \
+      libx11-xcb1 \
+      libxcb1 \
+      libxcomposite1 \
+      libxdamage1 \
+      libxext6 \
+      libxfixes3 \
+      libxkbcommon0 \
+      libxrandr2 \
+      libxrender1 \
+      libxshmfence1 \
+      libxss1 \
+      libxtst6 \
+      libvulkan1 \
+      openssl \
+      openbox \
+      tini \
+      x11-utils \
+      xauth; \
+    curl -fsSL \
+      "https://github.com/kasmtech/KasmVNC/releases/download/v1.5.2/kasmvncserver_debian_bookworm_1.5.2_${KASM_ARCH}.deb" \
+      -o /tmp/kasmvncserver.deb; \
+    echo "$KASM_SHA256  /tmp/kasmvncserver.deb" | sha256sum -c -; \
+    apt-get install -y --no-install-recommends /tmp/kasmvncserver.deb; \
+    rm -f /tmp/kasmvncserver.deb; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update && apt-get install -y --no-install-recommends xdotool \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev \
+    && node node_modules/electron/install.js
+
+COPY . .
+COPY docker/kasmvnc.yaml /etc/kasmvnc/kasmvnc.yaml
+COPY docker/entrypoint.sh /app/docker/entrypoint.sh
+COPY docker/run-desktop.sh /app/docker/run-desktop.sh
+COPY docker/generate-certs.sh /app/docker/generate-certs.sh
+COPY docker/provision-viewer-auth.sh /app/docker/provision-viewer-auth.sh
+COPY docker/provision-mcp-auth.sh /app/docker/provision-mcp-auth.sh
+COPY docker/provision-viewer-admin-auth.sh /app/docker/provision-viewer-admin-auth.sh
+COPY docker/index.html /app/docker/index.html
+COPY docker/render-viewer-config.cjs /app/docker/render-viewer-config.cjs
+COPY docker/healthcheck.cjs /app/docker/healthcheck.cjs
+COPY docker/patch-kasmvnc-viewer.cjs /app/docker/patch-kasmvnc-viewer.cjs
+RUN chmod 0755 /app/docker/entrypoint.sh /app/docker/run-desktop.sh /app/docker/generate-certs.sh /app/docker/provision-viewer-auth.sh /app/docker/provision-mcp-auth.sh /app/docker/provision-viewer-admin-auth.sh \
+    && mkdir -p /data/user-data /data/downloads /data/tls /home/node/.vnc \
+    && chown -R node:node /app /data /home/node/.vnc \
+    && chown root:root /app/node_modules/electron/dist/chrome-sandbox \
+    && chmod 4755 /app/node_modules/electron/dist/chrome-sandbox
+
+USER node
+VOLUME ["/data"]
+EXPOSE 6080 9233
+
+# Tini is the sole init process; Compose must not add a second init wrapper.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/app/docker/entrypoint.sh"]
