@@ -2,6 +2,7 @@
 // Exposes browse_web tool so Claude Code/Cursor/Codex can navigate, read, act on web pages
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { startMcpHttpTransport } from './mcp_http_transport.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -134,6 +135,7 @@ async function ensureBrowser() {
   return info.running;
 }
 
+function createMcpServer() {
 const server = new Server(
   { name: 'ai-browser-mcp', version: VERSION },
   // resources/prompts 声明为空能力：协议要求即使一个都没有也要正常应答这两个
@@ -494,6 +496,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
+  return server;
+}
+
 async function main() {
   // Lazy loading: do NOT spawn Electron here. It used to start at MCP-server
   // boot via ensureElectronRunning(), which made every MCP client launch pull up
@@ -520,10 +525,15 @@ async function main() {
     // 技能目录存在与否绝不能影响 MCP 启动
   }
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  // stderr is for logging only; stdout is the MCP protocol
-  console.error('AI Browser MCP server started (stdio, lazy Electron)');
+  if (process.env.AI_BROWSER_MCP_TRANSPORT === 'http') {
+    await startMcpHttpTransport({ createServer: createMcpServer });
+  } else {
+    const server = createMcpServer();
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+    // stderr is for logging only; stdout is the MCP protocol
+    console.error('AI Browser MCP server started (stdio, lazy Electron)');
+  }
 }
 
 main().catch((e) => {

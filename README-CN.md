@@ -156,6 +156,26 @@ Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附
 | 时效性 | toast 一闪就没了 | 消息、弹窗、验证状态都在树的 context 里 |
 | 登录态 | 每次临时实例 | 常驻会话，扫一次码长期有效 |
 
+## Docker / NAS：群晖单机运行
+
+当前采用**一台 NAS、一个 Docker Compose 项目、一个 AI Browser 容器、一个持久化数据卷**。这已经足够提供一个长期运行、可由人查看、可由局域网 Agent 通过 MCP 操作的真实桌面浏览器。当前阶段不扩增 Worker，不建设集群、调度器或控制平面。
+
+当前群晖实例：
+
+- 人类查看桌面：`https://192.168.0.35:6083`（Viewer Basic Auth）
+- Agent 连接 MCP：`https://192.168.0.35:9235/mcp`（独立 Bearer Token）
+- Docker bridge 端口映射：NAS 6083 → 容器 6080；NAS 9235 → 容器 9233。
+- 内部浏览器控制 WebSocket 9223 不对局域网发布。
+- 浏览器 Profile、Cookie、下载、证书和凭据保存在持久化数据卷中；停止或更新容器时必须保留该卷。
+
+Viewer 密码和 MCP Token 是两套独立凭据：人通过 Viewer 密码登录，Agent 通过 MCP Token 操作浏览器。Viewer 密码可通过只读文件或 Docker 环境变量预设；未设置时只在首次启动时生成并持久化。登录 Viewer 后，首页可以查看/复制 MCP Token、复制完整 MCP 配置，或在确认后手动重新生成；重启不会自动轮换。**管理权限还有第三层隔离**：Viewer 页面内部使用独立管理密钥，只有已登录的 Viewer 页面能轮换 MCP Token；Agent 即使持有 MCP Token，也不能自行轮换。内部管理密钥不显示、不复制、不交给 Agent。Agent 不需要 Viewer 密码，但它所在机器需要信任本实例的 `ca.crt`。不要导出 CA 私钥。
+
+部署、启动 / 停止、如何取凭据、如何安装 CA、Compose 配置、文件职责、镜像更新、备份恢复和故障排查，统一见：
+
+[`docs/product/SYNOLOGY-SINGLE-INSTANCE-GUIDE.md`](docs/product/SYNOLOGY-SINGLE-INSTANCE-GUIDE.md)。
+
+Docker 目录的文件职责索引见 [`docker/README.md`](docker/README.md)。
+
 ## 几个 Agent 同时用同一个浏览器
 
 每条 WS 连接（每个 MCP 进程）有**自己的工作标签页**。调用省略 `tab` 时，目标按

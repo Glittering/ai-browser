@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+  <title>AI Browser · 管理与连接</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #101827;
+      color: #f3f4f6;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; padding: 32px 16px; }
+    main { width: min(760px, 100%); margin: 0 auto; }
+    h1 { margin: 0; font-size: 28px; letter-spacing: -.02em; }
+    h2 { margin: 0; font-size: 18px; }
+    p { margin: 8px 0; color: #cbd5e1; }
+    a { color: #93c5fd; }
+    .intro { margin: 6px 0 24px; color: #9ca3af; }
+    .card { margin: 16px 0; padding: 22px; border: 1px solid #344155; border-radius: 14px; background: #1b2738; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+    .eyebrow { color: #93c5fd; font-size: 12px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; }
+    .muted { color: #9ca3af; font-size: 13px; }
+    .token-row { display: flex; gap: 8px; margin-top: 8px; }
+    input { min-width: 0; flex: 1; padding: 12px; border: 1px solid #526176; border-radius: 8px; background: #0e1725; color: #e5e7eb; font: 13px ui-monospace, SFMono-Regular, Consolas, monospace; }
+    button { border: 0; border-radius: 8px; padding: 11px 15px; color: white; background: #334155; font: inherit; cursor: pointer; }
+    button:disabled { cursor: wait; opacity: .6; }
+    button.primary { background: #2563eb; }
+    button.danger { background: #9f3434; }
+    button.link { padding: 4px 0; background: transparent; color: #93c5fd; }
+    .actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 14px; }
+    .endpoint { padding: 10px 12px; border-radius: 8px; background: #0e1725; color: #dbeafe; font: 13px ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+    .status { min-height: 24px; margin-top: 10px; font-size: 13px; color: #a7f3d0; }
+    .warning { color: #fcd34d; }
+    ol { margin: 12px 0; padding-left: 22px; color: #d1d5db; }
+    li { margin: 5px 0; }
+    .desktop-card { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
+    .desktop-card p { margin: 4px 0 0; }
+    .footer { padding: 8px 2px; color: #8290a3; font-size: 12px; }
+    @media (max-width: 560px) {
+      body { padding: 18px 12px; }
+      .card { padding: 17px; }
+      .desktop-card { display: block; }
+      .desktop-card button { width: 100%; margin-top: 14px; }
+      .token-row { flex-wrap: wrap; }
+      .token-row input { flex-basis: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Your browser workspace</div>
+    <h1>AI Browser</h1>
+    <p class="intro">浏览器已经启动。你可以在这里管理 Agent 连接，然后进入真实桌面。</p>
+
+    <section class="card" aria-labelledby="mcp-title">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">Agent connection</div>
+          <h2 id="mcp-title">Agent 连接配置</h2>
+        </div>
+      </div>
+      <p>把下面的配置添加到支持 MCP 的 Agent。Viewer 登录账号和 MCP Token 是两套独立凭据；Agent 只需要 MCP Token。</p>
+      <div id="mcp-endpoint" class="endpoint">正在读取 MCP 地址…</div>
+      <div class="token-row">
+        <input id="mcp-token" type="password" readonly autocomplete="off" spellcheck="false" aria-label="MCP Bearer Token">
+        <button id="toggle-token" type="button">显示</button>
+      </div>
+      <div class="actions">
+        <button id="copy-token" type="button">复制 Token</button>
+        <button id="copy-config" class="primary" type="button">复制 MCP 配置</button>
+        <button id="rotate-token" class="danger" type="button">重新生成 Token</button>
+      </div>
+      <div id="token-status" class="status" role="status" aria-live="polite"></div>
+      <p class="muted">重新生成后，旧 Token 会立即失效，所有已连接的 Agent 都需要更新配置并重新连接。系统不会自动轮换 Token。</p>
+    </section>
+
+    <section class="card" aria-labelledby="certificate-title">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">Secure connection</div>
+          <h2 id="certificate-title">HTTPS 证书</h2>
+        </div>
+      </div>
+      <p>首次使用的电脑需要信任本实例的 CA 证书，之后 Viewer 的剪贴板与输入体验才完整。</p>
+      <div class="actions">
+        <a class="button" href="/ai-browser-ca.crt" download>下载 CA 证书</a>
+      </div>
+      <ol>
+        <li>macOS：将证书导入“系统”钥匙串，并设为“始终信任”。</li>
+        <li>Windows：导入“本地计算机 → 受信任的根证书颁发机构”。</li>
+        <li>Linux：安装到系统 CA 信任库。Agent 如果运行在另一个容器，还需要在该容器中信任 CA。</li>
+        <li>完成后重新打开本页，确认浏览器识别为安全连接。</li>
+      </ol>
+      <p id="secure-status" class="muted"></p>
+    </section>
+
+    <section class="card desktop-card" aria-labelledby="desktop-title">
+      <div>
+        <div class="eyebrow">Remote desktop</div>
+        <h2 id="desktop-title">进入 AI Browser 桌面</h2>
+        <p>打开真实 Electron 窗口。你可以登录网站、完成扫码或人工验证，Agent 会继续使用同一个浏览器会话。</p>
+      </div>
+      <button id="enter" class="primary" type="button">进入浏览器桌面</button>
+    </section>
+
+    <p class="footer">管理功能由当前 Viewer 登录保护。请只把 MCP Token 交给你信任的 Agent；不要公开分享连接配置。</p>
+  </main>
+
+  <!-- AI_BROWSER_RUNTIME_CONFIG -->
+  <script>
+    const secureStatus = document.getElementById('secure-status');
+    const secure = window.isSecureContext === true;
+    secureStatus.textContent = secure
+      ? '安全上下文已启用。全屏后可捕获更多系统快捷键；剪贴板首次使用可能需要浏览器授权。'
+      : '当前连接尚未被浏览器识别为安全上下文。请先安装上面的 CA 证书并重新打开页面。';
+    if (!secure) secureStatus.classList.add('warning');
+
+    const runtimeNode = document.getElementById('ai-browser-runtime-config');
+    let runtimeConfig = null;
+    try {
+      runtimeConfig = runtimeNode ? JSON.parse(runtimeNode.textContent) : null;
+    } catch {
+      runtimeConfig = null;
+    }
+
+    const tokenInput = document.getElementById('mcp-token');
+    const endpoint = document.getElementById('mcp-endpoint');
+    const tokenStatus = document.getElementById('token-status');
+    const rotateButton = document.getElementById('rotate-token');
+
+    function setToken(value) {
+      runtimeConfig.token = value;
+      tokenInput.value = value;
+      tokenInput.type = 'password';
+      document.getElementById('toggle-token').textContent = '显示';
+    }
+
+    function setStatus(message, warning = false) {
+      tokenStatus.textContent = message;
+      tokenStatus.style.color = warning ? '#fcd34d' : '#a7f3d0';
+    }
+
+    async function copyText(value) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        return;
+      }
+      const helper = document.createElement('textarea');
+      helper.value = value;
+      helper.style.position = 'fixed';
+      helper.style.opacity = '0';
+      document.body.appendChild(helper);
+      helper.select();
+      const copied = document.execCommand('copy');
+      helper.remove();
+      if (!copied) throw new Error('浏览器未允许复制，请手动选择文本复制。');
+    }
+
+    if (!runtimeConfig || !/^[a-f0-9]{64}$/i.test(runtimeConfig.token || '') || !/^[a-f0-9]{64}$/i.test(runtimeConfig.adminToken || '') || !runtimeConfig.mcpUrl || !runtimeConfig.rotateUrl) {
+      tokenInput.value = '';
+      endpoint.textContent = 'MCP 配置信息暂时不可用，请检查容器日志。';
+      rotateButton.disabled = true;
+      setStatus('MCP 管理配置未正确加载。', true);
+    } else {
+      endpoint.textContent = runtimeConfig.mcpUrl;
+      setToken(runtimeConfig.token);
+    }
+
+    document.getElementById('toggle-token').addEventListener('click', () => {
+      const showing = tokenInput.type === 'text';
+      tokenInput.type = showing ? 'password' : 'text';
+      document.getElementById('toggle-token').textContent = showing ? '显示' : '隐藏';
+    });
+
+    document.getElementById('copy-token').addEventListener('click', async () => {
+      if (!runtimeConfig) return;
+      try {
+        await copyText(runtimeConfig.token);
+        setStatus('MCP Token 已复制。');
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    document.getElementById('copy-config').addEventListener('click', async () => {
+      if (!runtimeConfig) return;
+      const config = {
+        mcpServers: {
+          'ai-browser': {
+            type: 'http',
+            url: runtimeConfig.mcpUrl,
+            headers: { Authorization: `Bearer ${runtimeConfig.token}` }
+          }
+        }
+      };
+      try {
+        await copyText(JSON.stringify(config, null, 2));
+        setStatus('MCP 配置已复制。将其导入 Agent，并确保 Agent 运行环境信任本实例 CA。');
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    rotateButton.addEventListener('click', async () => {
+      if (!runtimeConfig || rotateButton.disabled) return;
+      const confirmed = window.confirm(
+        '重新生成后，旧 Token 会立即失效，所有使用此 Token 的 Agent 都需要更新配置并重新连接。确定继续吗？'
+      );
+      if (!confirmed) return;
+
+      rotateButton.disabled = true;
+      setStatus('正在安全地更新 MCP Token…');
+      try {
+        const response = await fetch(runtimeConfig.rotateUrl, {
+          method: 'POST',
+          headers: { 'X-AI-Browser-Admin-Token': runtimeConfig.adminToken },
+          cache: 'no-store',
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !/^[a-f0-9]{64}$/i.test(result.token || '')) {
+          if (response.status === 401) throw new Error('当前页面里的 Token 已过期。请刷新页面后再试。');
+          throw new Error(result.error || `Token 更新失败（HTTP ${response.status}）`);
+        }
+        setToken(result.token);
+        setStatus('Token 已重新生成。请复制最新 MCP 配置并更新 Agent。');
+      } catch (error) {
+        setStatus(error.message || 'Token 更新失败，请刷新页面重试。', true);
+      } finally {
+        rotateButton.disabled = false;
+      }
+    });
+
+    function openDesktop() {
+      const target = new URL('/vnc.html', window.location.href);
+      target.searchParams.set('host', window.location.hostname);
+      target.searchParams.set('port', window.location.port || '6080');
+      target.searchParams.set('autoconnect', 'true');
+      target.searchParams.set('encrypt', 'true');
+      target.searchParams.set('resize', 'scale');
+      target.searchParams.set('path', 'websockify');
+      target.searchParams.set('enable_ime', 'true');
+      target.searchParams.set('clipboard_up', 'true');
+      target.searchParams.set('clipboard_down', 'true');
+      target.searchParams.set('clipboard_seamless', 'true');
+      window.location.assign(target.toString());
+    }
+
+    document.getElementById('enter').addEventListener('click', () => {
+      if (!secure) {
+        setStatus('先安装并信任 CA 证书，再进入桌面，以启用完整的输入和剪贴板能力。', true);
+        return;
+      }
+      openDesktop();
+    });
+  </script>
+</body>
+</html>

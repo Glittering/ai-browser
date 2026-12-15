@@ -157,7 +157,9 @@ export function createGroupPanel(deps) {
   }
 
   function signatureOf(items) {
-    return group + '|' + mode + '|' + items.map((i) => i.id + ':' + (i.active ? 1 : 0) + ':' + i.title).join(',');
+    const pm = getPageManager();
+    const label = pm && typeof pm.groupMeta === 'function' ? (pm.groupMeta(group) || {}).label || '' : '';
+    return group + '|' + mode + '|' + label + '|' + items.map((i) => i.id + ':' + (i.active ? 1 : 0) + ':' + i.title).join(',');
   }
 
   function execRender(data) {

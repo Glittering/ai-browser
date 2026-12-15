@@ -15,7 +15,14 @@ const HTML = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'group_panel.htm
 
 function makeHarness() {
   const sent = [];
-  const ipcRenderer = { send: (ch, payload) => sent.push([ch, payload]) };
+  const invoked = [];
+  const ipcRenderer = {
+    send: (ch, payload) => sent.push([ch, payload]),
+    invoke: async (ch, payload) => {
+      invoked.push([ch, payload]);
+      return { ok: true, label: payload.label };
+    },
+  };
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously',
     // 给一个真实 origin：默认 about:blank 是不透明来源，jsdom 在给 <img> 设
@@ -28,7 +35,7 @@ function makeHarness() {
       window.requestAnimationFrame = (fn) => window.setTimeout(() => fn(Date.now()), 0);
     },
   });
-  return { window: dom.window, doc: dom.window.document, sent };
+  return { window: dom.window, doc: dom.window.document, sent, invoked };
 }
 
 const payload = (mode, items) => ({
@@ -136,6 +143,47 @@ describe('GP-UI 宫格', () => {
     h.window.__render(payload('grid', items()));
     h.doc.querySelector('.cell[data-id="3"]').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
     expect(h.sent).toContainEqual(['gp:activate', 3]);
+  });
+
+  it('GPN-7b: 宫格缩略图提供单页关闭按钮，关闭不能同时切页', () => {
+    const h = makeHarness();
+    h.window.__render(payload('grid', items()));
+    const close = h.doc.querySelector('.cell[data-id="3"] .cell-close');
+    expect(close).toBeTruthy();
+    const icon = close.querySelector('svg');
+    expect(icon, '关闭图标必须使用独立 SVG，避免 × 字体基线造成偏心').toBeTruthy();
+    expect(icon.getAttribute('viewBox')).toBe('0 0 10 10');
+    expect(icon.querySelectorAll('path').length).toBe(1);
+    expect(icon.querySelector('path').getAttribute('d')).toBe('M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4');
+    expect(close.textContent).toBe('');
+    close.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:close-tab', 3]]);
+  });
+});
+
+describe('GP-UI 组名编辑', () => {
+  it.each(['list', 'grid'])('GPN-16: %s 模式点击标题即可改名', async (mode) => {
+    const h = makeHarness();
+    h.window.__render({ ...payload(mode, items()), group: 'private:1' });
+    h.doc.getElementById('title').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    const input = h.doc.getElementById('title-editor');
+    expect(input).toBeTruthy();
+    input.value = '研发环境';
+    input.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.invoked).toEqual([['gp:rename-group', { group: 'private:1', label: '研发环境' }]]);
+    expect(h.doc.getElementById('title').textContent).toBe('研发环境');
+  });
+
+  it('GPN-17: Esc 取消编辑，不向主进程提交改名', () => {
+    const h = makeHarness();
+    h.window.__render({ ...payload('grid', items()), group: 'agent:a' });
+    h.doc.getElementById('title').click();
+    const input = h.doc.getElementById('title-editor');
+    input.value = '不保存';
+    input.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(h.invoked).toEqual([]);
+    expect(h.doc.getElementById('title').textContent).toBe('Claude');
   });
 });
 

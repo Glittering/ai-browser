@@ -1870,6 +1870,44 @@ describe('无痕组（private）', () => {
 // 2026-12-05：组 pill 左侧那个 ×（用户要求"像 macOS 关窗口那样整组关掉"）。
 // 关键不是"能关"，而是**一次关干净**：边遍历 Map 边 closeTab 会跳过元素，
 // 一组 8 页只会关掉一半 —— 那比没有这个按钮更糟（人以为关完了，其实还剩几页）。
+describe('标签组手动改名', () => {
+  it('PM-GR-1: 自定义名称会更新 listTabs，后续 ensureGroup 不会覆盖', () => {
+    const g = pm.ensureGroup('rename-session-1', 'Claude', { scope: 'rename-workspace' });
+    const tid = pm.newTab('https://agent.example/', { group: g.id, show: false });
+    expect(pm.renameGroup(g.id, '研发工作区')).toEqual({ ok: true, label: '研发工作区' });
+    expect(pm.listTabs().find((t) => t.id === tid).group_label).toBe('研发工作区');
+
+    // 相同连接再次上报原始客户端名，不得冲掉用户修改。
+    expect(pm.ensureGroup('rename-session-1', 'Claude', { scope: 'rename-workspace' }).label).toBe('研发工作区');
+    pm.closeTab(tid);
+
+    // 同一 agent 身份用新连接回来，也要复用用户记下的名称。
+    const reopened = pm.ensureGroup('rename-session-2', 'Claude', { scope: 'rename-workspace' });
+    expect(reopened.label).toBe('研发工作区');
+    expect(reopened.customLabel).toBe(true);
+  });
+
+  it('PM-GR-2: 无痕组允许自定义名称，并立即反映到标签数据', () => {
+    pm.setSessionPool({ ensure: () => {}, partitionOf: (n) => 'incognito@' + n,
+      profileOf: () => null, remove: () => Promise.resolve({}) });
+    const tid = pm.newPrivateTab('https://private.example/');
+    const gid = pm.groupOfTab(tid);
+    expect(pm.groupMeta(gid).label).toBe('无痕 1');
+    expect(pm.renameGroup(gid, '临时资料')).toEqual({ ok: true, label: '临时资料' });
+    expect(pm.listTabs().find((t) => t.id === tid).group_label).toBe('临时资料');
+  });
+
+  it('PM-GR-3: 空名称、重复名称和不存在的组都拒绝，原名称不变', () => {
+    const a = pm.ensureGroup('rename-a', 'Agent A', { scope: 'rename-a' });
+    const b = pm.ensureGroup('rename-b', 'Agent B', { scope: 'rename-b' });
+    expect(pm.renameGroup(a.id, '   ').error).toBe('empty_label');
+    expect(pm.renameGroup(a.id, 'agent b').error).toBe('label_in_use');
+    expect(pm.renameGroup('agent:missing', '新名字').error).toBe('group_not_found');
+    expect(pm.groupMeta(a.id).label).toBe('Agent A');
+    expect(pm.groupMeta(b.id).label).toBe('Agent B');
+  });
+});
+
 describe('整组关闭（closeGroup）', () => {
   it('PM-CG-1: 一组 6 页一次关完，组也没了', () => {
     pm.setSessionPool({
