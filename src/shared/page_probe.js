@@ -84,12 +84,12 @@ export const PAGE_PROBE_JS = `(function(){
 // wheel 也不拍：滚动会改变 scroll 位置但 body.innerText 不变，节点数也不变，
 // 必然报 false —— 那是个稳定的假阴性，不如不报。
 const PROBED_ACTIONS = new Set([
-  'click', 'type', 'setContent', 'clear', 'paste', 'upload', 'drag', 'press',
+  'click', 'type', 'setContent', 'clear', 'paste', 'upload', 'drag', 'stroke', 'press',
 ]);
 
 // 这些动作**没有"合法无变化"的情形**：输入/粘贴/上传成功就一定有内容落地。
 // 它们报 page_changed:false 时给强提示（并说明先读回再决定）。
-const MUST_HAVE_EFFECT = new Set(['type', 'setContent', 'clear', 'paste', 'upload']);
+const MUST_HAVE_EFFECT = new Set(['type', 'setContent', 'clear', 'paste', 'upload', 'stroke']);
 
 export function shouldProbe(action) {
   return PROBED_ACTIONS.has(String(action || ''));

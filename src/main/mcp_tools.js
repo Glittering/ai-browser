@@ -43,39 +43,44 @@ export const MCP_TOOLS = [
   {
     name: 'browse_act',
     title: 'Act on element',
-    description: 'Use to act on a page. target = id from browse_get_tree, never visible text. Pass based_on=observation.id to block stale actions.',
+    description: 'Use page elements; target is a tree id from browse_get_tree, never visible text. based_on rejects stale refs.',
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['click', 'type', 'setContent', 'clear', 'focus', 'hover', 'scroll_to', 'upload', 'get_value', 'drag', 'press', 'wheel', 'paste'], description: 'Verb. Verb-specific params live in the group of the same name.' },
-        target: { type: 'string', description: 'data-ai-id from the tree (e.g. e:button-12) — NOT the visible label. Optional for press; drag may use drag.from; upload also takes a CSS selector.' },
+        action: { type: 'string', enum: ['click', 'type', 'setContent', 'clear', 'focus', 'hover', 'scroll_to', 'upload', 'get_value', 'drag', 'stroke', 'press', 'wheel', 'paste'], description: 'Verb; use its matching params group.' },
+        target: { type: 'string', description: 'Tree ref, not visible text. Optional only for press/drag.from.' },
         based_on: { type: 'string', description: 'Observation id from tree; stale tokens fail before input.' },
-        text: { type: 'string', description: 'type: appended at the caret. setContent: replaces all. paste: plain fallback when html is absent.' },
-        html: { type: 'string', description: 'paste: HTML, preferred (keeps headings/bold). landed_chars:null = unreadable.' },
+        text: { type: 'string', description: 'type appends; setContent replaces; paste fallback.' },
+        html: { type: 'string', description: 'paste: prefer HTML to preserve formatting.' },
         value: { type: 'string', description: 'Option value for a <select>.' },
-        file: { type: 'string', description: 'upload: absolute path. Success means input selected; verify the app task and server result separately.' },
-        timeout_ms: { type: 'integer', description: 'Deadline ms (default 15000, 1s..300s). On timeout: success=false, timed_out=true, may have partially applied.' },
+        file: { type: 'string', description: 'upload absolute path; selected does not mean uploaded.' },
+        timeout_ms: { type: 'integer', description: 'Deadline ms (default 15000, max 300000); timeout may follow partial input.' },
         click: {
           type: 'object',
           description: 'click only.',
           properties: {
             url: { type: 'string', description: 'Hit the link whose href matches this URL (for composite cards with several links).' },
             keep_tab: { type: 'boolean', description: 'Stay on this tab instead of following a newly opened one.' },
-            opened_tab_wait_ms: { type: 'integer', description: 'Extra wait ms for a site-opened tab (default 250 on link targets; pass it to force, 0 off).' }
+            opened_tab_wait_ms: { type: 'integer', description: 'Wait ms for a site-opened tab.' },
+            at: {
+              type: 'object',
+              description: 'Viewport CSS point; must hit target Canvas; main frame only.',
+              properties: { x: { type: 'number' }, y: { type: 'number' } }
+            }
           }
         },
         read: {
           type: 'object',
-          description: 'get_value only — read-only: does not focus the element or fire input events.',
+          description: 'get_value only; read without focus or input events.',
           properties: {
             offset: { type: 'integer', description: 'Start offset in Unicode code points (default 0).' },
-            limit: { type: 'integer', description: 'Max code points to return (default 20000, hard cap 1000000).' }
+            limit: { type: 'integer', description: 'Max code points (default 20000, cap 1000000).' }
           }
         },
         press: {
           type: 'object',
-          description: 'press only. Keys go to the current focus, so target is optional.',
+          description: 'press only; keys go to current focus.',
           properties: {
             key: { type: 'string', description: 'Delete, Escape, ArrowRight, Enter, or a combo like "Meta+a".' },
             keys: { type: 'array', items: { type: 'string' }, description: 'Sequence to press in order.' }
@@ -83,7 +88,7 @@ export const MCP_TOOLS = [
         },
         wheel: {
           type: 'object',
-          description: 'wheel only. Lands on target, or the viewport centre when target is omitted.',
+          description: 'wheel only; default point is viewport centre.',
           properties: {
             dx: { type: 'number', description: 'Horizontal delta (positive scrolls right).' },
             dy: { type: 'number', description: 'Vertical delta. Negative scrolls up / zooms out.' },
@@ -92,20 +97,22 @@ export const MCP_TOOLS = [
         },
         drag: {
           type: 'object',
-          description: 'drag only. from/to = points, dx/dy = relative, target_to = drop onto an element.',
+          description: 'drag: from/to or dx/dy; stroke: points.',
           properties: {
             from: {
               type: 'object',
-              description: 'Start point (default: target).',
+              description: 'CSS viewport point; screenshot pixels use DPR.',
               properties: {
                 x: { type: 'number' },
                 y: { type: 'number' },
-                anchor: { type: 'string', enum: ['center', 'left', 'right', 'top', 'bottom'], description: 'A side prefers that handle.' }
+                anchor: { type: 'string', enum: ['center', 'left', 'right', 'top', 'bottom'] }
               }
             },
+            points: { type: 'array', minItems: 2, maxItems: 2048, items: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'number' } }, description: 'stroke only: viewport CSS [x,y] pairs.' },
+            duration_ms: { type: 'integer', minimum: 0, maximum: 10000, description: 'drag: total pointer duration (60-5000ms, default 420); stroke: path.' },
             to: {
               type: 'object',
-              description: 'End point (viewport).',
+              description: 'CSS viewport end point.',
               properties: {
                 x: { type: 'number' },
                 y: { type: 'number' },
@@ -200,7 +207,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_screenshot',
     title: 'Screenshot the viewport',
-    description: 'Screenshot the viewport (base64). Use FIRST when an action misbehaves — the tree cannot show overlays, occlusion or glitches. Warns about password inputs.',
+    description: 'Viewport screenshot (base64). Prefer when visuals/overlays matter; returns device_pixel_ratio.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -332,7 +339,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_diff',
     title: 'Snapshot and diff',
-    description: 'Prove an action changed the page: snapshot a baseline, then diff to get added/removed/changed paths with before/after values. Success is not evidence.',
+    description: 'Capture a baseline and diff it to verify added/removed/changed paths. Success alone is not evidence.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -340,6 +347,7 @@ export const MCP_TOOLS = [
         operation: { type: 'string', enum: ['snapshot', 'diff'], description: 'Operation.' },
         js: { type: 'string', description: 'JSON-serializable expression to capture. Omit for a site-agnostic DOM summary (role/label/value/disabled/size per element).' },
         label: { type: 'string', description: 'snapshot: a note for your own bookkeeping.' },
+        frame_ref: { type: 'string', description: 'Frame selector from observed tree (e.g. frame-1); omit for top frame.' },
         snapshot: { type: 'string', description: 'diff: the id returned by snapshot.' },
         rearm: { type: 'boolean', description: 'diff: make the current state the new baseline, so you can loop "assert no change" over many steps.' },
         forget: { type: 'boolean', description: 'diff: drop the stored baseline when done.' },
@@ -351,14 +359,15 @@ export const MCP_TOOLS = [
   {
     name: 'browse_capabilities',
     title: 'Probe capabilities',
-    description: 'Probe how to operate a page: DOM vs canvas, iframes, window objects, JSON endpoints, plus a plan. deep=true also probes closure-hidden models.',
+    description: 'Probe DOM/canvas, frames, app models and JSON routes; deep=true reads models, frame_ref selects a child frame.',
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         include_network: { type: 'boolean', description: 'Include observed JSON-ish endpoints (default true).' },
         network_limit: { type: 'integer', description: 'How many captured requests to scan.' },
-        deep: { type: 'boolean', description: 'Probe closure-hidden models too.' },
+        deep: { type: 'boolean', description: 'Probe app models too.' },
+        frame_ref: { type: 'string', description: 'AX frame ref; scan child document.' },
         tab: { type: 'integer', description: 'Tab id; omit → session default.' }
       }
     }

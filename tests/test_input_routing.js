@@ -12,7 +12,7 @@ const ENV = 'AI_BROWSER_INPUT_FOCUS';
 
 describe('IR 动作名单', () => {
   it('IR-1 走 CDP 受信输入的那九种才要问；只读与控制类不要', () => {
-    for (const a of ['click', 'hover', 'drag', 'wheel', 'type', 'setContent', 'clear', 'press', 'paste']) {
+    for (const a of ['click', 'hover', 'drag', 'stroke', 'wheel', 'type', 'setContent', 'clear', 'press', 'paste']) {
       expect(trustedInputAction(a), a + ' 应当要问').toBe(true);
     }
     for (const a of ['get_value', 'reload', 'repaint', 'upload', 'none', 'scroll', '', null, undefined]) {

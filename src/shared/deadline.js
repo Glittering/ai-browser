@@ -71,6 +71,10 @@ export function actionDeadlineMs(action, params = {}) {
     const dur = Number(p.duration_ms) > 0 ? Number(p.duration_ms) : 420;
     const steps = Number(p.steps) > 0 ? Number(p.steps) : 14;
     need = Math.max(need, dur + steps * 40 + 5000);
+  } else if (action === 'stroke') {
+    const points = Array.isArray(p.points) ? Math.min(4096, p.points.length) : 0;
+    const dur = Number.isFinite(Number(p.duration_ms)) ? Math.max(0, Number(p.duration_ms)) : points * 2;
+    need = Math.max(need, dur + points * 12 + 5000);
   } else if (action === 'press') {
     const rep = Number(p.repeat) > 0 ? Number(p.repeat) : 1;
     const iv = Number(p.interval_ms) > 0 ? Number(p.interval_ms) : 60;

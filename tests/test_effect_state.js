@@ -192,6 +192,15 @@ describe('classifyEffect — trusted click dispatch outcomes', () => {
 });
 
 
+describe('classifyEffect — explicit stroke outcome field', () => {
+  it('未派发可以安全重试；部分笔画必须先读回验证', () => {
+    expect(classifyEffect({ success: false, stroke_outcome: 'unavailable_before_dispatch' })).toBe(EFFECT_NONE);
+    expect(retryAdvice(EFFECT_NONE)).toBe(RETRY_SAFE);
+    expect(classifyEffect({ success: false, stroke_outcome: 'partial_or_unknown' })).toBe(EFFECT_UNKNOWN);
+    expect(retryAdvice(EFFECT_UNKNOWN)).toBe(RETRY_VERIFY_FIRST);
+  });
+});
+
 describe('classifyEffect — explicit click outcome field', () => {
   it('uses the machine-readable outcome before parsing error prose', () => {
     expect(classifyEffect({

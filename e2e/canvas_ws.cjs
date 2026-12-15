@@ -26,7 +26,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // fixture：2D canvas 画中文与英文文本 + 一个矩形；再试一个 WebGL canvas。
 const CANVAS_PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <title>CanvasFixture</title></head><body>
-<canvas id="cv2d" width="400" height="200"></canvas>
+<canvas id="cv2d" width="400" height="200" style="width:200px;height:100px"></canvas>
 <canvas id="cvgl" width="120" height="80"></canvas>
 <script>
   (function () {
@@ -328,6 +328,35 @@ async function main() {
   const capOk = !!(cap && cap.result && cap.result.data_base64 && cap.result.data_base64.length > 100);
   ccheck("C-10 canvas_capture 能返回 PNG（视觉兜底，默认不调用）", capOk,
     capOk ? `${cap.result.width}x${cap.result.height}, ${cap.result.data_base64.length} b64 chars` : JSON.stringify(cap && cap.result));
+
+  // 坐标契约：这个 fixture 的 backing store 是 400x200，但 CSS 尺寸只有 200x100。
+  // 截图 PNG 的真实尺寸必须独立读取，不能拿 CSS width/height 冒充 image pixels。
+  const capGeometry = cap && cap.result && cap.result.geometry;
+  ccheck("C-10a capture 返回设备像素、backing-store 与 CSS 三套尺寸",
+    !!(capGeometry && capGeometry.ok && capGeometry.image_pixels &&
+      capGeometry.device_pixel_ratio > 0 && capGeometry.backing_store_px &&
+      cap.result.image_pixels && cap.result.backing_store_px &&
+      cap.result.width_css === 200 && cap.result.height_css === 100),
+    JSON.stringify(cap && cap.result && {
+      width_css: cap.result.width_css,
+      height_css: cap.result.height_css,
+      backing_store_px: cap.result.backing_store_px,
+      image_pixels: cap.result.image_pixels,
+      dpr: cap.result.device_pixel_ratio,
+    }));
+  const backingMatrix = capGeometry && capGeometry.canvas_backing_to_viewport_css &&
+    capGeometry.canvas_backing_to_viewport_css.matrix;
+  ccheck("C-10b backing-store 点可以准确映射到 viewport CSS",
+    !!(capGeometry && capGeometry.canvas_backing_to_viewport_css.exact &&
+      backingMatrix && Math.abs(backingMatrix[0] - 0.5) < 0.01 &&
+      Math.abs(backingMatrix[3] - 0.5) < 0.01),
+    JSON.stringify(backingMatrix));
+  ccheck("C-10c PNG 像素到 viewport CSS 使用真实 PNG 尺寸映射",
+    !!(capGeometry && capGeometry.screenshot_image_to_viewport_css &&
+      capGeometry.screenshot_image_to_viewport_css.exact &&
+      capGeometry.image_pixels && capGeometry.image_pixels.width > 0 &&
+      capGeometry.image_pixels.height > 0),
+    JSON.stringify(capGeometry && capGeometry.screenshot_image_to_viewport_css));
 
   // 6) configure：mode 可切换，clear 生效
   const cfg = await b.call("ui.canvas_configure", { mode: "off" });

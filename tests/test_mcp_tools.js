@@ -64,9 +64,16 @@ describe('MCP tool list (token-cost guard)', () => {
     }
   });
 
+  it('browse_capabilities 可把 AX frame_ref 传入深层 App Model 探测', () => {
+    const t = MCP_TOOLS.find((x) => x.name === 'browse_capabilities');
+    expect(t.inputSchema.properties.frame_ref).toMatchObject({ type: 'string' });
+    expect(t.description.length).toBeLessThan(200);
+  });
+
   it('browse_diff 走 operation 风格（与 browse_network / browse_canvas 一致，不新增工具位）', () => {
     const t = MCP_TOOLS.find((x) => x.name === 'browse_diff');
     expect(t.inputSchema.properties.operation.enum).toEqual(['snapshot', 'diff']);
+    expect(t.inputSchema.properties.frame_ref).toMatchObject({ type: 'string' });
     expect(t.inputSchema.required).toEqual(['operation']);
   });
 
@@ -109,15 +116,30 @@ describe('MCP tool list (token-cost guard)', () => {
     expect(act.inputSchema.properties.read.properties.offset).toBeTruthy();
     expect(act.inputSchema.properties.read.properties.limit).toBeTruthy();
     expect(act.inputSchema.properties.offset).toBeUndefined();
+    expect(act.inputSchema.properties.click.properties.at).toMatchObject({
+      type: 'object',
+      properties: { x: { type: 'number' }, y: { type: 'number' } },
+    });
   });
 
   it('browse_act 的 enum 必须覆盖处理层支持的每个动作（曾漏掉 setContent）', () => {
     const act = MCP_TOOLS.find((t) => t.name === 'browse_act');
     const verbs = act.inputSchema.properties.action.enum;
     // page_manager._executeActionInner 里逐个分支处理的动作
-    for (const v of ['click', 'type', 'setContent', 'clear', 'focus', 'hover', 'scroll_to', 'upload', 'get_value', 'drag', 'press', 'wheel', 'paste']) {
+    for (const v of ['click', 'type', 'setContent', 'clear', 'focus', 'hover', 'scroll_to', 'upload', 'get_value', 'drag', 'stroke', 'press', 'wheel', 'paste']) {
       expect(verbs, `enum 缺少 ${v}，严格校验的客户端会拒绝这个动作`).toContain(v);
     }
+  });
+
+  it('browse_act stroke uses the gesture point group and requires a Canvas ref', () => {
+    const act = MCP_TOOLS.find((t) => t.name === 'browse_act');
+    expect(act.inputSchema.properties.action.enum).toContain('stroke');
+    expect(act.inputSchema.properties.drag.properties.points).toMatchObject({
+      type: 'array', minItems: 2, maxItems: 2048,
+    });
+    expect(act.inputSchema.properties.drag.properties.duration_ms).toMatchObject({ type: 'integer', minimum: 0 });
+    expect(act.inputSchema.properties.drag.properties.duration_ms.description).toMatch(/drag: total pointer duration/i);
+    expect(act.inputSchema.properties.stroke).toBeUndefined();
   });
 
   it('has unique tool names', () => {

@@ -77,11 +77,25 @@ const PLAIN_PAGE = `<!doctype html><html><head><meta charset="utf-8">
 </script>
 </body></html>`;
 
+const FRAME_PARENT_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<title>FrameParent</title></head><body>
+<div id="parent">parent</div>
+<iframe id="child" src="/frame-child"></iframe>
+<script>window.__topState = { value: 1 };</script>
+</body></html>`;
+
+const FRAME_CHILD_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<title>FrameChild</title></head><body>
+<script>window.__frameState = { value: 1 };</script>
+</body></html>`;
+
 function startServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       if (req.url.indexOf("/plain") === 0) res.end(PLAIN_PAGE);
+      else if (req.url.indexOf("/frame-child") === 0) res.end(FRAME_CHILD_PAGE);
+      else if (req.url.indexOf("/frame") === 0) res.end(FRAME_PARENT_PAGE);
       else res.end(MODEL_PAGE);
     });
     server.listen(0, "127.0.0.1", () => resolve(server));
@@ -154,6 +168,7 @@ async function main() {
   const snap = async () => (await b.call("ui.snapshot", {})).result;
   const diff = async (id) => (await b.call("ui.diff", { snapshot: id })).result;
   const ev = async (js) => (await b.call("ui.evaluate", { js }))?.result?.value;
+  const evTab = async (tab, js) => (await b.call("ui.evaluate", { tab, js }))?.result?.value;
   const allPaths = (d) => [...d.added, ...d.removed, ...d.changed_paths].map((x) => x.path);
 
   try {
@@ -231,6 +246,51 @@ async function main() {
       allPaths(d5b).join(","));
     check("MD-12 普通页面的 diff 里不出现 model.*（没有误报）",
       !allPaths(d5b).some((p) => p.startsWith("model")), allPaths(d5b).join(","));
+
+    console.log("\n[MD-G 子 frame 模型必须通过同一 frame 做 snapshot/diff]");
+    const frameTabResult = (await b.call("ui.new_tab", { url: HOST + "/frame" })).result;
+    const frameTab = frameTabResult && frameTabResult.tab;
+    let childReady = false;
+    for (let i = 0; i < 30 && !childReady; i++) {
+      childReady = await evTab(frameTab, "!!(document.getElementById('child') && document.getElementById('child').contentDocument && document.getElementById('child').contentDocument.readyState === 'complete')");
+      if (!childReady) await sleep(250);
+    }
+    check("MD-13 iframe 夹具已加载且 tab id 有效", !!frameTab && childReady,
+      JSON.stringify({ tab: frameTab, childReady }));
+
+    let frameSnapshot = null;
+    try {
+      frameSnapshot = (await b.call("ui.snapshot", {
+        tab: frameTab,
+        frame_ref: "frame-1",
+        js: "window.__frameState",
+      })).result;
+    } catch (e) {
+      frameSnapshot = { error: e.message };
+    }
+    check("MD-14 snapshot 明确选择 frame-1 子 frame",
+      !!frameSnapshot && frameSnapshot.ok === true && frameSnapshot.frame_ref === "frame-1",
+      JSON.stringify(frameSnapshot));
+
+    await evTab(frameTab, "window.__topState.value = 99");
+    const topOnlyDiff = (await b.call("ui.diff", {
+      tab: frameTab,
+      snapshot: frameSnapshot && frameSnapshot.snapshot,
+    })).result;
+    check("MD-15 只改顶层 window，子 frame diff 仍 unchanged",
+      !!topOnlyDiff && topOnlyDiff.ok === true && topOnlyDiff.verdict === "unchanged",
+      JSON.stringify(topOnlyDiff && { verdict: topOnlyDiff.verdict, paths: allPaths(topOnlyDiff) }));
+
+    await evTab(frameTab, "document.getElementById('child').contentWindow.__frameState.value = 2");
+    const childDiff = (await b.call("ui.diff", {
+      tab: frameTab,
+      snapshot: frameSnapshot && frameSnapshot.snapshot,
+      frame_ref: "frame-1",
+    })).result;
+    check("MD-16 只改子 frame 模型，显式同 frame diff 报 changed",
+      !!childDiff && childDiff.ok === true && childDiff.verdict === "changed" &&
+        childDiff.changed_paths.some((item) => item.path === "value"),
+      JSON.stringify(childDiff && { verdict: childDiff.verdict, paths: allPaths(childDiff) }));
 
     console.log(`\n[modeldiff] PASS=${PASS} FAIL=${FAIL}`);
   } finally {

@@ -95,6 +95,11 @@ describe('actionDeadlineMs —— 预算不得误杀合法长操作', () => {
     expect(d).toBeGreaterThanOrEqual(5000 + 20 * 40);
   });
 
+  it('DL-013b: stroke 的预算随路径点数和持续时间增长', () => {
+    const d = actionDeadlineMs('stroke', { points: Array.from({ length: 1000 }, (_, i) => [i, i]), duration_ms: 2000 });
+    expect(d).toBeGreaterThanOrEqual(2000 + 1000 * 12);
+  });
+
   it('DL-014: press 的预算覆盖 repeat × interval_ms', () => {
     const p = actionDeadlineMs('press', { repeat: 50, interval_ms: 100 });
     expect(p).toBeGreaterThanOrEqual(50 * 100);

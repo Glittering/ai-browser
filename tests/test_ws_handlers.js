@@ -27,6 +27,10 @@ let networkGetImpl = async () => ({ id: 'n1', request: { url: 'https://x/' } });
 function makePageManager() {
   const obj = {
     _evaluateCalls: [],
+    _snapshotCalls: [],
+    _diffCalls: [],
+    snapshot: async (params) => { obj._snapshotCalls.push(params); return { ok: true, snapshot: 'snap-ws' }; },
+    diff: async (params) => { obj._diffCalls.push(params); return { ok: true, changed: false }; },
     evaluate: async (js) => { obj._evaluateCalls.push(js); return evaluateImpl(js); },
     getTree: async () => getTreeImpl(),
     executeAction: async () => ({ success: true }),
@@ -113,6 +117,36 @@ describe('ws_server transport security', () => {
     // Regression: new WebSocketServer({ port }) defaults to 0.0.0.0, which
     // exposed the browser and its persisted sessions to the whole LAN.
     expect(['127.0.0.1', '::1', '::ffff:127.0.0.1']).toContain(server.host);
+  });
+});
+
+describe('ws_server snapshot frame scope', () => {
+  it('WS-SNAP-01: ui.snapshot forwards frame_ref unchanged', async () => {
+    const snapshot = await rpc(client, 'ui.snapshot', {
+      js: 'window.model',
+      label: 'child model',
+      frame_ref: 'frame-2',
+    }, 98001);
+    expect(snapshot.result.ok).toBe(true);
+    expect(pm._snapshotCalls.at(-1)).toMatchObject({
+      js: 'window.model',
+      label: 'child model',
+      frame_ref: 'frame-2',
+    });
+  });
+
+  it('WS-SNAP-02: ui.diff forwards frame_ref unchanged', async () => {
+    const diff = await rpc(client, 'ui.diff', {
+      snapshot: 'snap-ws',
+      frame_ref: 'frame-2',
+      rearm: true,
+    }, 98002);
+    expect(diff.result.ok).toBe(true);
+    expect(pm._diffCalls.at(-1)).toMatchObject({
+      snapshot: 'snap-ws',
+      frame_ref: 'frame-2',
+      rearm: true,
+    });
   });
 });
 

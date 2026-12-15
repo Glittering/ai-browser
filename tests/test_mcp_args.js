@@ -66,10 +66,40 @@ describe('actParams — drag', () => {
     expect(p.button).toBe('middle');
   });
 
-  it('D-5: 非 drag 动作不产出 drag 字段（不污染 params）', () => {
-    const p = actParams({ action: 'click', target: 'e:x', drag: { dx: 1 } });
+  it('D-5: drag duration_ms 支持分组和旧扁平写法', () => {
+    const grouped = actParams({ action: 'drag', drag: { from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, duration_ms: 125 } });
+    expect(grouped.duration_ms).toBe(125);
+
+    const legacy = actParams({ action: 'drag', from_x: 1, from_y: 2, to_x: 3, to_y: 4, duration_ms: 65 });
+    expect(legacy.duration_ms).toBe(65);
+
+    // 0 也是显式输入；最终时长下限由 page_manager 执行器统一处理。
+    expect(actParams({ action: 'drag', drag: { duration_ms: 0 } }).duration_ms).toBe(0);
+  });
+
+  it('D-6: 非 drag 动作不产出 drag 字段（不污染 params）', () => {
+    const p = actParams({ action: 'click', target: 'e:x', drag: { dx: 1, duration_ms: 90 } });
     expect(p.dx).toBeUndefined();
     expect(p.to_target).toBeUndefined();
+    expect(p.duration_ms).toBeUndefined();
+  });
+});
+
+describe('actParams — stroke', () => {
+  it('S-1: stroke 复用手势分组并原样保留浮点坐标', () => {
+    const points = [[10.25, 20.5], [11.75, 21.125], [13.5, 22.25]];
+    const p = actParams({ action: 'stroke', drag: { points, duration_ms: 750 } });
+    expect(p.points).toEqual(points);
+    expect(p.duration_ms).toBe(750);
+  });
+
+  it('S-2: stroke 兼容旧的扁平点列参数', () => {
+    const points = [[1.5, 2.5], [3.5, 4.5]];
+    expect(actParams({ action: 'stroke', points }).points).toEqual(points);
+  });
+
+  it('S-3: 其它动作不携带 stroke 数据', () => {
+    expect(actParams({ action: 'drag', drag: { points: [[1, 2], [3, 4]] } }).points).toBeUndefined();
   });
 });
 
@@ -101,6 +131,14 @@ describe('actParams — 其余动作', () => {
   it('C-2: keep_tab=false 不会被 ?? 丢掉', () => {
     const p = actParams({ action: 'click', click: { keep_tab: false } });
     expect(p.keep_tab).toBe(false);
+  });
+
+  it('C-3: click.at 从分组映射为 viewport CSS 点', () => {
+    const a = actParams({ action: 'click', click: { at: { x: 170.5, y: 77.25 } } });
+    expect(a.at).toEqual({ x: 170.5, y: 77.25 });
+    const b = actParams({ action: 'click', at: { x: 10, y: 20 } });
+    expect(b.at).toEqual({ x: 10, y: 20 });
+    expect(actParams({ action: 'drag', click: { at: { x: 1, y: 2 } } }).at).toBeUndefined();
   });
 
   it('P-1: press 的 key / keys 分组与扁平', () => {

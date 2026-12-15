@@ -141,4 +141,41 @@ describe('CB 手型边界 —— 人看着能点的裸 div/span', () => {
       '<div id="ghost" style="cursor:pointer;display:none" data-w="100" data-h="40">下载</div>';
     expect(nodeById(extractTree(), 'ghost')).toBeNull();
   });
+
+  it('CB-11: CSS background-image sprite 给匿名手柄提供可见图标名', () => {
+    document.body.innerHTML =
+      '<div id="slider" role="group" aria-label="slider">' +
+      '  <div id="spriteHandle" style="cursor:pointer" data-w="40" data-h="40">' +
+      '    <span id="spriteGlyph" style="display:block;width:14px;height:12px;' +
+      '      background-image:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNCIgaGVpZ2h0PSIxMiIgdmlld0JveD0iMCAwIDE0IDEyIj48cGF0aCBkPSJNMiA2aDEwTTggMmw0IDQtNCA0IiBmaWxsPSJub25lIiBzdHJva2U9IndoaXRlIiBzdHJva2Utd2lkdGg9IjEuNSIvPjwvc3ZnPg==)"></span>' +
+      '  </div>' +
+      '</div>';
+    const n = nodeById(extractTree(), 'spriteHandle');
+    expect(n, '匿名但有 CSS sprite 的真实手柄必须进入语义树').toBeTruthy();
+    expect(n.actions || []).toContain('click');
+
+    document.body.innerHTML =
+      '<div id="hiddenSpriteHandle" style="cursor:pointer" data-w="40" data-h="40">' +
+      '  <span style="display:none;width:14px;height:12px;' +
+      '    background-image:url(data:image/svg+xml,%3Csvg/%3E)"></span>' +
+      '</div>';
+    expect(nodeById(extractTree(), 'hiddenSpriteHandle'), '隐藏的 CSS 图标不得给按钮制造可见名称').toBeNull();
+  });
+
+  it('CB-13: 元素自身的 icon-font 类也能命名图标关闭按钮', () => {
+    document.body.innerHTML =
+      '<span id="selfIcon" class="icon-close show" style="cursor:pointer" data-w="24" data-h="24"></span>';
+    const n = nodeById(extractTree(), 'selfIcon');
+    expect(n, '图标控件本身是 icon 类时也必须进入语义树').toBeTruthy();
+    expect(n.actions || []).toContain('click');
+  });
+
+  it('CB-12: 零尺寸 draggable 实现节点不得虚报 click/drag', () => {
+    document.body.innerHTML =
+      '<img id="zeroDrag" alt="internal drag image" draggable="true" data-w="0" data-h="0">';
+    const n = nodeById(extractTree(), 'zeroDrag');
+    expect(n, 'img 可以保留为页面内容节点').toBeTruthy();
+    expect(n.actions || []).not.toContain('click');
+    expect(n.actions || []).not.toContain('drag');
+  });
 });

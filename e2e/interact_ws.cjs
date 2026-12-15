@@ -55,6 +55,12 @@ const INTERACT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>I
               background: rgba(0,0,0,0.06); }
   #panbox   { position: absolute; left: 200px; top: 540px; width: 160px; height: 80px;
               background: #fae8ff; border: 1px solid #a21caf; cursor: grab; }
+  #visual-slider { position: absolute; left: 450px; top: 120px; width: 360px; height: 50px;
+                   background: #e5e7eb; border-radius: 25px; }
+  #visual-handle { position: absolute; left: 0; top: 5px; width: 40px; height: 40px;
+                   border-radius: 20px; background: #2563eb; cursor: pointer; }
+  #visual-handle .sprite { position: absolute; left: 13px; top: 14px; width: 14px; height: 12px;
+                   background-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNCIgaGVpZ2h0PSIxMiIgdmlld0JveD0iMCAwIDE0IDEyIj48cGF0aCBkPSJNMiA2aDEwTTggMmw0IDQtNCA0IiBmaWxsPSJub25lIiBzdHJva2U9IndoaXRlIiBzdHJva2Utd2lkdGg9IjEuNSIvPjwvc3ZnPg=="); }
 </style>
 </head><body>
 <div id="dragbox" role="group" aria-label="draggable box"><div id="handle" class="handle" data-handlepos="right"></div></div>
@@ -62,6 +68,9 @@ const INTERACT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>I
 <div id="covered" role="group" aria-label="covered box">COVERED</div>
 <div id="cover" role="group" aria-label="overlay">OVERLAY</div>
 <div id="panbox" role="group" aria-label="middle-drag pan box">PANBYMIDDLE</div>
+<div id="visual-slider" role="group" aria-label="visual slider">
+  <div id="visual-handle"><span class="sprite"></span></div>
+</div>
 <button id="victim">DELETE-ME</button>
 <div id="keylog">none</div>
 <div id="wheellog">none</div>
@@ -108,6 +117,24 @@ const INTERACT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>I
   }
   makeDraggable(document.getElementById('dragbox'));
   makeDraggable(document.getElementById('covered'));
+
+  // Anonymous, CSS-sprite-only handle: it has no text/ARIA/IMG child, just a rendered
+  // background image. A visual agent must be able to find it in the tree and drag it.
+  (function () {
+    var handle = document.getElementById('visual-handle');
+    var pressed = false, origin = 0, base = 0;
+    handle.addEventListener('pointerdown', function (e) {
+      pressed = true; origin = e.clientX; base = parseFloat(handle.style.left) || 0;
+      try { handle.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    window.addEventListener('pointermove', function (e) {
+      if (!pressed) return;
+      var next = Math.max(0, Math.min(300, base + e.clientX - origin));
+      handle.style.left = next + 'px';
+      handle.setAttribute('data-offset', String(Math.round(next)));
+    });
+    window.addEventListener('pointerup', function () { pressed = false; });
+  })();
 
   // #panbox 只在**中键/右键**按下时平移 —— 画布类应用的常见绑定（左键留给框选）。
   // 它是 drag.button 的阳性对照：左键拖它必须纹丝不动，否则"键选对了"无从证明。
@@ -221,8 +248,9 @@ async function main() {
   const dropId = await aiId("dropzone");
   const coveredId = await aiId("covered");
   const victimId = await aiId("victim");
-  console.log("fixture ids:", JSON.stringify({ boxId, dropId, coveredId, victimId }));
-  if (!boxId || !dropId || !coveredId || !victimId) {
+  const visualHandleId = await aiId("visual-handle");
+  console.log("fixture ids:", JSON.stringify({ boxId, dropId, coveredId, victimId, visualHandleId }));
+  if (!boxId || !dropId || !coveredId || !victimId || !visualHandleId) {
     console.error("!! fixture 元素未全部进入语义树，无法继续（窗口尺寸 / 语义剪枝可能变了）");
     guard.killAll();
     process.exit(1);
@@ -382,6 +410,28 @@ async function main() {
       panD[0] - panC[0] === 30 && panD[1] - panC[1] === 10,
     JSON.stringify({ actButton: r && r.button, got: lgP.panDown[lgP.panDown.length - 1], move: [panD[0] - panC[0], panD[1] - panC[1]] }));
   note("D-17..D-20 意义：真实画布上「中键/右键拖=平移、左键拖=框选」，没有按键就无法驱动平移");
+
+  // ---- D-21..D-23 匿名 CSS sprite 手柄 + 真实视觉坐标拖动 ----------------
+  const visualTree = (await b.call("ui.get_tree", { tab })).result;
+  const visualNodes = [];
+  (function walk(n) { if (!n) return; visualNodes.push(n); for (const c of n.children || []) walk(c); })(visualTree.tree || visualTree);
+  const visualNode = visualNodes.find((n) => n.id === visualHandleId);
+  check("D-21 只有 CSS background sprite、没有文本/ARIA 的匿名手柄进入语义树",
+    !!visualNode && (visualNode.actions || []).includes("click"), JSON.stringify(visualNode && { role: visualNode.role, label: visualNode.label, actions: visualNode.actions }));
+  const visualRect = JSON.parse(await ev(
+    "(function(){var r=document.getElementById('visual-handle').getBoundingClientRect();return JSON.stringify({x:r.x,y:r.y,w:r.width,h:r.height});})()", tab
+  ));
+  r = (await b.call("ui.act", {
+    action: "drag", target: visualHandleId, tab,
+    params: { from: { x: visualRect.x + visualRect.w / 2, y: visualRect.y + visualRect.h / 2 }, dx: 180, dy: 0 }
+  })).result;
+  await sleep(250);
+  const visualOffset = Number(await ev("document.getElementById('visual-handle').getAttribute('data-offset')", tab));
+  check("D-22 从视觉手柄中心发出真实 CDP 拖动，匿名控件业务状态精确改变",
+    !!(r && r.success === true && r.dragged_via === "cdp-drag") && visualOffset === 180,
+    JSON.stringify({ action: r && { success: r.success, from: r.drag_from, to: r.drag_to }, visualOffset }));
+  check("D-23 拖动起点命中语义目标，没有抓到遮挡元素",
+    !!(r && r.start_hit_target === true), JSON.stringify({ start_hit_target: r && r.start_hit_target, from_at_id: r && r.from_at_id }));
 
   // ---- W. 受信滚轮（画布缩放/平移的唯一通路）-----------------------------
   console.log("\n[W 受信滚轮]");

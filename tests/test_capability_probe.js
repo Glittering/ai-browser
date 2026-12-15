@@ -248,6 +248,51 @@ function fakePM({ endpoints = [], globals = [] } = {}) {
   };
 }
 
+describe('probeCapabilities — 显式 frame_ref 读取 iframe 内 App Model', () => {
+  it('CAP-FRAME-01 父文档已有 app global 时仍读取指定子帧图模型', async () => {
+    const pm = fakePM({
+      globals: [{ where: 'iframe[0]', key: 'app', hint: 'graph (obj)', type: 'object' }],
+    });
+    let seen = null;
+    pm.appModel = async (opts) => {
+      seen = opts;
+      return {
+        ok: true,
+        poked: 0,
+        libs: [{
+          lib: 'litegraph',
+          version: '0.4',
+          acquired: true,
+          kind: 'graph',
+          count: 2,
+          items: [{ id: 'n1' }, { id: 'n2' }],
+          links: [{ id: '7', origin_id: 'n1', target_id: 'n2' }],
+          graphs: [{ id: 'g1', node_count: 2, link_count: 1 }],
+          read_expr: 'readLiteGraph()',
+        }],
+      };
+    };
+    const r = await probeCapabilities(pm, {
+      tab: 7,
+      deep: true,
+      frame_ref: 'frame-1',
+      include_network: false,
+    });
+    expect(seen).toMatchObject({ tab: 7, frame_ref: 'frame-1' });
+    expect(r.app_model.libs[0]).toMatchObject({
+      lib: 'litegraph',
+      acquired: true,
+      count: 2,
+      links: [{ id: '7', origin_id: 'n1', target_id: 'n2' }],
+      graphs: [{ id: 'g1', node_count: 2, link_count: 1 }],
+    });
+    expect(r.route.recommended).toEqual(['L1_app_object_model']);
+    expect(r.route.routes[0].why).toContain('2 nodes');
+    expect(r.route.routes[0].evidence.libs[0]).toContain('2 nodes');
+    expect(r.route.routes[0].evidence.frame_ref).toBe('frame-1');
+  });
+});
+
 describe('probeCapabilities — 只能看到自己这个 tab 的网络请求', () => {
   it('CAP-EP-01 传给 NetworkMonitor.list 的过滤键是 tab', async () => {
     const pm = fakePM();
@@ -339,5 +384,141 @@ describe('probeCapabilities/recommend — percent=null 是 n/a，不是 0', () =
     const l2 = r.routes.find((x) => x.route === 'L2_semantic_tree');
     expect(l2.why).toContain('50%');
     expect(l2.why).toContain('10/20');
+  });
+});
+
+
+describe('结构发现：全局属性名不是模型存在的前置条件', () => {
+  it('CP-023: workflowStore / boardState 等陌生根名按结构进入候选集', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body><canvas></canvas></body></html>');
+    dom.window.workflowStore = { graph: { _nodes: [1, 2], links: {} } };
+    dom.window.boardState = { _nodes: [1], links: {} };
+    const fn = new Function('window', 'document', 'location', 'return ' + PROBE_JS);
+    const out = fn(dom.window, dom.window.document, dom.window.location);
+    const workflow = out.globals.find((x) => x.key === 'workflowStore');
+    const board = out.globals.find((x) => x.key === 'boardState');
+
+    expect(workflow).toMatchObject({ hint: 'graph (obj)', type: 'object' });
+    expect(board).toMatchObject({ hint: '_nodes (1 items)', type: 'object' });
+    dom.window.close();
+  });
+
+  it('CP-024: 读取 window 根属性时不调用 getter', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+    let calls = 0;
+    Object.defineProperty(dom.window, 'app', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        calls++;
+        return { graph: { _nodes: [1], links: {} } };
+      },
+    });
+    const fn = new Function('window', 'document', 'location', 'return ' + PROBE_JS);
+    const out = fn(dom.window, dom.window.document, dom.window.location);
+
+    expect(calls).toBe(0);
+    expect(out.globals.some((x) => x.key === 'app')).toBe(false);
+    dom.window.close();
+  });
+
+  it('CP-025: 读取候选对象的结构时也不调用嵌套 getter', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+    let calls = 0;
+    const app = {};
+    Object.defineProperty(app, 'graph', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        calls++;
+        return { _nodes: [1], links: {} };
+      },
+    });
+    dom.window.app = app;
+    const fn = new Function('window', 'document', 'location', 'return ' + PROBE_JS);
+    const out = fn(dom.window, dom.window.document, dom.window.location);
+
+    expect(calls).toBe(0);
+    expect(out.globals.some((x) => x.key === 'app')).toBe(false);
+    dom.window.close();
+  });
+});
+
+
+describe('结构发现：方法签名以描述符读取且保留原型方法兼容', () => {
+  it('CP-026: 类实例的原型 getState 可被识别，但不执行方法', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+    let calls = 0;
+    const proto = {
+      getState() {
+        calls++;
+        return { nodes: [] };
+      },
+    };
+    dom.window.workflowStore = Object.create(proto);
+    const fn = new Function('window', 'document', 'location', 'return ' + PROBE_JS);
+    const out = fn(dom.window, dom.window.document, dom.window.location);
+    const found = out.globals.find((x) => x.key === 'workflowStore');
+
+    expect(found).toMatchObject({ hint: 'getState' });
+    expect(calls).toBe(0);
+    dom.window.close();
+  });
+});
+
+
+describe('recommend — model structure is not proof of write capability', () => {
+  it('CP-027: structured-data route does not describe model discovery as read/write support', () => {
+    const r = recommend({
+      flat: [],
+      dom: {
+        topCanvas: 0,
+        iframes: [],
+        globals: [g('graph', '_nodes (2 items)', 'window')],
+      },
+      endpoints: [],
+    });
+    const route = r.routes.find((item) => item.route === 'L1_structured_data');
+
+    expect(route).toBeTruthy();
+    expect(route.why).not.toMatch(/read\/write/i);
+    expect(route.how).toMatch(/write.*unverified/i);
+    expect(route.how).toMatch(/read-back|ui\.diff/i);
+  });
+
+  it('CP-028: acquired adapter route labels method and write hints as unverified candidates', async () => {
+    const pm = fakePM();
+    pm.appModel = async () => ({
+      ok: true,
+      poked: 0,
+      libs: [{
+        lib: 'litegraph',
+        acquired: true,
+        kind: 'graph',
+        count: 2,
+        items: [{ id: 'n1' }, { id: 'n2' }],
+        supports: ['_nodes', 'links', 'add', 'remove'],
+        api_methods_present: ['add', 'remove'],
+        api_method_evidence: 'prototype_data_function_descriptor',
+        write_state: 'unverified',
+        write_verified: false,
+        write_hint: 'UNVERIFIED candidate only: add/remove; inspect arguments first.',
+        write_candidate_hint: 'add/remove; inspect arguments first.',
+        read_expr: 'readLiteGraph()',
+      }],
+    });
+
+    const r = await probeCapabilities(pm, { tab: 7, deep: true, include_network: false });
+    const route = r.route.routes.find((item) => item.route === 'L1_app_object_model');
+
+    expect(route).toBeTruthy();
+    expect(route.how).toMatch(/unverified/i);
+    expect(route.how).not.toMatch(/write through/i);
+    expect(route.evidence).toMatchObject({
+      api_methods_present: ['add', 'remove'],
+      write_state: 'unverified',
+      write_verified: false,
+      write_candidate_hint: 'add/remove; inspect arguments first.',
+    });
   });
 });

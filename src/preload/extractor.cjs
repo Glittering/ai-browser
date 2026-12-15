@@ -355,7 +355,32 @@ function extractTree() {
   // 这条不能混进 elementName 的返回值：那样调用方就分不清"名字是空字符串"和
   // "压根没有名字"，而判重逻辑要的正是后者。
   function hasIconInside(el) {
-    try { return !!(el.querySelector && el.querySelector("svg,img,i[class],[class*=icon]")); } catch (e) { return false; }
+    try {
+      // The control itself may be an icon-font / pseudo-element glyph (e.g. span.icon-close).
+      // Keep <i> as a glyph child, not a separate target: floating-layer dedupe needs the
+      // containing control to own that icon. querySelector only sees descendants.
+      if (el.matches && el.tagName.toLowerCase() !== "i" && el.matches("[class*=icon]")) return true;
+      if (el.querySelector && el.querySelector("svg,img,i[class],[class*=icon]")) return true;
+      // Icon-only controls are often rendered as CSS sprites rather than <img>/<svg>.
+      // A visible background/mask image is a real visual name signal; class-name guesses
+      // such as `.icon-*` are not needed and miss framework/vendor sprite conventions.
+      var candidates = [el];
+      if (el.querySelectorAll) {
+        var descendants = el.querySelectorAll("*");
+        for (var i = 0; i < descendants.length; i++) candidates.push(descendants[i]);
+      }
+      for (var ci = 0; ci < candidates.length; ci++) {
+        var node = candidates[ci];
+        if (isHidden(node)) continue;
+        var rect = node.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+        var style = winOf(node).getComputedStyle(node);
+        var background = String(style.backgroundImage || "");
+        var mask = String(style.maskImage || style.webkitMaskImage || "");
+        if (/url\s*\(/i.test(background) || /url\s*\(/i.test(mask)) return true;
+      }
+    } catch (e) { /* style/geometry unavailable: do not invent a visual name */ }
+    return false;
   }
 
   // ---- label 是否"由子树文字拼出来"（agg 标记的判据）-------------------------
@@ -645,14 +670,24 @@ function extractTree() {
     try {
       var cursor = "";
       try { cursor = (window.getComputedStyle(el).cursor || "").toLowerCase(); } catch (e) {}
-      var draggable =
+      var dragSignal =
         (el.getAttribute && el.getAttribute("draggable") === "true") ||
         /^(grab|grabbing|move|col-resize|row-resize|ew-resize|ns-resize|nesw-resize|nwse-resize|crosshair)$/.test(cursor);
-      var clickable =
-        draggable ||
-        cursor === "pointer" ||
+      var clickSignal = dragSignal || cursor === "pointer" ||
         (typeof el.onclick === "function") ||
         (el.hasAttribute && el.hasAttribute("data-ai-clickable"));
+      // Mouse actions need a real hit area. Some sites keep a zero-size <img
+      // draggable=true as an implementation detail while drawing the actual handle
+      // elsewhere; advertising click/drag on that image sends the agent to nowhere.
+      // Avoid a layout read for ordinary, non-interactive containers.
+      var hasHitArea = false;
+      if (clickSignal) {
+        var rect = null;
+        try { rect = el.getBoundingClientRect(); } catch (e) {}
+        hasHitArea = !!(rect && rect.width > 0 && rect.height > 0);
+      }
+      var draggable = hasHitArea && dragSignal;
+      var clickable = hasHitArea && clickSignal;
       var ti = el.getAttribute ? el.getAttribute("tabindex") : null;
       var focusable = ti !== null && ti !== undefined && Number(ti) >= 0;
       if (clickable) acts.push("click");

@@ -647,7 +647,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             break;
           }
           case 'ui.snapshot': {
-            const r = await pageManager.snapshot({ js: params.js, label: params.label, tab: tabId });
+            const r = await pageManager.snapshot({ js: params.js, label: params.label, frame_ref: params.frame_ref, tab: tabId });
             send({ jsonrpc: '2.0', id, result: r });
             break;
           }
@@ -657,6 +657,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               js: params.js,
               rearm: params.rearm,
               forget: params.forget,
+              frame_ref: params.frame_ref,
               tab: tabId,
             });
             send({ jsonrpc: '2.0', id, result: r });
@@ -674,6 +675,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               // deep：扫完 window 之后，再补一层「实例关在闭包里」的模型探测。
               deep: params.deep,
               max_items: params.max_items,
+              frame_ref: params.frame_ref,
             });
             send({ jsonrpc: '2.0', id, result: r });
             break;
@@ -685,6 +687,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               tab: tabId,
               include_items: params.include_items,
               max_items: params.max_items,
+              frame_ref: params.frame_ref,
             });
             send({ jsonrpc: '2.0', id, result: r });
             break;

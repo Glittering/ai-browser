@@ -115,6 +115,8 @@ export function classifyEffect(result) {
   // File selection can trigger an application change handler before readback.
   // A lost/empty acknowledgement must remain unknown even if error prose changes.
   if (result.selection_outcome === 'unknown') return EFFECT_UNKNOWN;
+  if (result.stroke_outcome === 'partial_or_unknown') return EFFECT_UNKNOWN;
+  if (result.success === false && result.stroke_outcome === 'unavailable_before_dispatch') return EFFECT_NONE;
 
   // 2. Click has a machine-readable dispatch contract. Prefer it to error prose:
   // blocked/missing/unavailable are proven pre-input failures; partial is not.

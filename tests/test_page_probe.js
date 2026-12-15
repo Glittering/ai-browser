@@ -102,7 +102,7 @@ describe('probe 开关与等待', () => {
     for (const a of ['get_value', 'focus', 'hover', 'scroll_to', 'wheel']) {
       expect(shouldProbe(a)).toBe(false);
     }
-    for (const a of ['click', 'type', 'paste', 'upload', 'drag', 'press', 'setContent', 'clear']) {
+    for (const a of ['click', 'type', 'paste', 'upload', 'drag', 'stroke', 'press', 'setContent', 'clear']) {
       expect(shouldProbe(a)).toBe(true);
     }
   });
@@ -110,6 +110,14 @@ describe('probe 开关与等待', () => {
   it('PP-15 写类动作等得短、click 等得长（框架提交+一帧）', () => {
     expect(settleMs('paste')).toBeLessThan(settleMs('click'));
     expect(settleMs('click')).toBeGreaterThanOrEqual(150);
+  });
+
+  it('PP-15b stroke 零变化必须先验证，不能把已派发误报成已提交', () => {
+    const unchanged = P(100, 500, 0);
+    const out = applyProbe({ success: true }, unchanged, { ...unchanged }, 'stroke');
+    expect(out.page_changed).toBe(false);
+    expect(out.effect_state).toBe('unknown');
+    expect(out.retry).toBe('verify_first');
   });
 
   it('PP-16 探针脚本自包含、不含未定义引用', () => {

@@ -38,7 +38,7 @@
  * 会话时被用到，那时这一招也没法用。
  */
 const TRUSTED_INPUT_ACTIONS = [
-  'click', 'hover', 'drag', 'wheel',
+  'click', 'hover', 'drag', 'stroke', 'wheel',
   'type', 'setContent', 'clear',
   'press', 'paste',
 ];

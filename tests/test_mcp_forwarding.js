@@ -1,3 +1,4 @@
+
 // tests/test_mcp_forwarding.js — 「schema 声明了，就必须真的转发」的表驱动闸门。
 //
 // 事故（docs/AUDIT-2026-10-30.md P1-1）：
@@ -169,5 +170,20 @@ describe('ER-008 browse_auth_state 透传回归', () => {
     expect(roundTripped).not.toHaveProperty('auth_wall');
     expect(roundTripped).not.toHaveProperty('evidence');
     expect(roundTripped).not.toHaveProperty('verdict');
+  });
+});
+
+
+describe('browse_diff frame scope forwarding', () => {
+  it('MF-SNAP-01: snapshot RPC receives frame_ref', () => {
+    const block = blocks.browse_diff;
+    const snapshotCall = block.slice(block.indexOf("call('ui.snapshot'"), block.indexOf("call('ui.diff'"));
+    expect(snapshotCall).toContain('frame_ref: args.frame_ref');
+  });
+
+  it('MF-SNAP-02: diff RPC receives frame_ref', () => {
+    const block = blocks.browse_diff;
+    const diffCall = block.slice(block.indexOf("call('ui.diff'"), block.indexOf("case 'browse_capabilities'"));
+    expect(diffCall).toContain('frame_ref: args.frame_ref');
   });
 });

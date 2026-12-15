@@ -469,14 +469,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const op = args.operation;
       if (op === 'snapshot') {
         const result = await wsClient.call('ui.snapshot', {
-          tab: args.tab, js: args.js, label: args.label,
+          tab: args.tab, js: args.js, label: args.label, frame_ref: args.frame_ref,
         });
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       }
       if (op === 'diff') {
         const result = await wsClient.call('ui.diff', {
           tab: args.tab, snapshot: args.snapshot, js: args.js,
-          rearm: args.rearm, forget: args.forget,
+          rearm: args.rearm, forget: args.forget, frame_ref: args.frame_ref,
         });
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
       }
@@ -489,7 +489,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // deep: 「实例在闭包里」那一类。作为参数而不是独立工具 —— capability
         // 探测本来就是一件事，拆成两个工具等于让 agent 多付一次往返，
         // 还会让它在「no app object on window」之后不知道该不该再问一句。
-        deep: args.deep,
+        deep: args.deep, frame_ref: args.frame_ref,
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

@@ -22,7 +22,7 @@
 // The route recommendation is a *recommendation*, not an oracle: it names
 // candidates and the evidence for each, so the caller can judge semantics.
 
-export const APP_KEY_RE = /^(app|editor|graph|store|canvas|workspace|comfy|litegraph|monaco|codemirror|diagram|flow|rh|state|editorState|doc|documentModel)$/i;
+export const APP_KEY_RE = /(app|editor|graph|store|canvas|workspace|comfy|litegraph|monaco|codemirror|diagram|flow|rh|state|editorState|doc|documentModel)/i;
 
 // Globals worth reporting when they look like a graph/document model.
 // Kept as substrings so `myGraphStore` / `canvasApp` also match — exact
@@ -46,13 +46,25 @@ export const MODEL_PROBES = [
 // hint prefix wrong, ranked every candidate -1, and silently downgraded a real
 // page. The tables are injected as data so there is exactly one definition.
 const APP_MODEL_SCAN_JS = `
-var amRe = new RegExp(${JSON.stringify(APP_KEY_RE.source)}, 'i');
+var amNameHint = new RegExp(${JSON.stringify(APP_KEY_RE.source)}, 'i');
 var amP = ${JSON.stringify(MODEL_PROBES)};
+function amOwnData(v, k, inherited) {
+  if (!v || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+  var cur = v;
+  for (var depth = 0; cur && depth < (inherited ? 6 : 1); depth++) {
+    var d;
+    try { d = Object.getOwnPropertyDescriptor(cur, k); } catch (e) { return undefined; }
+    if (d) return Object.prototype.hasOwnProperty.call(d, 'value') ? d.value : undefined;
+    if (!inherited) break;
+    try { cur = Object.getPrototypeOf(cur); } catch (e) { return undefined; }
+  }
+  return undefined;
+}
 function amProbe(v, p) {
   var c = v;
   for (var i = 0; i < p.length; i++) {
     if (p[i] === 'typeof') return typeof c === 'function' ? 'fn' : undefined;
-    try { c = c[p[i]]; } catch (e) { return undefined; }
+    c = amOwnData(c, p[i], p[i + 1] === 'typeof');
     if (c === null || c === undefined) return undefined;
   }
   return c;
@@ -93,23 +105,22 @@ export const PROBE_JS = `(function(){
     } catch(e){}
 
     function scan(W, tag) {
-      if (!W) return;
+      if (!W || out.globals.length >= 40) return;
       var keys;
-      try { keys = Object.keys(W); } catch(e) { return; }
+      try { keys = Object.keys(W).slice(0, 512); } catch(e) { return; }
       keys.forEach(function(k) {
-        if (!amRe.test(k)) return;
-        var v;
-        try { v = W[k]; } catch(e) { return; }
-        var t = (v === null ? 'null' : typeof v);
-        var hint = null;
-        try {
-          if (v && (typeof v === 'object' || typeof v === 'function')) {
-            var m = amMatch(v);
-            if (m) hint = m.hint;
-            if (!hint) hint = Object.keys(v).slice(0, 8).join(',');
-          }
-        } catch(e) {}
-        if (out.globals.length < 40) out.globals.push({ where: tag, key: k, type: t, hint: hint });
+        if (out.globals.length >= 40) return;
+        var d = null;
+        try { d = Object.getOwnPropertyDescriptor(W, k); } catch(e) {}
+        if (!d || !Object.prototype.hasOwnProperty.call(d, 'value')) return;
+        var v = d.value;
+        if (!v || (typeof v !== 'object' && typeof v !== 'function')) return;
+        var m = amMatch(v);
+        if (!m) return;
+        out.globals.push({
+          where: tag, key: k, type: typeof v, hint: m.hint,
+          name_hint: amNameHint.test(k)
+        });
       });
     }
 
@@ -207,14 +218,16 @@ export async function probeCapabilities(pageManager, opts = {}) {
   // 再挖一遍只是重复劳动，还会平白派发一次合成鼠标。
   let appModel = null;
   if (opts.deep) {
+    const frameRef = typeof opts.frame_ref === 'string' && opts.frame_ref.trim()
+      ? opts.frame_ref.trim() : null;
     const hasWindowModel = route.routes.some((r) => r.route === 'L1_structured_data');
-    if (hasWindowModel) {
-      appModel = { ok: true, skipped: 'window already exposes an app object — see L1_structured_data' };
+    if (hasWindowModel && !frameRef) {
+      appModel = { ok: true, skipped: 'window already exposes an app object — see L1_structured_data; pass frame_ref to inspect a child document' };
     } else if (typeof pageManager.appModel !== 'function') {
       appModel = { ok: false, error: 'app_model probe unavailable in this build' };
     } else {
       try {
-        appModel = await pageManager.appModel({ tab: tid, max_items: opts.max_items });
+        appModel = await pageManager.appModel({ tab: tid, max_items: opts.max_items, frame_ref: frameRef || undefined });
       } catch (e) {
         appModel = { ok: false, error: e && e.message ? e.message : String(e) };
       }
@@ -233,17 +246,22 @@ export async function probeCapabilities(pageManager, opts = {}) {
         route.routes.unshift({
           route: 'L1_app_object_model',
           preferred: true,
-          why: `${first.lib}${first.version ? ' ' + first.version : ''} instance found holding ${first.count} ${first.kind || 'item'}(s), even though window exposes no app object — the instance is closed over, so the plain-window scan was a false negative on this page`,
+          why: String(first.lib) + (first.version ? ' ' + first.version : '') + ' model read from ' + (frameRef ? 'the selected child frame' : 'this document') + ': ' + String(first.count) + ' ' + (first.kind === 'graph' ? 'nodes' : 'items'),
           evidence: {
             libs: hits.map((l) => `${l.lib}${l.version ? '@' + l.version : ''} `
-              + `(${l.count} ${l.kind || 'items'}; supports: ${(l.supports || []).slice(0, 6).join('/') || 'none probed'})`),
+              + '(' + String(l.count) + ' ' + (l.kind === 'graph' ? 'nodes' : (l.kind || 'items')) + '; supports: ' + ((l.supports || []).slice(0, 6).join('/') || 'none probed') + ')'),
             read_expr: first.read_expr,
+            api_methods_present: Array.isArray(first.api_methods_present) ? first.api_methods_present : null,
+            api_method_evidence: first.api_method_evidence || null,
+            write_state: 'unverified',
+            write_verified: false,
+            write_candidate_hint: first.write_candidate_hint || first.write_hint || null,
+            ...(frameRef ? { frame_ref: frameRef } : {}),
             // 探针自己干了什么要说出来：合成鼠标会让页面跑一遍 hover 逻辑。
             side_effect: appModel.side_effect || null,
           },
-          how: `ui.evaluate "${first.read_expr}" to read the scene; write through `
-            + `${first.write_hint || "the library's own API"}, then read the same expression again — `
-            + 'a library call returning without throwing is not evidence that the scene changed',
+          how: `ui.evaluate "${first.read_expr}" to read the current model. Any write is UNVERIFIED: `
+            + 'inspect method argument semantics first, then require independent read-back via ui.app_model or ui.snapshot + ui.diff; never infer success from a non-throwing call',
         });
         route.recommended = ['L1_app_object_model'];
       }
@@ -453,7 +471,7 @@ export function recommend({ flat, dom, endpoints, coverage }) {
     routes.push({
       route: 'L1_structured_data',
       preferred: true,
-      why: `${graphObj.where}.${graphObj.key} looks like the app's own model (${graphObj.hint}) — read/write the whole graph as JSON`,
+      why: `${graphObj.where}.${graphObj.key} is a structural model candidate (${graphObj.hint}); this proves neither write semantics nor mutation support`,
       evidence: {
         global: `${graphObj.where}.${graphObj.key}`,
         hint: graphObj.hint,
@@ -462,7 +480,7 @@ export function recommend({ flat, dom, endpoints, coverage }) {
         // level away (ComfyUI: `graph` is the model, `LiteGraph` the library).
         candidates: ranked.slice(0, 4).map((x) => `${x.g.where}.${x.g.key} (${x.g.hint})`),
       },
-      how: 'ui.evaluate to reach that object; use ui.snapshot + ui.diff around every write',
+      how: 'read and inspect the candidate first; any write remains unverified until method semantics are established and independent read-back confirms the target change with ui.snapshot + ui.diff',
     });
     if (weakTop) {
       routes.push({
@@ -470,7 +488,7 @@ export function recommend({ flat, dom, endpoints, coverage }) {
         preferred: false,
         why: `the best match \`${graphObj.key}\` only proves it exposes ${graphObj.hint}, which libraries also do — check the runners-up in evidence.candidates for the object that actually holds the nodes`,
         evidence: { candidates: ranked.slice(0, 4).map((x) => `${x.g.where}.${x.g.key} (${x.g.hint})`) },
-        how: 'inspect each candidate for a node/link collection before writing to it',
+        how: 'inspect each candidate for a node/link collection and read semantics; do not infer write support from its shape',
       });
     }
   } else {

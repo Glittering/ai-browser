@@ -653,6 +653,9 @@ describe('ARIA 控件角色与动作自述', () => {
     // 节点压根不进语义树。这个失败本身有价值：它证明"cursor:pointer 的裸 div"这条路
     // 在真实页面里也拿不到动作，得靠 role/draggable 才进得来。
     document.body.innerHTML = '<div role="group" id="d" draggable="true">可拖容器</div>';
+    document.getElementById('d').getBoundingClientRect = () => ({
+      x: 0, y: 0, left: 0, top: 0, right: 40, bottom: 40, width: 40, height: 40,
+    });
     const d = byId(extractTree(), 'd');
     expect(d, '容器必须进入语义树').toBeTruthy();
     expect(d.actions).toContain('click');

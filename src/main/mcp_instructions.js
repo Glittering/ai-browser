@@ -1,40 +1,12 @@
-// main/mcp_instructions.js — MCP 初始化时交给客户端的那段自我介绍。
-//
-// 为什么单独成文件（2026-11-25）：
-//
-// MCP 的 InitializeResult 有一个 `instructions` 字段，客户端会把它拼进 system
-// prompt —— 这是**协议里唯一**能让服务端主动说"我是什么、什么时候该用我"的地方。
-// 此前它是空的，于是 agent 对这个 server 的全部认知只剩一份 17 个
-// `browse_*` 工具清单：名字像通用动词，描述是写给人看的机制说明
-// （data-ai-id、subset、milestone）。实测后果很直接 —— 用户说"用 ai-browser"，
-// 新会话里的 agent 不知道那是什么，得被点名 GitHub 仓库才肯去查。
-//
-// 判据不是"描述够不够详细"，而是"只拿到工具清单的模型能不能判断该不该用"。
-// 所以这段文字只回答四件事，不重复 schema 里的参数细节：
-//   1. 它是什么（真窗口，不是无头/截图驱动）
-//   2. 什么意图下必须用它，以及为什么要用它而不是别的浏览器工具
-//   3. 最小循环，且把 success 只代表"发出去了"这条硬规矩放在这里
-//   4. 需要人时的正确姿势
-//
-// 成本：这段文字每个会话注入一次（不是每轮），但仍要克制。预算见
-// tests/test_mcp_instructions.js 的 MAX_CHARS，超了 CI 红。
-//
-// 为什么没有做成 MCP prompt / resource：tests/test_invariants.js 把
-// "prompts/resources 三个 list 必须应答空集合"钉成了不变量（目录扫描器会把
-// Method not found 记为健康检查失败），那是刻意保留的，不在这轮改动范围内。
-
+// MCP InitializeResult instructions: keep the always-injected contract short and actionable.
 export const MCP_INSTRUCTIONS = [
-  'AI Browser is a real, visible browser that you drive on the user\'s behalf.',
-  'Use it whenever a task involves a website: open a page, read what it says, click, fill a form, log in, publish, upload or download, or pull data that sits behind a login.',
-  '',
-  'Prefer it over headless/screenshot tools for JS-rendered or already logged-in pages, or when the user should watch and take over. Use it instead of desktop-automation / computer-use tools for page work; users can click and type at any time.',
-  '',
-  'Loop: browse_navigate -> browse_get_tree {subset:"interactive"} -> browse_act {action,target:<tree id>,based_on:<observation.id>}. based_on blocks stale actions. Use browse_get_tree {changes_since:<cursor>} for changes/notices; refresh when stale. success:true means the action was dispatched, not done; use browse_diff to verify.',
-  'Upload: file_selected=true means the file is only in the page input; upload_completion=unverified. Check the app queue and final server artifact before claiming completion.',
-  '',
-  'Use browse_fill {field,value} to type, blur and read back; it does not click Save. Never use el.value = ... or raw setContent via evaluate: direct DOM writes skip framework state/blur, so the UI may change while Save submits the old value.',
-  '',
-  'Never invent ids/passwords. Ask the user to handle login, QR, captcha or payment in the window.',
-  '',
-  'If these tools are not registered in this client, the same engine is reachable from a shell: `ai-browser call ui.get_tree \'{"subset":"interactive"}\'`.',
+  'AI Browser is a real, visible browser; the user can watch and take over.',
+  'Use for website work: open a page, read, click, fill a form, log in, publish, upload/download, or access signed-in data.',
+  'Prefer it to headless for JS-rendered/signed-in pages, and to desktop-automation / computer-use for page work.',
+  'Loop: browse_navigate -> browse_get_tree {subset:"interactive"} -> browse_act {action,target,based_on}. based_on blocks stale actions; reread when stale. success:true means the action was dispatched, not done; verify with browse_diff.',
+  'Upload: file_selected=true means only selected in the page input; upload_completion=unverified. Check the app queue and final server artifact.',
+  'Use browse_fill {field,value} to type, blur and read back; it does not click Save. Never use el.value = ... or raw setContent via evaluate: direct DOM writes skip framework state / blur.',
+  'Visual gestures: browse_screenshot + device_pixel_ratio for image coords; drag.from/to; drag.points for coordinate drag (no target needed); stroke for continuous Canvas path. Fabric: interactive upper-canvas. Graph Canvas: browse_capabilities {deep:true,frame_ref} reads child-frame node/link models. Verify.',
+  'Never invent IDs/passwords. Ask users for SMS/email/QR/device approval/payment or if visible UI cannot be done reliably; otherwise try it first.',
+  'If tools are unavailable in this client, use the same engine from a shell: `ai-browser call ui.get_tree \'{"subset":"interactive"}\'`.',
 ].join('\n');

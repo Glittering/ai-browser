@@ -24,6 +24,7 @@ import {
   readCodeMirror,
   readMonaco,
   readExcalidraw,
+  readLiteGraph,
 } from '../src/main/app_model_source.js';
 
 // jsdom 的 getBoundingClientRect 恒返回 0，探针要求 >4 才派发合成鼠标。
@@ -109,6 +110,187 @@ describe('readXxx — 每个库的读取器（喂假实例，不碰页面）', (
     expect(r.items[1]).toMatchObject({ type: 'Text', x: 7, y: 8, text: 'hi' });
   });
 
+  it('AM-30: LiteGraph 读取节点、槽、连接和图空间视口，不猜页面点击坐标', () => {
+    const graph = {
+      _id: 'graph-1',
+      version: 0.4,
+      _nodes: [{
+        id: 'node-a',
+        type: 'video/generate',
+        title: 'Video node',
+        pos: [10, 20],
+        size: [300, 240],
+        inputs: [{ name: 'prompt', type: 'STRING', link: null }],
+        outputs: [{ name: 'video', type: 'VIDEO', links: [7] }],
+        widgets: [
+          { name: 'prompt', type: 'customtext', value: 'A short scene' },
+          { name: 'api_key', type: 'text', value: 'do-not-leak' },
+        ],
+      }, {
+        id: 'node-b',
+        type: 'video/save',
+        title: 'Save video',
+        pos: [420, 20],
+        size: [220, 120],
+        inputs: [{ name: 'video', type: 'VIDEO', link: 7 }],
+        outputs: [],
+        widgets: [],
+      }],
+      links: {
+        7: { id: 7, origin_id: 'node-a', origin_slot: 0, target_id: 'node-b', target_slot: 0, type: 'VIDEO' },
+      },
+      _groups: [],
+      list_of_graphcanvas: [{
+        canvas: {
+          id: 'graph-canvas',
+          width: 800,
+          height: 400,
+          getBoundingClientRect: () => ({ x: 0, y: 12, width: 400, height: 200 }),
+        },
+        ds: { scale: 0.5, offset: [20, 30] },
+      }],
+      serialize: () => ({}),
+      getNodeById: () => null,
+    };
+    const r = readLiteGraph([graph]);
+    expect(r).toMatchObject({ kind: 'graph', count: 2, link_count: 1 });
+    expect(r.graphs).toMatchObject([{ id: 'graph-1', version: 0.4, node_count: 2, link_count: 1, group_count: 0 }]);
+    expect(r.supports).toEqual(['_nodes', 'links', 'serialize', 'getNodeById']);
+    graph._id = { value: 'not-a-plain-id' };
+    expect(readLiteGraph([graph]).graphs[0].id).toBeNull();
+    expect(r.items[0]).toMatchObject({
+      id: 'node-a',
+      type: 'video/generate',
+      pos_graph: { x: 10, y: 20 },
+      size_graph: { width: 300, height: 240 },
+      inputs: [{ name: 'prompt', type: 'STRING', link: null }],
+      outputs: [{ name: 'video', type: 'VIDEO', links: [7] }],
+      widgets: [
+        { name: 'prompt', type: 'customtext', value: 'A short scene', redacted: false },
+        { name: 'api_key', type: 'text', value: '[redacted]', redacted: true },
+      ],
+    });
+    expect(r.links[0]).toMatchObject({
+      id: '7', origin_id: 'node-a', origin_slot: 0,
+      target_id: 'node-b', target_slot: 0, type: 'VIDEO',
+    });
+    expect(r.viewports[0]).toMatchObject({
+      ready: true,
+      canvas_id: 'graph-canvas',
+      rect_frame_css: { x: 0, y: 12, width: 400, height: 200 },
+      backing_store_px: { width: 800, height: 400 },
+      device_pixel_ratio: 2,
+      graph_to_canvas: { scale: 0.5, offset: { x: 20, y: 30 } },
+      coordinate_space: 'graph_world',
+      viewport_mapping: 'frame-relative only; no top-level CSS mapping inferred',
+    });
+  });
+
+  it('AM-31: LiteGraph 在子窗口可见对象链中无副作用发现，不派发鼠标事件', () => {
+    const graph = {
+      _nodes: [{ id: 'n1', type: 'node', pos: [1, 2], size: [3, 4], inputs: [], outputs: [], widgets: [] }],
+      links: {},
+      serialize: () => ({}),
+      getNodeById: () => null,
+      list_of_graphcanvas: [],
+    };
+    const dom = makeDom('');
+    const w = dom.window;
+    w.LiteGraph = { VERSION: '0.4' };
+    w.LGraph = function LGraph() {};
+    w.LGraphCanvas = function LGraphCanvas() {};
+    w.app = { canvasInternal: { graph } };
+    const out = probe(dom, { maxItems: 50 });
+    const model = out.libs.find((item) => item.lib === 'litegraph');
+    expect(out.poked).toBe(0);
+    expect(model).toMatchObject({ acquired: true, count: 1, kind: 'graph', instance_count: 1 });
+    expect(model.items[0]).toMatchObject({ id: 'n1', pos_graph: { x: 1, y: 2 } });
+    expect(model.graphs[0].node_count).toBe(1);
+    expect(model.links).toEqual([]);
+    dom.window.close();
+  });
+
+  it('AM-26: Konva 嵌套节点映射 Stage 变换到 viewport CSS', () => {
+    const rectNode = {
+      getClassName: () => 'Rect',
+      id: () => 'konva-rect-1',
+      x: () => 10, y: () => 20,
+      getClientRect: ({ relativeTo }) => relativeTo === stage
+        ? { x: 10, y: 20, width: 100, height: 50 }
+        : { x: 0, y: 0, width: 0, height: 0 },
+    };
+    const group = {
+      getClassName: () => 'Group',
+      id: () => 'group-1',
+      getClientRect: () => ({ x: 5, y: 10, width: 200, height: 100 }),
+      getChildren: () => [rectNode],
+    };
+    const layer = { getChildren: () => [group] };
+    const stage = {
+      getLayers: () => [layer],
+      width: () => 600,
+      height: () => 400,
+      container: () => ({ getBoundingClientRect: () => ({ x: 100, y: 50, width: 300, height: 200 }) }),
+      getAbsoluteTransform: () => ({ getMatrix: () => [2, 0, 0, 2, 10, 20] }),
+    };
+    const r = readKonva([stage]);
+    expect(r.count).toBe(2);
+    expect(r.viewports[0]).toMatchObject({
+      ready: true,
+      stage_rect_css: { x: 100, y: 50, width: 300, height: 200 },
+      stage_logical_size: { width: 600, height: 400 },
+      stage_absolute_transform: [2, 0, 0, 2, 10, 20],
+    });
+    const leaf = r.items.find((item) => item.id === 'konva-rect-1');
+    expect(leaf).toMatchObject({
+      parent_ref: 'group-1',
+      bounds_stage: { x: 10, y: 20, width: 100, height: 50 },
+      bounds_viewport_css: { x: 115, y: 80, width: 100, height: 50 },
+      center_viewport_css: { x: 165, y: 105 },
+      viewport_mapping: 'exact_from_getClientRect_relativeTo_stage_and_stage_transform',
+      hit_region: 'not_proven_by_scene_bounds',
+    });
+  });
+
+  it('AM-24: Fabric 对象四角经 viewportTransform 映射为 viewport CSS hit bounds', () => {
+    const rect = (x, y, w, h) => [
+      { x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h },
+    ];
+    const child = {
+      type: 'rect', id: 'child-1', left: 10, top: 20, width: 100, height: 50,
+      getCoords: () => rect(10, 20, 100, 50),
+    };
+    const group = {
+      type: 'group', id: 'group-1', left: 0, top: 0, width: 300, height: 200,
+      getCoords: () => rect(0, 0, 300, 200),
+      getObjects: () => [child],
+    };
+    const inst = {
+      getObjects: () => [group],
+      getWidth: () => 600,
+      getHeight: () => 400,
+      viewportTransform: [2, 0, 0, 2, 10, 20],
+      upperCanvasEl: { getBoundingClientRect: () => ({ x: 100, y: 50, width: 300, height: 200 }) },
+    };
+    const r = readFabric([inst]);
+    expect(r.count).toBe(2);
+    expect(r.viewports[0]).toMatchObject({
+      ready: true,
+      canvas_rect_css: { x: 100, y: 50, width: 300, height: 200 },
+      css_scale: { x: 0.5, y: 0.5 },
+      viewport_transform: [2, 0, 0, 2, 10, 20],
+    });
+    const leaf = r.items.find((item) => item.id === 'child-1');
+    expect(leaf).toMatchObject({
+      id_stable: true,
+      parent_ref: 'group-1',
+      bounds_scene: { x: 10, y: 20, width: 100, height: 50 },
+      bounds_viewport_css: { x: 115, y: 80, width: 100, height: 50 },
+      center_viewport_css: { x: 165, y: 105 },
+      viewport_mapping: 'exact_from_getCoords_and_viewportTransform',
+    });
+  });
+
   it('AM-04: paper 用 position 定坐标、bounds 只补尺寸（bounds 含描边，会偏半个线宽）', () => {
     const proj = {
       activeLayer: {
@@ -129,6 +311,41 @@ describe('readXxx — 每个库的读取器（喂假实例，不碰页面）', (
     expect(mc.items[0].uri).toBe('inmemory://m1');
   });
 
+  it('AM-27: Paper 项目 bounds 经原生 projectToView 与 canvas rect 映射', () => {
+    const view = {
+      element: { getBoundingClientRect: () => ({ x: 100, y: 50, width: 300, height: 200 }) },
+      viewSize: { width: 600, height: 400 },
+      pixelRatio: 2,
+      projectToView: (p) => ({ x: p.x * 2 + 10, y: p.y * 2 + 5 }),
+    };
+    const proj = {
+      view,
+      activeLayer: {
+        children: [{
+          className: 'Path',
+          id: 'paper-1',
+          position: { x: 25, y: 40 },
+          bounds: { x: 10, y: 20, width: 30, height: 40 },
+          children: [],
+        }],
+      },
+    };
+    const r = readPaper([proj]);
+    expect(r.viewports[0]).toMatchObject({
+      ready: true,
+      canvas_rect_css: { x: 100, y: 50, width: 300, height: 200 },
+      view_size: { width: 600, height: 400 },
+      pixel_ratio: 2,
+    });
+    expect(r.items[0]).toMatchObject({
+      id: 'paper-1',
+      bounds_project: { x: 10, y: 20, width: 30, height: 40 },
+      bounds_viewport_css: { x: 115, y: 72.5, width: 30, height: 40 },
+      center_viewport_css: { x: 130, y: 92.5 },
+      viewport_mapping: 'exact_from_paper_view_projectToView',
+    });
+  });
+
   it('AM-06: Excalidraw 走 getSceneElements', () => {
     const r = readExcalidraw([
       { getSceneElements: () => [{ type: 'rectangle', x: 1, y: 2, width: 30, height: 40 }], updateScene: () => {} },
@@ -136,6 +353,51 @@ describe('readXxx — 每个库的读取器（喂假实例，不碰页面）', (
     expect(r.count).toBe(1);
     expect(r.items[0]).toMatchObject({ type: 'rectangle', x: 1, y: 2, w: 30, h: 40 });
     expect(r.supports).toContain('updateScene');
+  });
+
+  it('AM-28: Excalidraw zoom/scroll/offset 映射 scene bounds 到 viewport CSS', () => {
+    const r = readExcalidraw([{
+      getSceneElements: () => [{
+        id: 'ex-1', type: 'rectangle',
+        x: 20, y: 30, width: 40, height: 20, angle: 0,
+        text: 'shape',
+      }],
+      getAppState: () => ({
+        zoom: { value: 2 },
+        scrollX: -10, scrollY: 5,
+        offsetLeft: 100, offsetTop: 50,
+        width: 800, height: 600,
+      }),
+      updateScene: () => {},
+    }]);
+    expect(r.viewports[0]).toMatchObject({
+      ready: true,
+      zoom: 2,
+      scroll: { x: -10, y: 5 },
+      offset: { x: 100, y: 50 },
+      viewport_size: { width: 800, height: 600 },
+    });
+    expect(r.items[0]).toMatchObject({
+      id: 'ex-1',
+      bounds_scene: { x: 20, y: 30, width: 40, height: 20 },
+      bounds_viewport_css: { x: 120, y: 120, width: 80, height: 40 },
+      center_viewport_css: { x: 160, y: 140 },
+      viewport_mapping: 'exact_from_excalidraw_appState_scene_to_viewport',
+    });
+  });
+
+  it('AM-29: Excalidraw 旋转元素按四角映射，中心点保持不变', () => {
+    const r = readExcalidraw([{
+      getSceneElements: () => [{ id: 'rot', type: 'rectangle', x: 0, y: 0, width: 20, height: 10, angle: Math.PI/2 }],
+      getAppState: () => ({
+        zoom: { value: 1 }, scrollX: 0, scrollY: 0,
+        offsetLeft: 0, offsetTop: 0, width: 300, height: 200,
+      }),
+    }]);
+    expect(r.items[0].center_viewport_css.x).toBeCloseTo(10, 5);
+    expect(r.items[0].center_viewport_css.y).toBeCloseTo(5, 5);
+    expect(r.items[0].bounds_viewport_css.width).toBeCloseTo(10, 5);
+    expect(r.items[0].bounds_viewport_css.height).toBeCloseTo(20, 5);
   });
 });
 
@@ -304,6 +566,21 @@ describe('summarize — 输出契约', () => {  it('AM-14: 没有派发就不许
     expect(s.libs[0].items).toBeUndefined();
   });
 
+  it('AM-25: include_items:false 仍透传 viewport 几何（坐标上下文不是图元列表）', () => {
+    const viewports = [{
+      ready: true,
+      canvas_rect_css: { x: 10, y: 20, width: 300, height: 200 },
+      canvas_logical_size: { width: 600, height: 400 },
+      viewport_transform: [2, 0, 0, 2, 5, 10],
+    }];
+    const s = summarize({
+      ok: true, poked: 0,
+      libs: [{ lib: 'fabric', acquired: true, count: 7, items: [1, 2], viewports }],
+    }, { include_items: false });
+    expect(s.libs[0].items).toBeUndefined();
+    expect(s.libs[0].viewports).toEqual(viewports);
+  });
+
   it('AM-17: 探针自身报错时透传，不当成「没有模型」', () => {
     const s = summarize({ ok: false, error: 'boom' });
     expect(s.ok).toBe(false);
@@ -315,7 +592,7 @@ describe('适配器表自身的约束', () => {
   it('AM-18: 每条适配器都得有 id / detect / acquire / read', () => {
     for (const a of ADAPTERS) {
       expect(a.id, 'id 缺失').toBeTruthy();
-      expect(typeof a.detect, `${a.id}.detect`).toBe('string');
+      expect(a.discoverByAcquire === true || typeof a.detect === 'string', `${a.id} needs a detection contract`).toBe(true);
       expect(['hook', 'expr'], `${a.id}.acquire`).toContain(a.acquire);
       expect(typeof a.read, `${a.id}.read`).toBe('function');
       if (a.acquire === 'expr') expect(a.acquireExpr, `${a.id} 需要 acquireExpr`).toBeTruthy();
@@ -343,5 +620,416 @@ describe('适配器表自身的约束', () => {
         expect(src.includes(name), `${a.id}.read 引用了 ${name}`).toBe(false);
       }
     }
+  });
+});
+
+
+describe('LiteGraph discovery：结构签名优先于根名称和全局构造器', () => {
+  it('AM-32: 非标准 window 根名下的深层 graph 可被发现', () => {
+    const dom = makeDom('', (w) => {
+      const graph = {
+        _nodes: [{ id: 'n1', type: 'node', pos: [1, 2], size: [3, 4], inputs: [], outputs: [], widgets: [] }],
+        links: {},
+        serialize: () => ({}),
+        getNodeById: () => null,
+      };
+      w.LiteGraph = { VERSION: '0.4' };
+      w.LGraph = function LGraph() {};
+      w.LGraphCanvas = function LGraphCanvas() {};
+      w.workflowStore = { internal: { boardState: { graph } } };
+    });
+    const raw = probe(dom, { maxItems: 50 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(model).toMatchObject({ acquired: true, kind: 'graph', count: 1, instance_count: 1 });
+    expect(model.items[0]).toMatchObject({ id: 'n1', pos_graph: { x: 1, y: 2 } });
+    dom.window.close();
+  });
+
+  it('AM-33: 没有 LiteGraph 全局构造器且没有可选方法时仍可读取结构化 graph', () => {
+    const dom = makeDom('', (w) => {
+      w.app = {
+        canvasInternal: {
+          graph: {
+            _nodes: [{ id: 'n1', type: 'node', pos: [5, 6], size: [7, 8], inputs: [], outputs: [], widgets: [] }],
+            links: {},
+          },
+        },
+      };
+    });
+    const raw = probe(dom, { maxItems: 50 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(model).toMatchObject({ acquired: true, kind: 'graph', count: 1, instance_count: 1 });
+    expect(model.items[0]).toMatchObject({ id: 'n1', pos_graph: { x: 5, y: 6 } });
+    expect(model.supports).not.toContain('serialize');
+    expect(model.supports).not.toContain('getNodeById');
+    dom.window.close();
+  });
+
+  it('AM-34: 图模型候选发现不调用 getter，循环容器可安全终止', () => {
+    const dom = makeDom('', (w) => {
+      let getterCalls = 0;
+      const graph = { links: {} };
+      Object.defineProperty(graph, '_nodes', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          getterCalls++;
+          return [{ id: 'n1', type: 'node', pos: [0, 0], size: [1, 1], inputs: [], outputs: [], widgets: [] }];
+        },
+      });
+      const state = {};
+      state.self = state;
+      state.graph = graph;
+      w.app = { state };
+      w.LiteGraph = { VERSION: '0.4' };
+      w.LGraph = function LGraph() {};
+      w.LGraphCanvas = function LGraphCanvas() {};
+      w.__getterCalls = () => getterCalls;
+    });
+    const raw = probe(dom, { maxItems: 50 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(dom.window.__getterCalls()).toBe(0);
+    expect(!model || !model.acquired).toBe(true);
+    dom.window.close();
+  });
+
+  it('AM-35: 只有 _nodes、缺少 links 的普通对象不是 graph', () => {
+    const dom = makeDom('', (w) => {
+      w.LiteGraph = { VERSION: '0.4' };
+      w.LGraph = function LGraph() {};
+      w.LGraphCanvas = function LGraphCanvas() {};
+      w.app = { state: { _nodes: [{ id: 'not-a-graph' }] } };
+    });
+    const raw = probe(dom, { maxItems: 50 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(!model || !model.acquired).toBe(true);
+    dom.window.close();
+  });
+});
+
+
+describe('LiteGraph discovery：坏候选不能中断整次扫描', () => {
+  it('AM-36: revoked Proxy 候选被跳过，后续有效 graph 仍可读', () => {
+    const dom = makeDom('', (w) => {
+      const revocable = Proxy.revocable([], {});
+      revocable.revoke();
+      w.aBrokenCandidate = { graph: { _nodes: revocable.proxy, links: {} } };
+      w.workflowStore = {
+        graph: {
+          _nodes: [{ id: 'valid-node', type: 'node', pos: [2, 3], size: [4, 5], inputs: [], outputs: [], widgets: [] }],
+          links: {},
+        },
+      };
+    });
+    const raw = probe(dom, { maxItems: 50 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(model).toMatchObject({ acquired: true, count: 1 });
+    expect(model.items[0]).toMatchObject({ id: 'valid-node' });
+    dom.window.close();
+  });
+});
+
+
+describe('LiteGraph normalized read contract', () => {
+  it('AM-37: read_expr returns a fresh JSON-safe normalized projection, not live graph objects', () => {
+    const dom = makeDom('', (w) => {
+      let serializeCalls = 0;
+      let mutationCalls = 0;
+      const graph = {
+        _id: 'graph-normalized',
+        _nodes: [{
+          id: 'node-1', type: 'test/node', title: 'Before', pos: [1, 2], size: [3, 4],
+          inputs: [], outputs: [], widgets: [],
+        }],
+        links: {},
+        serialize() { serializeCalls++; throw new Error('serialize must not run'); },
+        configure() { mutationCalls++; },
+      };
+      graph.self = graph;
+      w.workflowStore = { graph };
+      w.__graphRef = graph;
+      w.__readCalls = () => ({ serializeCalls, mutationCalls });
+    });
+    const raw = probe(dom, { maxItems: 20 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+    const first = dom.window.eval(model.read_expr);
+
+    expect(first).toMatchObject({
+      kind: 'graph',
+      count: 1,
+      items: [{ id: 'node-1', title: 'Before' }],
+    });
+    expect(() => JSON.stringify(first)).not.toThrow();
+    expect(first).not.toBe(dom.window.__graphRef);
+    expect(dom.window.__readCalls()).toEqual({ serializeCalls: 0, mutationCalls: 0 });
+
+    dom.window.__graphRef._nodes[0].title = 'After';
+    const second = dom.window.eval(model.read_expr);
+    expect(second.items[0].title).toBe('After');
+    expect(dom.window.__readCalls()).toEqual({ serializeCalls: 0, mutationCalls: 0 });
+    dom.window.close();
+  });
+
+  it('AM-38: graph / node / link / slot / widget bounds report source count, returned count and truncation', () => {
+    const inputs = Array.from({ length: 257 }, (_, i) => ({ name: 'in-' + i, type: 'number', link: null }));
+    const outputs = [{
+      name: 'out', type: 'number', links: Array.from({ length: 257 }, (_, i) => i),
+    }];
+    const widgets = Array.from({ length: 129 }, (_, i) => ({ name: 'widget-' + i, type: 'text', value: i }));
+    const nodes = Array.from({ length: 3 }, (_, i) => ({
+      id: 'node-' + i, type: 'test/node', title: 'Node ' + i, pos: [i, i], size: [1, 1],
+      inputs, outputs, widgets,
+    }));
+    const links = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [String(i), {
+      id: i, origin_id: 'node-0', origin_slot: 0, target_id: 'node-1', target_slot: 0,
+    }]));
+    const dom = makeDom('', (w) => {
+      w.workflowStore = { graph: { _nodes: nodes, links } };
+    });
+    const raw = probe(dom, { maxItems: 1 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(model).toMatchObject({
+      count: 3,
+      returned_count: 1,
+      truncated: true,
+      link_count: 5,
+      links_returned_count: 5,
+      links_truncated: false,
+      link_count_complete: false,
+      graph_count: 1,
+      graphs_returned_count: 1,
+      graphs_truncated: true,
+      graph_count_complete: false,
+    });
+    expect(model.items).toHaveLength(1);
+    expect(model.items[0]).toMatchObject({
+      input_count: 257,
+      inputs_returned_count: 256,
+      inputs_truncated: true,
+      output_count: 1,
+      outputs_returned_count: 1,
+      outputs_truncated: false,
+      widget_count: 129,
+      widgets_returned_count: 128,
+      widgets_truncated: true,
+    });
+    expect(model.items[0].outputs[0]).toMatchObject({
+      links_count: 257,
+      links_returned_count: 256,
+      links_truncated: true,
+    });
+    dom.window.close();
+  });
+
+  it('AM-39: normalized model reader never invokes data-field accessors', () => {
+    const dom = makeDom('', (w) => {
+      let getterCalls = 0;
+      const node = { id: 'safe-node', type: 'test/node', pos: [1, 2], size: [3, 4], inputs: [], outputs: [], widgets: [] };
+      Object.defineProperty(node, 'title', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          getterCalls++;
+          return 'must not be read';
+        },
+      });
+      w.workflowStore = { graph: { _nodes: [node], links: {} } };
+      w.__getterCalls = () => getterCalls;
+    });
+    const raw = probe(dom, { maxItems: 20 });
+    const model = raw.libs.find((item) => item.lib === 'litegraph');
+
+    expect(dom.window.__getterCalls()).toBe(0);
+    expect(model.items[0].title).toBeNull();
+    dom.window.close();
+  });
+});
+
+
+describe('LiteGraph normalized read contract: expression lifetime and public summary', () => {
+  it('AM-40: old read_expr in a new document without the reader hub returns null, not an exception', () => {
+    const dom = makeDom('', (w) => {
+      w.workflowStore = { graph: { _nodes: [{ id: 'n1', type: 'node', pos: [0, 0], size: [1, 1], inputs: [], outputs: [], widgets: [] }], links: {} } };
+    });
+    const raw = probe(dom, { maxItems: 20 });
+    const expr = raw.libs.find((item) => item.lib === 'litegraph').read_expr;
+    const nextDocument = makeDom('');
+
+    expect(() => nextDocument.window.eval(expr)).not.toThrow();
+    expect(nextDocument.window.eval(expr)).toBeNull();
+    dom.window.close();
+    nextDocument.window.close();
+  });
+
+  it('AM-41: summarize exposes read counts, truncation and source completeness to callers', () => {
+    const dom = makeDom('', (w) => {
+      const nodes = Array.from({ length: 3 }, (_, i) => ({
+        id: 'node-' + i, type: 'node', pos: [i, i], size: [1, 1], inputs: [], outputs: [], widgets: [],
+      }));
+      w.workflowStore = { graph: { _nodes: nodes, links: {} } };
+    });
+    const raw = probe(dom, { maxItems: 1 });
+    const summary = summarize(raw);
+    const model = summary.libs.find((item) => item.lib === 'litegraph');
+
+    expect(model).toMatchObject({
+      count: 3,
+      returned_count: 1,
+      truncated: true,
+      graph_count: 1,
+      graphs_returned_count: 1,
+      graph_count_complete: false,
+      graphs_truncated: true,
+      count_complete: false,
+    });
+    dom.window.close();
+  });
+});
+
+
+describe('LiteGraph normalized read contract: graph groups', () => {
+  it('AM-42: graph groups expose normalized fields and source/returned/truncated counts', () => {
+    const groups = Array.from({ length: 257 }, (_, i) => ({
+      id: i, title: 'Group ' + i, pos: [i, i + 1], size: [100, 80], color: '#abcdef',
+    }));
+    const result = readLiteGraph([{
+      _id: 'group-graph', _nodes: [], links: {}, _groups: groups,
+    }]);
+    const graph = result.graphs[0];
+
+    expect(result).toMatchObject({
+      group_count: 257,
+      groups_returned_count: 256,
+      groups_truncated: true,
+    });
+    expect(graph).toMatchObject({
+      group_count: 257,
+      groups_returned_count: 256,
+      groups_truncated: true,
+    });
+    expect(result.groups[0]).toMatchObject({
+      id: '0',
+      title: 'Group 0',
+      graph_id: 'group-graph',
+      pos_graph: { x: 0, y: 1 },
+      size_graph: { width: 100, height: 80 },
+      color: '#abcdef',
+    });
+  });
+});
+
+
+describe('LiteGraph normalized read contract: unknown totals stay explicitly unknown', () => {
+  it('AM-43: link table enumeration failure does not report a complete zero total', () => {
+    const links = new Proxy({}, {
+      ownKeys() { throw new Error('links are not enumerable'); },
+    });
+    const result = readLiteGraph([{ _nodes: [], links }]);
+
+    expect(result).toMatchObject({
+      link_count: 0,
+      links_returned_count: 0,
+      links_truncated: false,
+      link_count_complete: false,
+    });
+    expect(result.graphs[0].link_count_complete).toBe(false);
+  });
+
+  it('AM-44: an _groups accessor is skipped and group count completeness is false', () => {
+    let getterCalls = 0;
+    const graph = { _nodes: [], links: {} };
+    Object.defineProperty(graph, '_groups', {
+      enumerable: true,
+      get() {
+        getterCalls++;
+        return [{ id: 'hidden-group' }];
+      },
+    });
+    const result = readLiteGraph([graph]);
+
+    expect(getterCalls).toBe(0);
+    expect(result).toMatchObject({
+      group_count: 0,
+      groups_returned_count: 0,
+      group_count_complete: false,
+    });
+    expect(result.graphs[0].group_count_complete).toBe(false);
+  });
+
+  it('AM-45: input collection accessors are skipped and their count is not claimed complete', () => {
+    let getterCalls = 0;
+    const node = { id: 'node-1', type: 'node', pos: [0, 0], size: [1, 1], outputs: [], widgets: [] };
+    Object.defineProperty(node, 'inputs', {
+      enumerable: true,
+      get() {
+        getterCalls++;
+        return [{ name: 'hidden-input', type: 'string', link: null }];
+      },
+    });
+    const result = readLiteGraph([{ _nodes: [node], links: {} }]);
+
+    expect(getterCalls).toBe(0);
+    expect(result.items[0]).toMatchObject({
+      input_count: 0,
+      inputs_returned_count: 0,
+      inputs_truncated: true,
+      input_count_complete: false,
+    });
+  });
+});
+
+
+describe('App Model write capability is unverified until independently tested', () => {
+  it('AM-46: LiteGraph reports observed API methods separately from structural support fields', () => {
+    const proto = {
+      add() {},
+      remove() {},
+      clear() {},
+      connect() {},
+      configure() {},
+    };
+    const graph = Object.assign(Object.create(proto), {
+      _nodes: [],
+      links: {},
+    });
+    const result = readLiteGraph([graph]);
+
+    expect(result.api_methods_present).toEqual(['add', 'remove', 'clear', 'connect', 'configure']);
+    expect(result.api_method_evidence).toBe('own_or_prototype_data_function_descriptor');
+    expect(result.supports).toContain('_nodes');
+    expect(result.supports).toContain('links');
+    expect(result.write_state).toBe('unverified');
+    expect(result.write_verified).toBe(false);
+  });
+
+  it('AM-47: summarize preserves legacy supports but marks every write hint as an unverified candidate', () => {
+    const summary = summarize({
+      ok: true,
+      libs: [{
+        lib: 'fabric',
+        acquired: true,
+        kind: 'objects',
+        count: 1,
+        items: [{ id: 'obj-1' }],
+        supports: ['getObjects'],
+        write_hint: 'add(new fabric.Rect(...))',
+      }],
+    });
+    const model = summary.libs[0];
+
+    expect(model.supports).toEqual(['getObjects']);
+    expect(model.api_methods_present).toBeNull();
+    expect(model.write_state).toBe('unverified');
+    expect(model.write_verified).toBe(false);
+    expect(model.write_candidate_hint).toBe('add(new fabric.Rect(...))');
+    expect(model.write_hint).toMatch(/UNVERIFIED candidate only/i);
+    expect(model.write_hint).toContain('add(new fabric.Rect(...))');
+    expect(summary.discipline).toMatch(/independent read-back/i);
   });
 });

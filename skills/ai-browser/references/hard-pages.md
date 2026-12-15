@@ -46,6 +46,8 @@ browse_act { action:"click", target:"<保存按钮 id>" }
    只能 `capture` 拿 PNG，自己承担视觉成本）。纯 canvas 应用**不要 OCR**。
 3. 都没有 → 只能靠坐标动作 + 帧指纹确认"画面变了"，但**读不出"画的是什么"**（如实告知，别假装）。
 
+截图里的视觉坐标与动作坐标有一个必须遵守的区别：截图是设备像素，`browse_act` 的 `drag.from` / `drag.to` 是视口 CSS 像素。使用截图回推坐标时，先用截图回执的 `device_pixel_ratio` 做换算：`css_x = image_x / device_pixel_ratio`，`css_y = image_y / device_pixel_ratio`。若目标是匿名滑块、画布或图片上的可见控制点，可以直接用 `drag.from`，不要求目标先出现在语义树里。
+
 在 canvas 上落点用坐标动作，不要找元素：
 
 ```
@@ -121,3 +123,25 @@ browse_evaluate {js:"/\\[native code\\]/.test(Function.prototype.toString.call(w
 
 `true` 说明这一页拿到的是原生 `window.open`（没装垫片）。别为了让某个弹窗出来就把 `=1`
 当默认配置——那是把全站的风控代价换成一页的方便。
+
+
+## Canvas 操作坐标契约（新增）
+
+先区分应用世界坐标、Canvas backing-store 像素、截图 PNG 像素和 viewport CSS 像素。
+- `browse_canvas {operation:"capture", canvas_id}` 返回的 `rect_css`、`backing_store_px`、`image_pixels`、`device_pixel_ratio` 和 `geometry` 才是坐标映射依据。PNG 的真实尺寸从图片头部读取，不能用 CSS 宽高代替。
+- `geometry.canvas_backing_to_viewport_css.matrix` 把 backing-store 点映射到 viewport CSS；`geometry.screenshot_image_to_viewport_css.matrix` 把截图局部像素映射到 viewport CSS。矩阵公式：`x'=a*x+c*y+e`，`y'=b*x+d*y+f`。
+- 这两个矩阵不包含应用自己的 zoom/pan/world transform。Fabric/Konva/Paper/Excalidraw 等应优先读取应用模型并取得各自 viewport transform；未知时不得假装对象坐标可直接点击。
+- 当前 canvas_capture 只覆盖当前顶层文档，不递归进入子 frame/OOPIF。跨进程 frame 被语义树读取到，不代表 Canvas 截图或应用模型也已读取。
+- Canvas draw bounds 不等于可交互 hit region；空 texts[] 不等于画布为空；WebGL 没有应用模型时必须标为 opaque。
+- Canvas 流程必须是“读模型/截图 → 映射 → 正常 UI 输入 → 回读模型或 diff 验证”。动作已派发不等于完成。
+- 要在 Canvas 内部选中图元，使用 `browse_act {action:"click", target:"<canvas 的 data-ai-id>", click:{at:{x,y}}}`。`at` 是 viewport CSS 坐标；保留 `target` 是为了执行真实 hit-test，点位没有命中目标 Canvas 时浏览器会拒绝派发。当前 click.at 不支持 child/OOPIF 目标；不要绕过。
+- 移动图元或绘制路径仍使用 `browse_act {action:"drag", drag:{from:{x,y}, to:{x,y}}}`；坐标同样是 viewport CSS。操作后必须重读模型或 diff，确认对象位置/数量真正变化。
+- CAPTCHA / 反机器人验证不属于 Canvas 应用自动化目标。
+
+
+已覆盖的应用模型坐标适配器：
+- Fabric：优先 `getCoords()` 获取场景四角，再经过 `viewportTransform` 与 Canvas DOM rect 映射。缺少任一项就没有 exact viewport bounds。
+- Konva：用 `getClientRect({relativeTo: stage})` 取得相对 Stage 的边界，再经过 Stage absolute transform 和容器 CSS rect 映射；递归遍历 Group。
+- Paper.js：用 `project.view.projectToView(point)` 转换项目点；view 的 `viewSize` 与 `element.getBoundingClientRect()` 提供 view→CSS 比例，`pixelRatio` 单独保留。
+- Excalidraw：用当前 `getAppState()` 的 `zoom.value / scrollX / scrollY / offsetLeft / offsetTop` 映射 scene 坐标；有 `angle` 时应转换四角，不要只变换左上角。
+- 上述 `bounds_viewport_css` 是对象几何候选框，不等于应用内部精确 hit region；需要实际 UI hit-test，并在点击/拖动后回读应用模型。

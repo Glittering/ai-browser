@@ -17,6 +17,8 @@ import axExtractor from './axExtractor.js';
 import { mergeFrameTrees, diffLite, pruneInteractiveTree } from '../shared/tree_observation_ops.js';
 import { NetworkMonitor, MAX_POST_DATA_SIZE } from './network_monitor.js';
 import { CanvasMonitor, isCanvasHookEnabled } from './canvas_monitor.js';
+import canvasGeometry from '../shared/canvas_geometry.cjs';
+import strokeGeometry from '../shared/stroke_geometry.cjs';
 import { buildCanvasHookSource } from './canvas_hook_source.js';
 // window.open("") + location 赋值模式的兼容垫片（主 world 源码，见文件头注释）
 import { pickOpenedTab, openedTabGraceMs } from '../shared/opened_tab.js';
@@ -1656,40 +1658,139 @@ class PageManager {
    * at a stable path) — the most broadly useful default, needing no per-site
    * knowledge, which is the whole point of having a default.
    */
-  async _collectSnapshot(js, tabId) {
+  _snapshotFrameIdentity(frame) {
+    if (!frame || typeof frame !== 'object') return null;
+    const frameTreeNodeId = Number(frame.frameTreeNodeId);
+    const processId = Number(frame.processId);
+    const routingId = Number(frame.routingId);
+    const frameToken = frame.frameToken;
+    if (!Number.isInteger(frameTreeNodeId) || !Number.isInteger(processId) ||
+        !Number.isInteger(routingId) || typeof frameToken !== 'string' || !frameToken) return null;
+    return { frameTreeNodeId, processId, routingId, frameToken };
+  }
+
+  _snapshotFrameIsCurrent(view, frame) {
+    try {
+      if (!view || !view.webContents || !frame || frame.detached) return false;
+      const root = view.webContents.mainFrame;
+      if (frame === root) return true;
+      const frames = root && root.framesInSubtree;
+      return !!(frames && Array.from(frames).includes(frame));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  _snapshotEnvelopeScript(expr) {
+    return `(function () {
+      try {
+        var __value = (${expr});
+        var __performance = window.performance;
+        var __timeOrigin = Number(__performance && __performance.timeOrigin);
+        return {
+          __aiSnapshotEnvelope: 1,
+          document: {
+            url: String(window.location && window.location.href || ''),
+            timeOrigin: isFinite(__timeOrigin) ? __timeOrigin : null
+          },
+          value: __value
+        };
+      } catch (e) {
+        return { __aiSnapshotEnvelope: 1, __error: String(e && e.message || e).slice(0, 300) };
+      }
+    })()`;
+  }
+
+  async _collectSnapshot(js, tabId, frameRef = null, expectedScope = null, identityMismatchError = 'frame-stale') {
     const tid = tabId !== undefined && tabId !== null ? tabId : this.activeTab;
     const view = this._getView(tid);
     if (!view) return { error: 'no-such-tab', tab: tid };
+    const root = view.webContents && view.webContents.mainFrame;
+    if (!root) return { error: 'no-main-frame', tab: tid };
+
+    let frame = root;
+    if (frameRef) {
+      try { frame = await this._owningFrame(view, frameRef); }
+      catch (e) { return { error: 'frame_not_found: ' + String(e && e.message || e), tab: tid }; }
+      if (!frame) return { error: 'frame_not_found: ' + String(frameRef), tab: tid };
+    }
+    if (!this._snapshotFrameIsCurrent(view, frame)) {
+      return { error: frameRef ? 'frame_not_found: ' + String(frameRef) : 'frame-stale', tab: tid };
+    }
+
+    const identity = this._snapshotFrameIdentity(frame);
+    if (!identity) return { error: 'frame-identity-unavailable', tab: tid };
+    if (expectedScope && expectedScope.identity) {
+      const keys = ['frameTreeNodeId', 'processId', 'routingId', 'frameToken'];
+      const sameExpectedFrame = keys.every((key) => expectedScope.identity[key] === identity[key]);
+      if (!sameExpectedFrame) return { error: identityMismatchError, tab: tid };
+    }
+
     const expr = js && String(js).trim() ? String(js) : DEFAULT_SNAPSHOT_JS;
-    let value;
+    let envelope;
     try {
-      value = await this.evaluate(expr, tid);
+      envelope = await frame.executeJavaScript(this._snapshotEnvelopeScript(expr));
     } catch (e) {
-      return { error: 'evaluate-failed: ' + (e && e.message ? e.message : String(e)), tab: tid };
+      return { error: 'frame-eval-failed: ' + (e && e.message ? e.message : String(e)), tab: tid };
     }
-    if (value && typeof value === 'object' && value.__error) {
-      return { error: 'snapshot-expression-threw: ' + value.__error, tab: tid };
+    if (!envelope || envelope.__aiSnapshotEnvelope !== 1) {
+      return { error: 'snapshot-envelope-invalid', tab: tid };
     }
-    return { tab: tid, value };
+    if (envelope.__error) {
+      return { error: 'snapshot-expression-threw: ' + envelope.__error, tab: tid };
+    }
+
+    const document = envelope.document;
+    if (!document || typeof document.timeOrigin !== 'number' ||
+        !Number.isFinite(document.timeOrigin)) {
+      return { error: 'document-identity-unavailable', tab: tid };
+    }
+    if (!this._snapshotFrameIsCurrent(view, frame) ||
+        JSON.stringify(this._snapshotFrameIdentity(frame)) !== JSON.stringify(identity)) {
+      return { error: 'frame-stale', tab: tid };
+    }
+
+    return {
+      tab: tid,
+      value: envelope.value,
+      frameScope: {
+        frame_ref: frameRef || null,
+        identity,
+        document: {
+          url: typeof document.url === 'string' ? document.url : null,
+          timeOrigin: document.timeOrigin,
+        },
+      },
+    };
   }
 
   async snapshot(params = {}) {
     const tid = params.tab !== undefined && params.tab !== null ? params.tab : this.activeTab;
-    const r = await this._collectSnapshot(params.js, tid);
+    const frameRef = params.frame_ref === undefined || params.frame_ref === null
+      ? null : String(params.frame_ref).trim();
+    if (params.frame_ref !== undefined && params.frame_ref !== null && !frameRef) {
+      return { ok: false, error: 'invalid-frame-ref', tab: tid };
+    }
+    const r = await this._collectSnapshot(params.js, tid, frameRef);
     if (r.error) return { ok: false, error: r.error, tab: r.tab };
     const id = 'snap-' + (++this._snapshotSeq);
-    const entry = { tab: tid, js: params.js || null, value: r.value, at: new Date().toISOString() };
+    const entry = {
+      tab: tid,
+      js: params.js || null,
+      value: r.value,
+      frameScope: r.frameScope,
+      at: new Date().toISOString(),
+    };
     this._snapshots.set(id, entry);
     this._evictSnapshots();
     return {
       ok: true,
       snapshot: id,
       tab: tid,
+      frame_ref: frameRef,
       at: entry.at,
       label: params.label || null,
       bytes: safeByteLength(r.value),
-      // Short preview so the caller can confirm it snapshotted what they meant,
-      // without a second round-trip.
       preview: previewOf(r.value),
     };
   }
@@ -1705,8 +1806,39 @@ class PageManager {
     if (tid !== base.tab) {
       return { ok: false, error: 'tab-mismatch', snapshot: id, snapshot_tab: base.tab, requested_tab: tid };
     }
-    const now = await this._collectSnapshot(params.js || base.js, tid);
-    if (now.error) return { ok: false, error: now.error, tab: tid };
+    const baseScope = base.frameScope;
+    if (!baseScope || !baseScope.identity || !baseScope.document) {
+      return { ok: false, error: 'snapshot-frame-scope-missing', snapshot: id };
+    }
+    const explicitFrameRef = params.frame_ref !== undefined && params.frame_ref !== null;
+    const frameRef = explicitFrameRef ? String(params.frame_ref).trim() : baseScope.frame_ref;
+    if (explicitFrameRef && !frameRef) return { ok: false, error: 'invalid-frame-ref', tab: tid };
+
+    const differentRequestedRef = explicitFrameRef && frameRef !== baseScope.frame_ref;
+    const now = await this._collectSnapshot(
+      params.js || base.js,
+      tid,
+      frameRef || null,
+      baseScope,
+      differentRequestedRef ? 'frame-mismatch' : 'frame-stale'
+    );
+    if (now.error) {
+      if (baseScope.frame_ref && /^frame_not_found:/.test(now.error)) {
+        return { ok: false, error: 'frame-stale', snapshot: id, tab: tid };
+      }
+      return { ok: false, error: now.error, tab: tid };
+    }
+
+    const identityKeys = ['frameTreeNodeId', 'processId', 'routingId', 'frameToken'];
+    const sameFrame = identityKeys.every((key) =>
+      baseScope.identity[key] === now.frameScope.identity[key]
+    );
+    if (!sameFrame) {
+      return { ok: false, error: differentRequestedRef ? 'frame-mismatch' : 'frame-stale', snapshot: id, tab: tid };
+    }
+    if (baseScope.document.timeOrigin !== now.frameScope.document.timeOrigin) {
+      return { ok: false, error: 'frame-document-mismatch', snapshot: id, tab: tid };
+    }
 
     const d = diffValues(base.value, now.value);
     const result = {
@@ -1780,7 +1912,7 @@ class PageManager {
     if (!view) return { ok: false, error: 'no-such-tab', tab: tid };
     let raw;
     try {
-      raw = await this.evaluate(buildAppModelSource({ maxItems: opts.max_items }), tid);
+      raw = await this.evaluate(buildAppModelSource({ maxItems: opts.max_items }), tid, { frameRef: opts.frame_ref || undefined });
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e), tab: tid };
     }
@@ -1791,7 +1923,8 @@ class PageManager {
       url: view.webContents.getURL(),
       // 这一步是给调用方判断"要不要相信 read_expr"的：
       // 钩子和实例引用都活在当前文档里，导航之后照抄上一条 read_expr 只会拿到 null。
-      read_expr_scope: 'current document only',
+      read_expr_scope: opts.frame_ref ? 'current frame document only' : 'current document only',
+      ...(opts.frame_ref ? { frame_ref: String(opts.frame_ref) } : {}),
     };
   }
 
@@ -4280,7 +4413,9 @@ class PageManager {
 
       let dispatch;
       try {
-        dispatch = await this._cdpPointerTarget(view, 'click', target, tid, targetExpr);
+        dispatch = params.at
+          ? await this._cdpPointerTarget(view, 'click', target, tid, targetExpr, params.at)
+          : await this._cdpPointerTarget(view, 'click', target, tid, targetExpr);
       } catch (e) {
         // An unexpected exception from the dispatcher cannot prove that no
         // input escaped. Treat it as unknown and never send a second click.
@@ -4443,6 +4578,12 @@ class PageManager {
       }
       // 无 CDP 时 preload 无法真正赋值文件（受安全限制），返回失败让 agent 感知。
       return { success: false, error: 'Upload requires CDP (input file set) — no file input found for target ' + JSON.stringify(String(target || '')) };
+    } else if (action === 'stroke') {
+      try {
+        return await this._cdpStroke(view, target, params, tid);
+      } catch (e) {
+        return { success: false, stroke_outcome: 'partial_or_unknown', error: 'stroke interrupted; verify the canvas before retrying: ' + String((e && e.message) || e).slice(0, 160) };
+      }
     } else if (action === 'drag') {
       try {
         const r = await this._cdpDrag(view, target, params, tid);
@@ -5025,7 +5166,7 @@ class PageManager {
   // 视口外，事件命中 body/空白处——探针证实点击不聚焦却误报成功），再按滚动后的
   // 中心点发 mousemove → mousePressed/mouseReleased（click）或仅 move（hover）。
   // OOPIF 目标：定位在所属 frame 内执行，坐标 + frame 偏移换算到顶层视口。
-  async _cdpPointerTarget(view, action, aiId, tabId, targetExpr = null) {
+  async _cdpPointerTarget(view, action, aiId, tabId, targetExpr = null, explicitPoint = null) {
     const isClick = action === 'click';
     const unavailable = (reason) => isClick
       ? { status: 'unavailable_before_dispatch', reason }
@@ -5063,6 +5204,9 @@ class PageManager {
     if (!isCurrentView()) return unavailable('view identity changed during frame lookup');
 
     const inFrame = !!owning;
+    if (explicitPoint && inFrame) {
+      return unavailable('explicit click.at uses root viewport CSS pixels; child/OOPIF targets require their own frame-coordinate resolver');
+    }
     if (inFrame && isClick) {
       try { this._focusWindow(view); } catch (e) {}
     }
@@ -5076,12 +5220,28 @@ class PageManager {
       'var r=el.getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()';
 
     let center;
-    try {
-      center = inFrame
-        ? await owning.executeJavaScript(centerExpr)
-        : await this.evaluate(centerExpr, tid);
-    } catch (e) {
-      return unavailable('target coordinates unavailable: ' + String((e && e.message) || e));
+    if (explicitPoint) {
+      const x = Number(explicitPoint.x), y = Number(explicitPoint.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return unavailable('click.at requires finite viewport CSS x/y');
+      }
+      center = { x, y };
+      try {
+        const dims = await this.evaluate('({w:window.innerWidth,h:window.innerHeight})', tid);
+        if (!dims || x < 0 || y < 0 || x > dims.w || y > dims.h) {
+          return unavailable('click.at is outside the root viewport CSS bounds');
+        }
+      } catch (e) {
+        return unavailable('click.at viewport bounds unavailable: ' + String((e && e.message) || e));
+      }
+    } else {
+      try {
+        center = inFrame
+          ? await owning.executeJavaScript(centerExpr)
+          : await this.evaluate(centerExpr, tid);
+      } catch (e) {
+        return unavailable('target coordinates unavailable: ' + String((e && e.message) || e));
+      }
     }
     if (!isCurrentView()) return unavailable('view identity changed during target resolution');
     if (!center) {
@@ -5235,6 +5395,305 @@ class PageManager {
       if (steps > 1) await new Promise((r) => setTimeout(r, 30));
     }
     return { success: true, wheeled_via: 'cdp-wheel', at, delta: { x: dx, y: dy }, modifiers: mod, steps };
+  }
+
+  // 连续画笔输入（ui.act {action:'stroke'}）。与 drag 严格分开：这里不做吸附、
+  // 端点抖动、整数取整或重新插值曲线；只校验目标 Canvas，并按原序派发轨迹。
+  async _cdpStroke(view, aiId, params, tabId) {
+    if (!this._canCdp(view)) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'stroke requires an attached CDP debugger' };
+    }
+    const normalized = strokeGeometry.normalizeStrokePoints(params.points);
+    if (!normalized.ok) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: normalized.error };
+    }
+    const dense = strokeGeometry.densifyPolyline(normalized.points, 2);
+    if (!dense.ok) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: dense.error };
+    }
+    const points = dense.points;
+    const totalLength = dense.length;
+    if (!(totalLength > 0)) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'stroke path length must be greater than zero' };
+    }
+    const duration = params.duration_ms === undefined
+      ? Math.min(5000, Math.max(160, Math.round(totalLength * 1.2)))
+      : Number(params.duration_ms);
+    if (!Number.isInteger(duration) || duration < 0 || duration > 10000) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'stroke duration_ms must be an integer from 0 to 10000' };
+    }
+
+    const wc = view.webContents;
+    const dbg = wc && wc.debugger;
+    if (!dbg || !this._canCdp(view)) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'stroke debugger is unavailable' };
+    }
+    const assertCurrent = () => {
+      const current = this._getView(tabId);
+      if (current !== view || view.webContents !== wc || wc.debugger !== dbg || !this._canCdp(view)) {
+        throw new Error('stroke interrupted: tab or debugger identity changed');
+      }
+    };
+
+    let geometry;
+    try {
+      const pointsJson = JSON.stringify(points);
+      const idJson = JSON.stringify(String(aiId));
+      const js = `(function(){
+        var el=${findRefExpr(idJson)};
+        if(!el||el.tagName!=='CANVAS'||!el.isConnected||el.ownerDocument!==document)
+          return {ok:false,error:'stroke target must be a connected top-frame HTMLCanvasElement'};
+        var r=el.getBoundingClientRect(),s=getComputedStyle(el);
+        if(!(r.width>0&&r.height>0)||s.display==='none'||s.visibility==='hidden'||s.pointerEvents==='none'||Number(s.opacity)===0)
+          return {ok:false,error:'stroke target canvas is not visibly hit-testable'};
+        var quad=null,fallbackStyles=null;
+        try {
+          var qs=typeof el.getBoxQuads==='function'?el.getBoxQuads({box:'content'}):null;
+          if(qs&&qs[0]){var q=qs[0];quad=[[q.p1.x,q.p1.y],[q.p2.x,q.p2.y],[q.p3.x,q.p3.y],[q.p4.x,q.p4.y]];}
+        } catch(_){}
+        if(!quad){
+          var styleSnapshot=function(v){return {
+            transform:v.transform||'none',translate:v.translate,rotate:v.rotate,scale:v.scale,
+            perspective:v.perspective,offsetPath:v.offsetPath,zoom:v.zoom,
+            borderLeftWidth:v.borderLeftWidth,borderRightWidth:v.borderRightWidth,
+            borderTopWidth:v.borderTopWidth,borderBottomWidth:v.borderBottomWidth,
+            paddingLeft:v.paddingLeft,paddingRight:v.paddingRight,
+            paddingTop:v.paddingTop,paddingBottom:v.paddingBottom
+          };};
+          var ancestors=[];
+          for(var a=el.parentElement;a;a=a.parentElement){
+            ancestors.push(styleSnapshot(getComputedStyle(a)));
+            if(ancestors.length>128)break;
+          }
+          fallbackStyles={target:styleSnapshot(s),ancestors:ancestors};
+          quad=[[r.left,r.top],[r.right,r.top],[r.right,r.bottom],[r.left,r.bottom]];
+        }
+        var ps=${pointsJson},misses=[];
+        for(var i=0;i<ps.length;i++){
+          var h=document.elementFromPoint(ps[i][0],ps[i][1]);
+          if(h!==el){misses.push(i);if(misses.length>=16)break;}
+        }
+        return {ok:true,rect:{x:r.x,y:r.y,width:r.width,height:r.height},quad:quad,fallbackStyles:fallbackStyles,misses:misses,dpr:Number(window.devicePixelRatio)||1};
+      })()`;
+      geometry = await this.evaluate(js, tabId);
+      if (!geometry || geometry.ok !== true) {
+        return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: (geometry && geometry.error) || 'stroke canvas geometry could not be verified' };
+      }
+      if (geometry.fallbackStyles && !strokeGeometry.canUseRectFallback(geometry.fallbackStyles)) {
+        return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'Canvas transforms prevent an exact rectangle fallback; refusing approximate stroke coordinates' };
+      }
+      if (geometry.misses && geometry.misses.length) {
+        return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: 'stroke path does not hit the requested canvas at every point', hit_misses: geometry.misses };
+      }
+      const quad = geometry.quad;
+      for (let i = 0; i < points.length; i++) {
+        if (!strokeGeometry.pointInQuad(points[i], quad)) {
+          return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: `stroke point ${i} is outside the canvas content quad` };
+        }
+      }
+      assertCurrent();
+    } catch (e) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: String((e && e.message) || e).slice(0, 240) };
+    }
+
+    // CDP mouse input produces precise PointerEvents, but Chromium rounds the
+    // compatibility MouseEvents to integer CSS pixels. Legacy canvas engines
+    // (including Fabric's mouse path) consume those MouseEvents, so bridge the
+    // immediately preceding trusted PointerEvent coordinates into its paired
+    // MouseEvent while this one stroke is in flight.
+    const adapterKey = '__aiBrowserStrokeCoordinateAdapter_v1';
+    const adapterKeyJson = JSON.stringify(adapterKey);
+    const adapterIdJson = JSON.stringify(String(aiId));
+    const adapterInstallJs = `(function(){
+      var el=${findRefExpr(adapterIdJson)};
+      if(!el||el.tagName!=='CANVAS'||!el.isConnected)return {ok:false,error:'stroke coordinate adapter target is unavailable'};
+      if(typeof PointerEvent!=='function')return {ok:false,error:'subpixel stroke requires browser PointerEvent support'};
+      var eventRoot=el.getRootNode();
+      if(!eventRoot||typeof eventRoot.addEventListener!=='function')return {ok:false,error:'stroke canvas has no observable event root'};
+      var key=${adapterKeyJson};
+      if(el[key]||window[key])return {ok:false,error:'another stroke coordinate adapter is already active in this tab'};
+      var pending=null,active=false,pointerEvents=0,mouseEventsSeen=0,mouseEventsPatched=0,patchFailures=0;
+      var fields=['clientX','clientY','pageX','pageY','screenX','screenY','offsetX','offsetY','movementX','movementY','x','y','layerX','layerY'];
+      var paired={pointerdown:'mousedown',pointermove:'mousemove',pointerup:'mouseup'};
+      function onPointer(e){
+        if(e.target!==el)return;
+        if(e.type==='pointerdown')active=true;
+        if(!active)return;
+        var values={};
+        for(var i=0;i<fields.length;i++)values[fields[i]]=e[fields[i]];
+        pending={type:e.type,target:e.target,values:values};
+        pointerEvents++;
+      }
+      function onMouse(e){
+        if(!active||e.target!==el)return;
+        mouseEventsSeen++;
+        if(!pending||pending.target!==e.target||paired[pending.type]!==e.type)return;
+        var complete=true;
+        for(var i=0;i<fields.length;i++){
+          var name=fields[i];
+          try{Object.defineProperty(e,name,{configurable:true,value:pending.values[name]});}
+          catch(_){complete=false;patchFailures++;}
+        }
+        if(complete)mouseEventsPatched++;
+        pending=null;
+        if(e.type==='mouseup')active=false;
+      }
+      var pointerTypes=['pointerdown','pointermove','pointerup'];
+      var mouseTypes=['mousedown','mousemove','mouseup'];
+      for(var i=0;i<pointerTypes.length;i++)eventRoot.addEventListener(pointerTypes[i],onPointer,true);
+      for(var i=0;i<mouseTypes.length;i++)eventRoot.addEventListener(mouseTypes[i],onMouse,true);
+      var adapter={dispose:function(){
+        for(var i=0;i<pointerTypes.length;i++)eventRoot.removeEventListener(pointerTypes[i],onPointer,true);
+        for(var i=0;i<mouseTypes.length;i++)eventRoot.removeEventListener(mouseTypes[i],onMouse,true);
+        pending=null;active=false;
+        return {pointer_events:pointerEvents,mouse_events_seen:mouseEventsSeen,mouse_events_patched:mouseEventsPatched,patch_failures:patchFailures};
+      }};
+      el[key]=adapter;
+      window[key]=adapter;
+      return {ok:el[key]===adapter&&window[key]===adapter};
+    })()`;
+    const adapterDisposeJs = `(function(){
+      var el=${findRefExpr(adapterIdJson)},key=${adapterKeyJson},adapter=window[key]||(el&&el[key]);
+      if(!adapter)return {adapter_missing:true,target_connected:!!(el&&el.isConnected)};
+      var stats=adapter.dispose();
+      try{if(window[key]===adapter)delete window[key];}catch(_){}
+      try{if(el&&el[key]===adapter)delete el[key];}catch(_){}
+      return {found:true,stats:stats};
+    })()`;
+    let adapterInstalled = false;
+    const disposeAdapter = async () => {
+      if (!adapterInstalled) return null;
+      adapterInstalled = false;
+      try {
+        const result = await withDeadline(this.evaluate(adapterDisposeJs, tabId), 1000, 'stroke coordinate adapter cleanup');
+        return result && result.found === true ? result.stats : result;
+      } catch (e) {
+        return { cleanup_error: String((e && e.message) || e).slice(0, 120) };
+      }
+    };
+    try {
+      const installed = await this.evaluate(adapterInstallJs, tabId);
+      if (!installed || installed.ok !== true) {
+        return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: (installed && installed.error) || 'could not install subpixel stroke coordinate adapter' };
+      }
+      adapterInstalled = true;
+    } catch (e) {
+      return { success: false, stroke_outcome: 'unavailable_before_dispatch', error: String((e && e.message) || e).slice(0, 200) };
+    }
+
+    try { this._focusWindow(view); } catch (_) {}
+    let pressAttempted = false;
+    let released = false;
+    let last = points[0];
+    const send = async (type, point, down) => {
+      assertCurrent();
+      const p = { type, x: point[0], y: point[1], pointerType: 'mouse' };
+      if (type === 'mouseMoved') {
+        p.button = down ? 'left' : 'none';
+        p.buttons = down ? 1 : 0;
+      } else {
+        p.button = 'left';
+        p.buttons = down ? 1 : 0;
+        p.clickCount = 1;
+      }
+      await withDeadline(dbg.sendCommand('Input.dispatchMouseEvent', p), 5000, 'stroke input');
+    };
+    const waitUntil = async (due) => {
+      const remaining = due - Date.now();
+      if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+    };
+    let startedAt = 0;
+    try {
+      await send('mouseMoved', points[0], false);
+      pressAttempted = true;
+      await send('mousePressed', points[0], true);
+      startedAt = Date.now();
+      let walked = 0;
+      for (let i = 1; i < points.length; i++) {
+        const previous = points[i - 1];
+        const point = points[i];
+        walked += Math.hypot(point[0] - previous[0], point[1] - previous[1]);
+        if (duration > 0) await waitUntil(startedAt + Math.round(duration * walked / totalLength));
+        await send('mouseMoved', point, true);
+        last = point;
+      }
+      if (duration > 0) await waitUntil(startedAt + duration);
+      await send('mouseReleased', points[points.length - 1], false);
+      released = true;
+      const elapsed = Date.now() - startedAt;
+      const adapterStats = await disposeAdapter();
+      const expectedPointerEvents = points.length + 1;
+      const pointerSequenceComplete = !!adapterStats && adapterStats.pointer_events === expectedPointerEvents;
+      const mouseSequenceComplete = !!adapterStats && (
+        adapterStats.mouse_events_seen === 0
+        || (adapterStats.mouse_events_seen === expectedPointerEvents
+          && adapterStats.mouse_events_patched === expectedPointerEvents
+          && adapterStats.patch_failures === 0)
+      );
+      if (!pointerSequenceComplete || !mouseSequenceComplete) {
+        return {
+          success: false,
+          stroke_outcome: 'partial_or_unknown',
+          error: !pointerSequenceComplete
+            ? 'stroke was dispatched, but the complete precise pointer sequence was not observed; verify the canvas before retrying'
+            : 'legacy mouse coordinates were not fully restored from the precise pointer sequence; verify the canvas before retrying',
+          released,
+          pointer_events_observed: adapterStats && adapterStats.pointer_events,
+          legacy_mouse_events_seen: adapterStats && adapterStats.mouse_events_seen,
+          legacy_mouse_events_patched: adapterStats && adapterStats.mouse_events_patched,
+          coordinate_patch_failures: adapterStats && adapterStats.patch_failures,
+          adapter_debug: adapterStats === null ? 'null' : (adapterStats === undefined ? 'undefined' : adapterStats),
+          ...(adapterStats && adapterStats.cleanup_error ? { adapter_cleanup_error: adapterStats.cleanup_error } : {}),
+        };
+      }
+      return {
+        success: true,
+        stroke_outcome: 'dispatched',
+        stroked_via: 'cdp-stroke',
+        coordinate_space: 'viewport_css_px',
+        coordinate_precision: 'subpixel',
+        input_pointer: 'mouse',
+        input_points: normalized.points.length,
+        dispatched_points: points.length,
+        event_count: points.length + 2,
+        pointer_events_observed: adapterStats.pointer_events,
+        legacy_mouse_events_patched: adapterStats.mouse_events_patched,
+        coordinate_patch_failures: adapterStats.patch_failures,
+        duration_ms: duration,
+        elapsed_ms: elapsed,
+        device_pixel_ratio: geometry.dpr,
+      };
+    } catch (e) {
+      let releaseError = null;
+      if (pressAttempted && !released) {
+        try {
+          if (this._getView(tabId) === view && view.webContents === wc && wc.debugger === dbg && this._canCdp(view)) {
+            await withDeadline(dbg.sendCommand('Input.dispatchMouseEvent', {
+              type: 'mouseReleased', x: last[0], y: last[1], button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse',
+            }), 1000, 'stroke release');
+            released = true;
+          }
+        } catch (releaseFailure) {
+          releaseError = String((releaseFailure && releaseFailure.message) || releaseFailure).slice(0, 120);
+        }
+      }
+      const adapterStats = await disposeAdapter();
+      const uncertain = pressAttempted;
+      return {
+        success: false,
+        stroke_outcome: uncertain ? 'partial_or_unknown' : 'unavailable_before_dispatch',
+        error: uncertain
+          ? `stroke may have partially applied; verify the canvas before retrying: ${String((e && e.message) || e).slice(0, 160)}`
+          : String((e && e.message) || e).slice(0, 200),
+        released,
+        ...(adapterStats ? {
+          pointer_events_observed: adapterStats.pointer_events,
+          legacy_mouse_events_patched: adapterStats.mouse_events_patched,
+        } : {}),
+        ...(adapterStats && adapterStats.cleanup_error ? { adapter_cleanup_error: adapterStats.cleanup_error } : {}),
+        ...(releaseError ? { release_error: releaseError } : {}),
+      };
+    }
   }
 
   // 受信拖拽（ui.act {action:'drag'}）—— 画布/看板/滑块/排序/框选这类交互的
@@ -8525,34 +8984,77 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     };
   }
 
-  // 截图兜底：只在语义层读不懂（WebGL/纯像素）时由调用方显式触发。
-  // 默认关闭语义由调用方控制；这里只提供能力并明确警告它会消耗视觉 token。
+  // Screenshot fallback for ordinary app canvases. This is deliberately limited
+  // to the current top-level document; cross-origin/OOPIF challenge surfaces are
+  // not traversed. Pixels and action coordinates are returned in separate spaces.
   async canvasCapture(tabId, canvasId) {
     const tid = this._canvasTab(tabId);
     const view = this._getView(tid);
     if (!view) return null;
     const dbg = view.webContents && view.webContents.debugger;
     if (!dbg || typeof dbg.isAttached !== 'function' || !dbg.isAttached()) return null;
-    const rect = await this.evaluate(
-      `(function(id){var els=document.querySelectorAll('canvas');` +
-      `for(var i=0;i<els.length;i++){var e=els[i];` +
-      `if(e.__aiCanvasId===id||e.id===id){var r=e.getBoundingClientRect();` +
-      `return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height)};}}` +
-      `return null;})(${JSON.stringify(String(canvasId || ''))})`,
+    const details = await this.evaluate(
+      `(function(id){
+        var els=document.querySelectorAll('canvas');
+        for(var i=0;i<els.length;i++){
+          var e=els[i];
+          if(e.__aiCanvasId===id||e.id===id){
+            var r=e.getBoundingClientRect(), s=getComputedStyle(e), quad=null;
+            try {
+              var qs=typeof e.getBoxQuads==='function' ? e.getBoxQuads({box:'content'}) : null;
+              if(qs&&qs[0]){
+                var q=qs[0];
+                quad={p1:{x:q.p1.x,y:q.p1.y},p2:{x:q.p2.x,y:q.p2.y},
+                      p3:{x:q.p3.x,y:q.p3.y},p4:{x:q.p4.x,y:q.p4.y}};
+              }
+            } catch(_){}
+            return {
+              rect_css:{x:r.x,y:r.y,width:r.width,height:r.height},
+              backing_store:{width:e.width,height:e.height},
+              device_pixel_ratio:Number(window.devicePixelRatio)||1,
+              css_transform:s.transform||'none',
+              content_quad:quad
+            };
+          }
+        }
+        return null;
+      })(${JSON.stringify(String(canvasId || ''))})`,
       tid
     );
-    if (!rect || !rect.width || !rect.height) return null;
+    const rect = details && details.rect_css;
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
     try {
       const res = await dbg.sendCommand('Page.captureScreenshot', {
         format: 'png',
         clip: { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 },
       });
+      const data = (res && res.data) || null;
+      if (!data) return null;
+      const imagePixels = canvasGeometry.readPngDimensions(data);
+      const geometry = canvasGeometry.buildCanvasGeometry({
+        rect_css: details.rect_css,
+        backing_store: details.backing_store,
+        image_pixels: imagePixels,
+        device_pixel_ratio: details.device_pixel_ratio,
+        css_transform: details.css_transform,
+        content_quad: details.content_quad,
+      });
       return {
         mime_type: 'image/png',
-        data_base64: (res && res.data) || null,
+        data_base64: data,
+        // Backward-compatible fields remain explicitly CSS viewport dimensions.
         width: rect.width,
         height: rect.height,
-        warning: 'visual fallback; consumes caller visual tokens',
+        width_css: rect.width,
+        height_css: rect.height,
+        rect_css: details.rect_css,
+        backing_store_px: details.backing_store,
+        image_pixels: imagePixels,
+        device_pixel_ratio: details.device_pixel_ratio,
+        coordinate_spaces: geometry.coordinate_spaces,
+        geometry,
+        frame_scope: 'main_frame_only',
+        warning: 'visual fallback; consumes caller visual tokens. This capture does not inspect child/OOPIF documents.',
       };
     } catch (e) {
       return null;

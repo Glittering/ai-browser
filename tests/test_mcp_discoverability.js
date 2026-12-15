@@ -75,6 +75,21 @@ describe('MCP instructions：服务端必须能自我介绍', () => {
     expect(INSTRUCTIONS).toMatch(/server artifact/i);
   });
 
+  it('D-13: 视觉手势优先走真实 UI 输入，并锁住截图 DPR 与拖动坐标契约', () => {
+    expect(INSTRUCTIONS).toContain('Visual gestures');
+    expect(INSTRUCTIONS).toContain('browse_screenshot');
+    expect(INSTRUCTIONS).toContain('drag.from');
+    expect(INSTRUCTIONS).toContain('drag.points');
+    expect(INSTRUCTIONS).toContain('interactive upper-canvas');
+    expect(INSTRUCTIONS).toContain('device_pixel_ratio');
+    expect(INSTRUCTIONS).toContain('no target needed');
+    expect(INSTRUCTIONS).not.toMatch(/Ask the user to handle .*captcha/i);
+    const act = MCP_TOOLS.find((t) => t.name === 'browse_act');
+    const shot = MCP_TOOLS.find((t) => t.name === 'browse_screenshot');
+    expect(act.inputSchema.properties.drag.properties.from.description).toMatch(/CSS viewport/i);
+    expect(shot.description).toContain('device_pixel_ratio');
+  });
+
   it('D-11: 必须挡住"改值抄近路"（agent 会拿 evaluate 直接改 DOM）', () => {
     // 2026-11-29 现场：agent 手里同时挂着电脑操作类 MCP，全程用 set_value / el.value=
     // 改输入框，一次 browse_* 都没调 —— 页面显示变了，POST 出去的还是旧值。

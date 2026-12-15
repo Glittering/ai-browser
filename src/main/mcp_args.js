@@ -45,6 +45,8 @@ export function actParams(args = {}) {
     keep_tab: pick(click.keep_tab, args.keep_tab),
     // 点完等新标签记录出现的时间（默认 150ms，0 = 不等）。见 page_manager._awaitOpenedTab。
     opened_tab_wait_ms: pick(click.opened_tab_wait_ms, args.opened_tab_wait_ms),
+    // click.at 是 viewport CSS 坐标，但必须仍提供 target 作为 hit-test 参照。
+    at: action === 'click' ? pick(click.at, args.at) : undefined,
     key: pick(press.key, args.key),
     keys: pick(press.keys, args.keys),
   };
@@ -52,7 +54,10 @@ export function actParams(args = {}) {
   // drag 与 wheel 在 page_manager 里共用 dx/dy 两个字段，由 action 决定语义。
   // 所以这里**必须按 action 二选一**，绝不能两个分支都无条件写 —— 那正是
   // 上面说的覆盖事故的来源。
-  if (action === 'drag') {
+  if (action === 'stroke') {
+    params.points = pick(drag.points, args.points);
+    params.duration_ms = pick(drag.duration_ms, args.duration_ms);
+  } else if (action === 'drag') {
     params.to_target = pick(drag.target_to, args.to_target);
     params.dx = pick(drag.dx, args.dx);
     params.dy = pick(drag.dy, args.dy);
@@ -62,6 +67,7 @@ export function actParams(args = {}) {
     params.to_anchor = pick(drag.to && drag.to.anchor, pick(drag.to_anchor, args.to_anchor));
     params.hold = pick(drag.hold, args.hold);
     params.button = pick(drag.button, args.button);
+    params.duration_ms = pick(drag.duration_ms, args.duration_ms);
 
     // 起点：显式坐标（可无 target，用于在空白画布上起拖）
     const from = drag.from;

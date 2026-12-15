@@ -6557,3 +6557,265 @@ describe('click dispatch — revalidate target after pointer hover', () => {
     expect(result.reason).toMatch(/after pointer move|after hover|after mouse move/i);
   });
 });
+
+
+describe('snapshot / diff frame scope', () => {
+  function snapshotFrame({
+    frameTreeNodeId,
+    processId = 7,
+    routingId = frameTreeNodeId + 1000,
+    frameToken = 'frame-token-' + frameTreeNodeId,
+    url = 'https://frame.example/editor',
+    timeOrigin = 1000,
+    values = [],
+  }) {
+    const queue = values.slice();
+    return {
+      frameTreeNodeId,
+      processId,
+      routingId,
+      frameToken,
+      url,
+      detached: false,
+      executeJavaScript: vi.fn(async () => ({
+        __aiSnapshotEnvelope: 1,
+        document: { url, timeOrigin },
+        value: queue.length ? queue.shift() : {},
+      })),
+    };
+  }
+
+  function attachFrames(tid, mainFrame, children = []) {
+    mainFrame.framesInSubtree = [mainFrame, ...children];
+    pm.tabs.get(tid).webContents.mainFrame = mainFrame;
+  }
+
+  it('PM-SNAP-01: snapshot(frame_ref) evaluates and records the exact child frame/document', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 1, url: 'https://top.example/', values: [{ top: 1 }] });
+    const child = snapshotFrame({ frameTreeNodeId: 2, url: 'https://frame.example/editor', timeOrigin: 2000, values: [{ child: 1 }] });
+    attachFrames(tid, top, [child]);
+
+    const result = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.state' });
+
+    expect(result.ok).toBe(true);
+    expect(child.executeJavaScript).toHaveBeenCalledOnce();
+    expect(top.executeJavaScript).not.toHaveBeenCalled();
+    const baseline = pm._snapshots.get(result.snapshot);
+    expect(baseline.frameScope).toMatchObject({
+      frame_ref: 'frame-1',
+      identity: { frameTreeNodeId: 2, processId: 7, routingId: 1002, frameToken: 'frame-token-2' },
+      document: { url: 'https://frame.example/editor', timeOrigin: 2000 },
+    });
+  });
+
+  it('PM-SNAP-02: diff without frame_ref reuses the stored child frame and detects its changes', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 10, url: 'https://top.example/', values: [{ top: 1 }, { top: 2 }] });
+    const child = snapshotFrame({
+      frameTreeNodeId: 11,
+      url: 'https://frame.example/editor',
+      timeOrigin: 3000,
+      values: [{ nodeCount: 1 }, { nodeCount: 2 }],
+    });
+    attachFrames(tid, top, [child]);
+
+    const baseline = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: true, changed: true, verdict: 'changed' });
+    expect(child.executeJavaScript).toHaveBeenCalledTimes(2);
+    expect(top.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('PM-SNAP-03: top-frame-only changes do not appear in a child-frame diff', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 20, url: 'https://top.example/', values: [{ value: 1 }, { value: 999 }] });
+    const child = snapshotFrame({
+      frameTreeNodeId: 21, url: 'https://frame.example/editor', timeOrigin: 4000,
+      values: [{ value: 'same' }, { value: 'same' }],
+    });
+    attachFrames(tid, top, [child]);
+
+    const baseline = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: true, changed: false, verdict: 'unchanged' });
+    expect(child.executeJavaScript).toHaveBeenCalledTimes(2);
+    expect(top.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('PM-SNAP-04: reordered frame-N resolving to another frame fails as stale before evaluation', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const first = snapshotFrame({ frameTreeNodeId: 31, url: 'https://one.example/', values: [{ value: 1 }] });
+    const second = snapshotFrame({ frameTreeNodeId: 32, url: 'https://two.example/', values: [{ value: 2 }] });
+    const top = snapshotFrame({ frameTreeNodeId: 30, url: 'https://top.example/' });
+    attachFrames(tid, top, [first, second]);
+
+    const baseline = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+    attachFrames(tid, top, [second, first]);
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: false, error: 'frame-stale' });
+    expect(second.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('PM-SNAP-05: navigation in the same frame identity invalidates the document baseline', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 40, url: 'https://top.example/' });
+    const child = snapshotFrame({
+      frameTreeNodeId: 41, url: 'https://frame.example/editor', timeOrigin: 5000,
+      values: [{ value: 1 }, { value: 2 }],
+    });
+    attachFrames(tid, top, [child]);
+
+    const baseline = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+    child.executeJavaScript.mockImplementationOnce(async () => ({
+      __aiSnapshotEnvelope: 1,
+      document: { url: 'https://frame.example/editor', timeOrigin: 6000 },
+      value: { value: 2 },
+    }));
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: false, error: 'frame-document-mismatch' });
+  });
+
+  it('PM-SNAP-06: requesting a different frame for an existing baseline fails closed', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 50, url: 'https://top.example/' });
+    const a = snapshotFrame({ frameTreeNodeId: 51, url: 'https://a.example/', values: [{ value: 1 }] });
+    const b = snapshotFrame({ frameTreeNodeId: 52, url: 'https://b.example/', values: [{ value: 2 }] });
+    attachFrames(tid, top, [a, b]);
+
+    const baseline = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot, frame_ref: 'frame-2' });
+
+    expect(diff).toMatchObject({ ok: false, error: 'frame-mismatch' });
+    expect(a.executeJavaScript).toHaveBeenCalledOnce();
+    expect(b.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('PM-SNAP-07: unresolved explicit child frame never falls back to top frame', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({ frameTreeNodeId: 60, url: 'https://top.example/', values: [{ value: 1 }] });
+    attachFrames(tid, top, []);
+
+    const result = await pm.snapshot({ tab: tid, frame_ref: 'frame-1', js: 'window.model' });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/frame_not_found|frame-stale/);
+    expect(top.executeJavaScript).not.toHaveBeenCalled();
+  });
+
+  it('PM-SNAP-08: top-frame snapshots keep the default route and diff the same document', async () => {
+    const tid = pm.newTab('https://top.example/');
+    const top = snapshotFrame({
+      frameTreeNodeId: 70, url: 'https://top.example/', timeOrigin: 7000,
+      values: [{ value: 1 }, { value: 2 }],
+    });
+    attachFrames(tid, top, []);
+
+    const baseline = await pm.snapshot({ tab: tid, js: 'window.model' });
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: true, changed: true, verdict: 'changed' });
+    expect(top.executeJavaScript).toHaveBeenCalledTimes(2);
+    expect(pm._snapshots.get(baseline.snapshot).frameScope.frame_ref).toBeNull();
+  });
+});
+
+
+describe('snapshot / diff frame scope: state lifecycle and incomplete identity', () => {
+  function frame({ frameTreeNodeId, processId = 9, routingId = frameTreeNodeId + 2000, frameToken = 'life-' + frameTreeNodeId, url = 'https://state.example/', timeOrigin = 9000, values = [] }) {
+    const queue = values.slice();
+    return {
+      frameTreeNodeId, processId, routingId, frameToken, url, detached: false,
+      executeJavaScript: vi.fn(async () => ({
+        __aiSnapshotEnvelope: 1,
+        document: { url, timeOrigin },
+        value: queue.length ? queue.shift() : {},
+      })),
+    };
+  }
+  function install(tid, top) {
+    top.framesInSubtree = [top];
+    pm.tabs.get(tid).webContents.mainFrame = top;
+  }
+
+  it('PM-SNAP-09: rearm advances the same-frame baseline and forget removes it', async () => {
+    const tid = pm.newTab('https://state.example/');
+    const top = frame({ frameTreeNodeId: 80, values: [{ count: 1 }, { count: 2 }, { count: 2 }] });
+    install(tid, top);
+
+    const baseline = await pm.snapshot({ tab: tid, js: 'window.model' });
+    const rearmed = await pm.diff({ tab: tid, snapshot: baseline.snapshot, rearm: true });
+    const forgotten = await pm.diff({ tab: tid, snapshot: baseline.snapshot, forget: true });
+
+    expect(rearmed).toMatchObject({ ok: true, changed: true, rearmed: true });
+    expect(forgotten).toMatchObject({ ok: true, changed: false, forgotten: true });
+    expect(pm._snapshots.has(baseline.snapshot)).toBe(false);
+    expect(top.executeJavaScript).toHaveBeenCalledTimes(3);
+  });
+
+  it('PM-SNAP-10: top frame document navigation invalidates its snapshot baseline', async () => {
+    const tid = pm.newTab('https://state.example/');
+    const top = frame({ frameTreeNodeId: 90, url: 'https://state.example/', timeOrigin: 9100, values: [{ count: 1 }] });
+    install(tid, top);
+    const baseline = await pm.snapshot({ tab: tid, js: 'window.model' });
+    top.executeJavaScript.mockImplementationOnce(async () => ({
+      __aiSnapshotEnvelope: 1,
+      document: { url: 'https://state.example/', timeOrigin: 9200 },
+      value: { count: 2 },
+    }));
+
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+    expect(diff).toMatchObject({ ok: false, error: 'frame-document-mismatch' });
+  });
+
+  it('PM-SNAP-11: missing document identity metadata fails closed', async () => {
+    const tid = pm.newTab('https://state.example/');
+    const top = frame({ frameTreeNodeId: 100 });
+    top.executeJavaScript.mockResolvedValueOnce({
+      __aiSnapshotEnvelope: 1,
+      document: { url: 'https://state.example/' },
+      value: { count: 1 },
+    });
+    install(tid, top);
+
+    const result = await pm.snapshot({ tab: tid, js: 'window.model' });
+    expect(result).toMatchObject({ ok: false, error: 'document-identity-unavailable' });
+    expect(pm._snapshots.size).toBe(0);
+  });
+});
+
+
+describe('snapshot / diff frame scope: same-document URL updates', () => {
+  it('PM-SNAP-12: History API URL changes do not invalidate the same document baseline', async () => {
+    const tid = pm.newTab('https://state.example/');
+    const top = {
+      frameTreeNodeId: 110,
+      processId: 11,
+      routingId: 2110,
+      frameToken: 'spa-frame',
+      detached: false,
+      executeJavaScript: vi.fn()
+        .mockResolvedValueOnce({
+          __aiSnapshotEnvelope: 1,
+          document: { url: 'https://state.example/one', timeOrigin: 9300 },
+          value: { route: 'one' },
+        })
+        .mockResolvedValueOnce({
+          __aiSnapshotEnvelope: 1,
+          document: { url: 'https://state.example/two', timeOrigin: 9300 },
+          value: { route: 'two' },
+        }),
+    };
+    top.framesInSubtree = [top];
+    pm.tabs.get(tid).webContents.mainFrame = top;
+
+    const baseline = await pm.snapshot({ tab: tid, js: 'window.model' });
+    const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
+
+    expect(diff).toMatchObject({ ok: true, changed: true, verdict: 'changed' });
+  });
+});
