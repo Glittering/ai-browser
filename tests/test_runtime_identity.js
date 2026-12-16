@@ -70,7 +70,7 @@ describe('runtime identity fields', () => {
     const a = runtimeIdentity.getRuntimeIdentity({ userDataDir: '/tmp/ai-browser-data-a', pid: 7, startedAt: 11 });
     const b = runtimeIdentity.getRuntimeIdentity({ userDataDir: '/tmp/ai-browser-data-a', pid: 8, startedAt: 12 });
     const c = runtimeIdentity.getRuntimeIdentity({ userDataDir: '/tmp/ai-browser-data-b', pid: 8, startedAt: 12 });
-    expect(a.version).toBe('3.0.0');
+    expect(a.version).toBe(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
     expect(a.build_id).toMatch(/^[a-f0-9]{64}$/);
     expect(a.build_id).toBe(b.build_id);
     expect(a.app_root_id).toBe(b.app_root_id);
