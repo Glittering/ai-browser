@@ -27,6 +27,8 @@ export class MediaInline {
     this.session = opts.session || null;
     this._resolveTab = opts.resolveTab || (() => undefined);
     this._onMedia = opts.onMedia || (() => {});
+    this._onSubframeAttachment = opts.onSubframeAttachment || (() => {});
+    this.enabled = opts.enabled !== false;
     // tabId -> { url, mime, kind, at }：最近一次"被救回来"的主框架文档。
     // 工具条只在**当前页就是它**时才显示下载按钮，所以这里存最近一次即可。
     this._byTab = new Map();
@@ -45,11 +47,21 @@ export class MediaInline {
     this._installed = true;
     try {
       s.webRequest.onHeadersReceived(
-        { urls: ['*://*/*'], resourceType: ['mainFrame'] },
+        { urls: ['*://*/*'], resourceType: ['mainFrame', 'subFrame'] },
         (details, callback) => {
+          if (details && details.resourceType === 'subFrame') {
+            // Keep this in the existing response-header listener: Electron only
+            // allows one onHeadersReceived callback per Session. DownloadMonitor
+            // falls back through the owning WebContents if Chromium blocks an
+            // iframe attachment after asynchronous page work.
+            try { this._onSubframeAttachment(details); } catch (_) {}
+            callback({});
+            return;
+          }
+
           let out = null;
           try {
-            out = this._maybeInline(details);
+            if (this.enabled) out = this._maybeInline(details);
           } catch (_) {
             out = null;              // 判据出错就放行，绝不吞响应
           }

@@ -7,7 +7,7 @@
 //   Content-Disposition: attachment;filename=<uuid>.png
 // 站点用新标签打开它，于是 Electron 把它当下载处理 —— **导航永远不会提交**，
 // 那个标签就停在 loading.html「正在打开…」上，把 URL 明晃晃地摆着；
-// 文件本身倒是落盘了，但落在 ~/.ai-browser/downloads/<tab>/ 里，界面上没有任何回执。
+// 文件本身倒是落盘了，但旧版会保存在用户难以识别的 tab ID 子目录里，界面上没有任何回执。
 //
 // 唯一的"别扭"源头是：**能看的东西被当成文件丢进了黑洞**。所以这里给出
 // 一个纯函数判据 —— 主框架响应只要（a）浏览器能直接渲染，（b）服务端挂了
@@ -136,7 +136,7 @@ function placeholderTarget(url) {
 
 /** 这个 URL 是不是我们自己的界面页（download/loading/error_page）。 */
 function isChromePageUrl(url) {
-  return /^file:\/\/.*\/renderer\/(download|loading|error_page|error_banner|tab_bar)\.html/.test(String(url || ''));
+  return /^file:\/\/.*\/renderer\/(download|downloads_manager|loading|error_page|error_banner|tab_bar)\.html/.test(String(url || ''));
 }
 
 module.exports = {

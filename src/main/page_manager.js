@@ -348,6 +348,9 @@ class PageManager {
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
+    // 浏览器壳只通过这两个窄回调订阅可见交互；PageManager 不依赖标签栏视图。
+    this.onPageFocus = null;
+    this.onTabCreated = null;
     // 挡在"后台标签页"和"活动标签页"之间的不透明背板（index.js 注入）。
     // 为什么必须有：所有标签页视图都挂在同一块 bounds 上、靠 z 序决定谁可见。
     // 导航刚开始时活动视图可能一帧都不给，合成器就拿**它下面那张视图**的像素
@@ -510,8 +513,18 @@ class PageManager {
     this._canvasBindings = new Map(); // bindingName -> tabId（hook 回传时据此归 tab）
     // 下载：此前 src/ 里没有任何 will-download 处理器，Electron 默认**取消**下载 ——
     // agent 点"导出 CSV"拿到 success，然后什么都没有，连错误都没有。
+    let systemDownloadsDir = null;
+    try { systemDownloadsDir = app.getPath('downloads'); } catch {}
+    this.onDownloadChange = null;
     this.downloadMonitor = new DownloadMonitor(null, {
+      defaultDir: systemDownloadsDir || path.join(config.userDataDir, 'downloads'),
+      // PageManager 单测用 fake app 和隔离文件系统；真实下载历史只在正式应用进程落盘。
+      persist: process.env.NODE_ENV !== 'test',
+      resolveWebContents: (wcId) => {
+        try { return webContents.fromId(wcId); } catch (_) { return null; }
+      },
       broadcast: (type, data) => this._broadcast(type, data),
+      onChange: (change) => this._onDownloadChanged(change),
       // 下载一开始就要接手"为它而开的那个标签页"，等 done 再处理的话，
       // 用户会先盯着「正在打开…」看几秒（大文件是几分钟）—— 那正是要消灭的症状。
       onStart: (rec, tabId) => this._onDownloadStarted(rec, tabId),
@@ -520,10 +533,12 @@ class PageManager {
     // 可渲染的主框架文档（图片/音视频/PDF）即使服务端挂了 attachment，也按内容
     // 类型显示，而不是丢进下载目录 —— 判据与理由见 shared/media_doc.cjs。
     this.mediaInline = new MediaInline({
+      enabled: process.env.AI_BROWSER_MEDIA_INLINE !== '0',
       resolveTab: (wcId) => {
         try { return this._tabIdOfWebContents(webContents.fromId(wcId)); } catch (_) { return undefined; }
       },
       onMedia: (rec) => this._broadcast('media_doc', rec),
+      onSubframeAttachment: (details) => this.downloadMonitor.handleSubframeAttachment(details),
     });
     this._setupPermissions();
     this._setupIPC();
@@ -628,9 +643,10 @@ class PageManager {
     // 兼容：第一个装钩子的 session 仍是 this._session（旧代码/旧测试读它）
     if (!this._session) this._session = session;
     this.downloadMonitor.attach(session);
-    // AI_BROWSER_MEDIA_INLINE=0 关掉它 → 回到"图片也被当文件下载"的旧行为，
-    // 用于二分"某站点的显示问题是不是这条钩子造成的"。
-    if (process.env.AI_BROWSER_MEDIA_INLINE !== '0') this.mediaInline.install(session);
+    // onHeadersReceived 每个 Session 只能有一个处理器：MediaInline 同时负责
+    // 主框架的可显示 attachment 改写，以及子 frame attachment 的通用下载接管。
+    // AI_BROWSER_MEDIA_INLINE=0 只关闭前者，不关闭普通下载能力。
+    this.mediaInline.install(session);
     this._installPermissionHandler(session);
     this._installClientHintBridge(session);
   }
@@ -1989,6 +2005,37 @@ class PageManager {
     };
   }
 
+  /** 用户打开统一下载管理页；它是一个普通内部标签页，不依赖任何站点。 */
+  openDownloadsManager() {
+    for (const [tabId, view] of this.tabs) {
+      if (!isAlive(view)) continue;
+      try {
+        if ((view.webContents.getURL() || '').includes('/renderer/downloads_manager.html')) {
+          this.setActive(tabId);
+          return tabId;
+        }
+      } catch {}
+    }
+    const pagePath = path.join(__dirname, '../renderer/downloads_manager.html');
+    const target = placeholder.fileUrlWithQuery(pagePath, {});
+    return target ? this.newTab(target) : null;
+  }
+
+  /** 下载发生变化时只推给内部下载页，不轮询、不向站点暴露浏览器接口。 */
+  _onDownloadChanged(change) {
+    for (const view of this.tabs.values()) {
+      if (!isAlive(view)) continue;
+      try {
+        if ((view.webContents.getURL() || '').includes('/renderer/downloads_manager.html')) {
+          view.webContents.send('dl:updated', change);
+        }
+      } catch {}
+    }
+    try {
+      if (typeof this.onDownloadChange === 'function') this.onDownloadChange(change);
+    } catch {}
+  }
+
   /**
    * 下载开始了 —— 如果"这个 tab 就是为它而开的"，当场把它换成结果页。
    *
@@ -2022,7 +2069,7 @@ class PageManager {
     } catch (_) { /* 同上 */ }
   }
 
-  /** 把一个 tab 换成"下载结果"页（文件名/大小/缩略图/打开/在 Finder 中显示）。 */
+  /** 把一个 tab 换成"下载结果"页（文件名/大小/缩略图/打开/在文件夹中显示）。 */
   showDownloadResult(tabId, rec) {
     const view = this.tabs.get(tabId);
     if (!isAlive(view)) return false;
@@ -3286,6 +3333,7 @@ class PageManager {
         // 派生页跟打开它的那一页走：可见页里弹出来的照浏览器惯例弹到人眼前，
         // 后台页里弹出来的留在后台（agent 流程里登录/预览弹窗极多）。
         show: shouldShowChildTab({ openerIsVisible: openerVisible }),
+        insertAfterTabId: intent.openerTabId,
         group: intent.group,
         ...(intent.popupRect ? { popupRect: intent.popupRect } : {}),
       });
@@ -6857,10 +6905,31 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
   // === Tab lifecycle ===
 
   /**
+   * 把刚创建的子标签移动到来源标签之后。Map 顺序就是标签栏顺序，
+   * 因此在这里统一调整，不能让每个开页入口各自维护一套排序。
+   */
+  _insertTabAfter(tabId, openerTabId) {
+    if (tabId === openerTabId || !this.tabs.has(tabId) || !this.tabs.has(openerTabId)) return false;
+
+    const entries = [...this.tabs.entries()];
+    const tabEntry = entries.find(([id]) => id === tabId);
+    const remaining = entries.filter(([id]) => id !== tabId);
+    const openerIndex = remaining.findIndex(([id]) => id === openerTabId);
+    if (!tabEntry || openerIndex < 0) return false;
+
+    remaining.splice(openerIndex + 1, 0, tabEntry);
+    this.tabs.clear();
+    for (const [id, view] of remaining) this.tabs.set(id, view);
+    return true;
+  }
+
+  /**
    * 新建标签页。
    *
    * @param {string|null} url
-   * @param {{show?: boolean}} [opts] show=false 时**不把人眼前的页面顶掉**：
+   * @param {{show?: boolean, insertAfterTabId?: number}} [opts]
+   *   insertAfterTabId 用于 target=_blank/window.open/右键开链接：把新页放到来源页后面。
+   *   show=false 时**不把人眼前的页面顶掉**：
    *   视图保持不挂进窗口，但几何照算、脚本照跑、截图照出（后台标签页的完整能力
    *   有 `npm run background` 钉住）。默认 true 是给"人自己点的"和内部调用用的，
    *   agent 侧由 ws_server 显式传 false（见 shared/tab_route.cjs 的说明）。
@@ -6921,6 +6990,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     });
     this.tabs.set(tabId, view);
     this._observationStates.set(tabId, pageObservation.createState({ tabId, webContents: view.webContents, initialDocumentEpoch: opts.navDone === true ? 1 : 0 }));
+    if (Number.isInteger(opts.insertAfterTabId)) {
+      this._insertTabAfter(tabId, opts.insertAfterTabId);
+    }
     // ⚠️ 表面必须不透明 —— "谁可见"不能只靠 z 序（2026-11-02 根因修复）。
     //
     // 所有标签页的视图都常驻窗口、叠在**同一块 bounds** 上（为什么不"不显示就不挂"
@@ -6981,6 +7053,13 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     view.webContents.on('will-prevent-unload', (e) => {
       const policy = this.dialogPolicy || dialogPolicy.policyFromEnv();
       if (dialogPolicy.allowUnload({ policy })) e.preventDefault();
+    });
+
+    // 页面与地址栏处于不同的 WebContentsView：点击页面不会让地址栏 renderer
+    // 收到 DOM blur。以 Chromium 的 WebContents focus 事件作为唯一焦点交接信号。
+    view.webContents.on('focus', () => {
+      if (this.activeTab !== tabId || typeof this.onPageFocus !== 'function') return;
+      try { this.onPageFocus(tabId); } catch (_) { /* chrome UI 通知不能影响页面 */ }
     });
 
     // 主框架换了一份文档 = 页面上那份草稿已经不存在了（提交走了，或者人重新加载）。
@@ -7328,6 +7407,9 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // 对话框盯梢要"渲染器就绪"那一刻才补得上（attach 时往往还太早）—— 钩子挂在
     // dom-ready / did-navigate 上，见 _attachDialogWatchHook。
     this._attachDialogWatchHook(tabId, view);
+    if (typeof this.onTabCreated === 'function') {
+      try { this.onTabCreated(tabId); } catch (_) { /* UI 刷新失败不能回滚标签页创建 */ }
+    }
     return tabId;
   }
 
@@ -8329,8 +8411,8 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     for (const [sid, s] of this._snapshots) {
       if (s.tab === tabId) this._snapshots.delete(sid);
     }
-    // 同理，下载记录只对"这个 tab 还在"有意义。注意**只清记录，不删文件** ——
-    // 文件是用户要的东西，删文件是另一个决定，不能藏在关 tab 里。
+    // 下载历史属于浏览器，不属于标签页。关闭标签只解除来源 tab 的关联，
+    // 不删除记录，更不删除用户已经下载的文件。
     this.downloadMonitor.clearTab(tabId);
     // tabId 会被复用，媒体文档记录跟着一起清 —— 否则新 tab 一打开就带着
     // 上一个 tab 的「下载」按钮状态（地址对不上时 recordOf 会兜住，但别依赖兜底）。
@@ -10566,7 +10648,7 @@ return {ok:true,name:file.name,size:file.size,via:via,host_sel:hostSel,clicked:c
     // Same reasoning as closeTab: baselines belong to tabs that are about to
     // stop existing.
     this._snapshots.clear();
-    this.downloadMonitor.clearAll();
+    this.downloadMonitor.close();
     if (this.mediaInline) this.mediaInline.clearAll();
     for (const [id, view] of this.tabs) {
       if (view.webContents && !view.webContents.isDestroyed()) {

@@ -100,6 +100,73 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
   let h;
   beforeEach(() => { h = makeHarness(mkTabs(5)); });
 
+  it('TB-22: 地址栏聚焦/全选不冻结真实导航地址，只有实际输入才保护草稿', () => {
+    const { doc, handlers } = h;
+    const addr = doc.getElementById('addr');
+    const state = (url) => ({ tab: 1, url, canBack: true, canForward: false, loading: false, status: '' });
+
+    handlers['nav:state']({}, state('https://www.baidu.com/'));
+    addr.focus();
+    expect(addr.selectionStart).toBe(0);
+    expect(addr.selectionEnd).toBe(addr.value.length);
+
+    // 仅仅聚焦并全选，不代表用户已开始编辑。网站导航后必须立即显示目标地址。
+    handlers['nav:state']({}, state('https://jxeduyun.shaanxi.gov.cn/'));
+    expect(addr.value).toBe('https://jxeduyun.shaanxi.gov.cn/');
+
+    // 用户真正输入后，导航状态推送不能打断这份编辑草稿。
+    addr.value = 'https://typed-by-user.example/';
+    addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    handlers['nav:state']({}, state('https://redirected.example/'));
+    expect(addr.value).toBe('https://typed-by-user.example/');
+  });
+
+  it('TB-23: 页面获得焦点时取消地址栏选中并恢复当前地址；Escape 取消编辑', () => {
+    const { doc, handlers } = h;
+    const addr = doc.getElementById('addr');
+    const state = (url) => ({ tab: 1, url, canBack: false, canForward: false, loading: false, status: '' });
+
+    handlers['nav:state']({}, state('https://www.baidu.com/'));
+    addr.focus();
+    addr.value = 'https://unfinished-edit.example/';
+    addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    handlers['nav:state']({}, state('https://destination.example/'));
+
+    // 页面 WebContents 在另一个视图里；由主进程转发其 focus 事件。
+    handlers['nav:page-focused']({}, 1);
+    expect(doc.activeElement).not.toBe(addr);
+    expect(addr.value).toBe('https://destination.example/');
+
+    addr.focus();
+    addr.value = 'https://another-unfinished-edit.example/';
+    addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    addr.dispatchEvent(new h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(doc.activeElement).not.toBe(addr);
+    expect(addr.value).toBe('https://destination.example/');
+  });
+
+  it('TB-24: 切换标签或点标签栏都会退出地址编辑并跟随新活动页', () => {
+    const { doc, handlers } = h;
+    const addr = doc.getElementById('addr');
+    const state = (tab, url) => ({ tab, url, canBack: false, canForward: false, loading: false, status: '' });
+
+    handlers['nav:state']({}, state(1, 'https://first.example/'));
+    addr.focus();
+    addr.value = 'https://draft.example/';
+    addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+
+    handlers['nav:state']({}, state(2, 'https://second.example/'));
+    expect(doc.activeElement).not.toBe(addr);
+    expect(addr.value).toBe('https://second.example/');
+
+    addr.focus();
+    addr.value = 'https://another-draft.example/';
+    addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    doc.getElementById('tabs').dispatchEvent(new h.window.MouseEvent('mousedown', { bubbles: true }));
+    expect(doc.activeElement).not.toBe(addr);
+    expect(addr.value).toBe('https://second.example/');
+  });
+
   it('TB-1: 结构不变时复用 DOM 节点，只改文字（不重建）', async () => {
     const { window, doc, state } = h;
     await window.renderTabs();
@@ -324,6 +391,46 @@ describe('组 pill 上的「＋」与"当前组"高亮（2026-12-05）', () => {
     expect(agBox.classList.contains('is-active')).toBe(true);
     expect(agBox.querySelector('.tab.in-group').dataset.id).toBe('4');
     expect(doc.querySelector('.group-box[data-group="private:1"] .tab')).toBeNull();
+  });
+
+  it('TB-26: 下载记录入口始终可用，点击打开下载管理页', () => {
+    const { doc, sent } = h;
+    const button = doc.getElementById('downloads');
+    expect(button).toBeTruthy();
+    expect(button.style.display).not.toBe('none');
+    button.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['nav:downloads', undefined]);
+  });
+
+  it('TB-25: 组名改动后立即更新 pill 文本与提示，但保留原 DOM 节点', async () => {
+    const { window, doc, state } = h;
+    await window.renderTabs();
+
+    const box = doc.querySelector('.group-box[data-group="agent:a"]');
+    const pill = box.querySelector('.group-pill');
+    const label = pill.querySelector('.g-label');
+    const badge = pill.querySelector('.g-badge');
+    const add = pill.querySelector('.g-add');
+
+    expect(label.textContent).toBe('Claude');
+    expect(pill.title).toContain('标签组：Claude');
+    expect(badge.title).toBe('Claude · 1 页（点一下关闭整组）');
+    expect(add.title).toBe('在「Claude」里新建一页');
+
+    // 模拟主进程 renameGroup 后 tab:list 返回的新 group_label。
+    state.tabs = state.tabs.map((tab) => tab.group === 'agent:a'
+      ? { ...tab, group_label: '研发工作区' }
+      : tab);
+    await window.renderTabs();
+
+    // 元数据更新必须走增量路径，不能换 pill/box（否则可能触发 mouseout）。
+    expect(doc.querySelector('.group-box[data-group="agent:a"]')).toBe(box);
+    expect(box.querySelector('.group-pill')).toBe(pill);
+    expect(pill.querySelector('.g-label')).toBe(label);
+    expect(label.textContent).toBe('研发工作区');
+    expect(pill.title).toContain('标签组：研发工作区');
+    expect(badge.title).toBe('研发工作区 · 1 页（点一下关闭整组）');
+    expect(add.title).toBe('在「研发工作区」里新建一页');
   });
 
   it('TB-22: 右上角「+」的提示固定是"新建标签页"（不再说"在无痕组里新建一页"）', async () => {
@@ -558,5 +665,33 @@ describe('离开标签条要收起（2026-12-01）', () => {
     sent.length = 0;
     doc.getElementById('tabs').dispatchEvent(new window.MouseEvent('mouseleave', { bubbles: false }));
     expect(sent).toContainEqual(['group:panel-hide', undefined]);
+  });
+});
+
+
+describe('组容器内部移动鼠标不应触发收起', () => {
+  it('TB-18: 从 pill 移到同组当前页仍属于组内，不发送 group:panel-hide', async () => {
+    const tabs = [
+      { id: 1, title: 'agent page', url: 'https://example.com/a', active: true,
+        group: 'agent:a', group_label: 'Claude', group_color: '#7c6cf0' },
+      { id: 2, title: 'agent page 2', url: 'https://example.com/b', active: false,
+        group: 'agent:a', group_label: 'Claude', group_color: '#7c6cf0' },
+      { id: 3, title: 'human page', url: 'https://example.com/h', active: false, group: 'human' },
+    ];
+    const h = makeHarness(tabs);
+    const { doc, sent, window } = h;
+    await window.renderTabs();
+
+    const box = doc.querySelector('.group-box[data-group="agent:a"]');
+    const pill = box.querySelector('.group-pill');
+    const currentTab = box.querySelector('.tab.in-group');
+    expect(currentTab).toBeTruthy();
+
+    pill.dispatchEvent(new window.MouseEvent('mouseout', {
+      bubbles: true,
+      relatedTarget: currentTab,
+    }));
+
+    expect(sent.filter(([ch]) => ch === 'group:panel-hide')).toEqual([]);
   });
 });

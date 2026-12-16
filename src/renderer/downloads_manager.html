@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>下载</title>
+<style>
+  * { box-sizing: border-box; }
+  :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body { margin: 0; background: #18191d; color: #e8e9ee; font-size: 13px; }
+  header {
+    position: sticky; top: 0; z-index: 2; padding: 22px 28px 16px;
+    background: rgba(24,25,29,.97); border-bottom: 1px solid #303239;
+  }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  h1 { margin: 0; font-size: 22px; font-weight: 650; }
+  .actions { display: flex; gap: 8px; flex: none; }
+  button, input {
+    font: inherit; color: inherit; border: 1px solid #41434c; border-radius: 6px;
+    background: #292b31; height: 32px;
+  }
+  button { padding: 0 11px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #383b43; border-color: #5d606b; }
+  button:disabled { opacity: .38; cursor: default; }
+  button.primary { background: #285b86; border-color: #3978ab; color: #fff; }
+  button.danger { color: #ffaaa5; }
+  .directory { display: flex; align-items: center; gap: 9px; margin-top: 14px; color: #a8abb5; }
+  .directory code {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: #d4d6df; background: #22242a; border-radius: 4px; padding: 5px 8px;
+  }
+  .content { max-width: 1080px; margin: 0 auto; padding: 18px 28px 42px; }
+  .tools { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 18px; }
+  #search { width: min(420px, 60vw); padding: 0 10px; background: #22242a; }
+  .muted { color: #90939e; }
+  .notice { min-height: 18px; color: #e5b86e; margin: 0 0 10px; }
+  section { margin: 0 0 26px; }
+  h2 { margin: 0 0 10px; display: flex; align-items: baseline; gap: 8px; font-size: 14px; font-weight: 650; }
+  h2 small { color: #8d909a; font-size: 11px; font-weight: 400; }
+  .list { display: grid; gap: 8px; }
+  .item {
+    display: grid; grid-template-columns: 38px minmax(0, 1fr) auto;
+    align-items: center; gap: 12px; padding: 12px 13px;
+    border: 1px solid #32353d; border-radius: 8px; background: #22242a;
+  }
+  .file-icon {
+    width: 34px; height: 40px; border-radius: 5px; display: flex; align-items: center;
+    justify-content: center; background: #30333b; color: #bdc2cf; font-size: 10px;
+    font-weight: 700; letter-spacing: .2px; overflow: hidden;
+  }
+  .main { min-width: 0; }
+  .filename { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+  .meta { margin-top: 4px; color: #989ca7; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progress-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: #aeb3bf; font-size: 11px; }
+  .track { height: 4px; flex: 1; border-radius: 4px; overflow: hidden; background: #3b3e47; }
+  .fill { height: 100%; background: #4d9bd2; transition: width .15s linear; }
+  .track.indeterminate .fill { width: 28% !important; animation: slide 1.4s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-110%); } to { transform: translateX(360%); } }
+  .state { flex: none; color: #aeb3bf; }
+  .state.completed { color: #8fcf9d; }
+  .state.cancelled, .state.interrupted { color: #e0a36c; }
+  .item-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+  .item-actions button { height: 29px; padding: 0 9px; font-size: 11px; }
+  .missing { color: #d79b78; }
+  .empty { padding: 28px; text-align: center; color: #858995; border: 1px dashed #3b3e47; border-radius: 8px; }
+  @media (max-width: 680px) {
+    header { padding: 16px; }
+    .content { padding: 15px 12px 30px; }
+    .top { align-items: flex-start; flex-direction: column; }
+    .item { grid-template-columns: 34px minmax(0,1fr); }
+    .item-actions { grid-column: 2; justify-content: flex-start; }
+    .directory { align-items: flex-start; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <h1>下载</h1>
+    <div class="actions">
+      <button id="open-dir">打开下载文件夹</button>
+      <button id="change-dir" class="primary">更改保存位置</button>
+    </div>
+  </div>
+  <div class="directory"><span>保存到</span><code id="directory">读取中…</code></div>
+</header>
+<main class="content">
+  <div class="tools">
+    <input id="search" type="search" placeholder="搜索文件名或来源…" autocomplete="off">
+    <span class="muted" id="count"></span>
+  </div>
+  <div class="notice" id="notice" role="status"></div>
+  <section id="active-section">
+    <h2>正在下载 <small id="active-count"></small></h2>
+    <div class="list" id="active-list"></div>
+  </section>
+  <section>
+    <h2>下载历史 <small id="history-count"></small></h2>
+    <div class="list" id="history-list"></div>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var api = null;
+  try {
+    var bridge = window.__ai_browser__;
+    api = bridge && bridge.dl ? bridge.dl : null;
+  } catch (_) {}
+  var records = [];
+  var dir = '';
+  var noticeTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function bytes(value) {
+    var n = Number(value) || 0;
+    if (n <= 0) return '大小未知';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return (i === 0 ? Math.round(n) : (n >= 100 ? n.toFixed(0) : n.toFixed(1))) + units[i];
+  }
+  function when(value) {
+    if (!value) return '';
+    var d = new Date(value);
+    return isNaN(d.getTime()) ? '' : d.toLocaleString();
+  }
+  function source(url) {
+    try { return new URL(url).host; } catch (_) { return String(url || '未知来源'); }
+  }
+  function percent(rec) {
+    if (!(Number(rec.total_bytes) > 0)) return null;
+    return Math.max(0, Math.min(100, Math.round(Number(rec.received_bytes || 0) * 100 / Number(rec.total_bytes))));
+  }
+  function setNotice(text) {
+    $('notice').textContent = text || '';
+    clearTimeout(noticeTimer);
+    if (text) noticeTimer = setTimeout(function () { $('notice').textContent = ''; }, 3500);
+  }
+  function node(tag, className, text) {
+    var el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function actionButton(container, label, action, disabled, danger) {
+    var b = node('button', danger ? 'danger' : '', label);
+    b.disabled = !!disabled;
+    b.addEventListener('click', action);
+    container.appendChild(b);
+  }
+  function fileLabel(name) {
+    var ext = String(name || '').split('.').pop();
+    return ext && ext.length <= 5 ? ext.toUpperCase() : 'FILE';
+  }
+  function createItem(rec) {
+    var item = node('article', 'item');
+    var icon = node('div', 'file-icon', fileLabel(rec.filename));
+    item.appendChild(icon);
+    var main = node('div', 'main');
+    main.appendChild(node('div', 'filename', rec.filename || '未命名文件'));
+    var details = bytes(rec.received_bytes);
+    if (rec.total_bytes > 0) details += ' / ' + bytes(rec.total_bytes);
+    var meta = (rec.state === 'progressing' ? '来源：' : '来源：') + source(rec.url);
+    if (when(rec.finished_at || rec.started_at)) meta += ' · ' + when(rec.finished_at || rec.started_at);
+    meta += ' · ' + details;
+    main.appendChild(node('div', 'meta', meta));
+
+    if (rec.state === 'progressing') {
+      var row = node('div', 'progress-row');
+      var pct = percent(rec);
+      var track = node('div', 'track' + (pct === null ? ' indeterminate' : ''));
+      var fill = node('div', 'fill');
+      fill.style.width = (pct === null ? 28 : pct) + '%';
+      track.appendChild(fill);
+      row.appendChild(track);
+      row.appendChild(node('span', 'state', pct === null ? '下载中 · 总大小未知' : pct + '%'));
+      main.appendChild(row);
+    } else if (rec.state !== 'completed') {
+      main.appendChild(node('div', 'meta state ' + rec.state,
+        rec.state === 'cancelled' ? '已取消' : '下载中断'));
+      if (rec.error) main.appendChild(node('div', 'meta missing', rec.error));
+    } else if (!rec.exists) {
+      main.appendChild(node('div', 'meta missing', '文件已不在磁盘上，历史记录仍保留'));
+    } else if (rec.path) {
+      main.appendChild(node('div', 'meta', rec.path));
+    }
+    item.appendChild(main);
+
+    var buttons = node('div', 'item-actions');
+    if (rec.state === 'progressing') {
+      actionButton(buttons, '取消', function () {
+        api.cancel(rec.id).then(function (r) {
+          if (!r || !r.ok) setNotice('无法取消：该下载可能已经结束。');
+          refresh();
+        }).catch(function () { setNotice('取消下载失败。'); });
+      }, false, true);
+    } else {
+      actionButton(buttons, '打开', function () { api.open(rec.path); }, rec.state !== 'completed' || !rec.exists);
+      actionButton(buttons, '在文件夹中显示', function () { api.reveal(rec.path); }, !rec.exists);
+    }
+    item.appendChild(buttons);
+    item.title = rec.path || '';
+    return item;
+  }
+
+  function renderList(target, list, emptyText) {
+    target.replaceChildren();
+    if (!list.length) {
+      target.appendChild(node('div', 'empty', emptyText));
+      return;
+    }
+    var fragment = document.createDocumentFragment();
+    list.forEach(function (rec) { fragment.appendChild(createItem(rec)); });
+    target.appendChild(fragment);
+  }
+
+  function renderActive() {
+    var query = String($('search').value || '').trim().toLowerCase();
+    var active = records.filter(function (rec) {
+      return rec.state === 'progressing' && (!query ||
+        String(rec.filename || '').toLowerCase().includes(query) ||
+        String(rec.url || '').toLowerCase().includes(query));
+    });
+    $('active-count').textContent = active.length ? '· ' + active.length + ' 项' : '';
+    $('active-section').style.display = active.length || !query ? '' : 'none';
+    renderList($('active-list'), active, query ? '没有匹配的进行中下载' : '当前没有正在进行的下载');
+  }
+
+  function render() {
+    var query = String($('search').value || '').trim().toLowerCase();
+    var filtered = records.filter(function (rec) {
+      return !query || String(rec.filename || '').toLowerCase().includes(query) ||
+        String(rec.url || '').toLowerCase().includes(query);
+    });
+    var active = filtered.filter(function (rec) { return rec.state === 'progressing'; });
+    var history = filtered.filter(function (rec) { return rec.state !== 'progressing'; });
+    $('directory').textContent = dir || '尚未设置';
+    $('directory').title = dir;
+    $('count').textContent = filtered.length + ' 条记录';
+    $('active-count').textContent = active.length ? '· ' + active.length + ' 项' : '';
+    $('history-count').textContent = history.length ? '· ' + history.length + ' 项' : '';
+    $('active-section').style.display = active.length || !query ? '' : 'none';
+    renderList($('active-list'), active, query ? '没有匹配的进行中下载' : '当前没有正在进行的下载');
+    renderList($('history-list'), history, query ? '没有匹配的下载历史' : '完成或中断的下载会保留在这里');
+  }
+
+  function refresh() {
+    if (!api) { setNotice('下载管理接口不可用，请重启浏览器后再试。'); return Promise.resolve(); }
+    return api.list().then(function (result) {
+      if (!result || !result.ok) throw new Error('无法读取下载历史');
+      records = Array.isArray(result.downloads) ? result.downloads : [];
+      dir = result.dir || '';
+      render();
+    }).catch(function () { setNotice('读取下载历史失败。'); });
+  }
+
+  $('search').addEventListener('input', render);
+  $('change-dir').addEventListener('click', function () {
+    api.chooseDirectory().then(function (result) {
+      if (result && result.ok) {
+        dir = result.dir;
+        setNotice('下载保存位置已更新。');
+        render();
+      } else if (!(result && result.cancelled)) {
+        setNotice('无法使用该文件夹：' + ((result && result.error) || '未知错误'));
+      }
+    }).catch(function () { setNotice('选择文件夹失败。'); });
+  });
+  $('open-dir').addEventListener('click', function () {
+    api.openDirectory().then(function (result) {
+      if (!result || !result.ok) setNotice('无法打开下载文件夹。');
+    }).catch(function () { setNotice('无法打开下载文件夹。'); });
+  });
+
+  if (api && typeof api.onUpdate === 'function') {
+    api.onUpdate(function (change) {
+      if (!change) return;
+      if (change.type === 'directory') {
+        dir = change.dir || dir;
+        render();
+        return;
+      }
+      if (!change.download) return;
+      var index = records.findIndex(function (record) { return record.id === change.download.id; });
+      var previous = index >= 0 ? records[index] : null;
+      var updated = Object.assign({}, previous || {}, change.download, {
+        exists: previous ? previous.exists : false,
+      });
+      if (index >= 0) records[index] = updated;
+      else records.unshift(updated);
+      // The final write is now complete; read existence from disk once.
+      if (updated.state !== 'progressing') {
+        refresh();
+        return;
+      }
+      // A byte-progress update must not rebuild up to 500 historical rows.
+      if (index >= 0) renderActive();
+      else render();
+    });
+  }
+  refresh();
+})();
+</script>
+</body>
+</html>

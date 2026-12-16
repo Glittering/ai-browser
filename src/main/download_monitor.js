@@ -1,195 +1,458 @@
-// main/download_monitor.js — 让"点导出"真的落盘，并且 agent 找得到文件。
-//
-// # 为什么需要它（2026-10-12 审计发现）
-// src/ 里没有任何 `will-download` 处理器。Electron 的默认行为是**取消下载**：
-// agent 点"导出 CSV"，ui.act 返回 success，然后什么都没有发生 —— 又一处
-// `success ≠ 做成了`，而且比动作失败更隐蔽，因为连错误都没有。
-//
-// # 设计约束
-// 1. 落盘路径必须**可预期**：`<userData>/downloads/<tabId>/<文件名>`，可用
-//    AI_BROWSER_DOWNLOAD_DIR 覆盖。随机临时目录对 agent 没用 —— 它得能告诉用户
-//    "文件在这儿"。
-// 2. 每个 tab 独立子目录：多 tab 并发导出时不会互相覆盖，也能按 tab 清理。
-// 3. 状态机完整：progressing → completed / cancelled / interrupted。
-//    只记 completed 会在"下载到一半被取消"时给 agent 一个不存在的文件。
-// 4. 关应用要清空：与 _snapshots 同理，长会话不能无限累积。
+// main/download_monitor.js — the single source of truth for browser downloads.
 import path from 'node:path';
 import fs from 'node:fs';
 import { config } from '../shared/config.js';
 
-const MAX_RECORDS_PER_TAB = 200;
+const MAX_RECORDS = 500;
 
+function safeFilename(raw) {
+  const name = path.basename(String(raw || 'download'))
+    .replace(/[\u0000-\u001f"*/:<>?\\|]/g, '_')
+    .replace(/[. ]+$/, '')
+    .trim();
+  if (!name || /^\.+$/.test(name)) return 'download';
+  // Windows reserves these device names even when they have an extension.
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ? '_' + name : name;
+}
 
-/**
- * 同名文件唯一化（`report.csv` → `report (1).csv`）。
- *
- * 此前 savePath 直接拼 `dir/basename`，而 Electron 的 `setSavePath` 会**覆盖**
- * 目标文件。同一站点连点两次导出，第一次的文件就没了 —— 回执里两条记录的
- * path 一模一样，用户拿到的却是后一份内容（2026-10-31 复核）。
- */
-function uniquePath(dir, name) {
+/** Reserve names in memory too: simultaneous downloads may not have created either file yet. */
+function reservationKey(value) {
+  const resolved = path.resolve(value);
+  // Windows and the default macOS volume are case-insensitive. Reserve names
+  // accordingly so concurrent downloads cannot race before either file exists.
+  return process.platform === 'linux' ? resolved : resolved.toLowerCase();
+}
+
+function uniquePath(dir, name, reserved = new Set()) {
   const ext = path.extname(name);
   const stem = ext ? name.slice(0, -ext.length) : name;
   let candidate = path.join(dir, name);
   let n = 1;
-  while (fs.existsSync(candidate) && n < 1000) {
-    candidate = path.join(dir, `${stem} (${n})${ext}`);
+  while ((fs.existsSync(candidate) || fs.existsSync(candidate + '.crdownload') ||
+      reserved.has(reservationKey(candidate))) && n < 100000) {
+    candidate = path.join(dir, stem + ' (' + n + ')' + ext);
     n += 1;
   }
   return candidate;
 }
 
+function safeSource(raw) {
+  const value = String(raw || '');
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'data:') return 'data:';
+    if (url.protocol === 'blob:') return 'blob:' + url.origin + '/';
+    url.search = '';
+    url.hash = '';
+    return url.href.slice(0, 2048);
+  } catch {
+    return value.slice(0, 2048);
+  }
+}
+
+function responseHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const key = Object.keys(headers).find((entry) => entry.toLowerCase() === name.toLowerCase());
+  if (!key) return '';
+  const value = headers[key];
+  return String(Array.isArray(value) ? (value[0] || '') : (value || ''));
+}
+
+function isAttachmentResponse(headers) {
+  const disposition = responseHeader(headers, 'content-disposition')
+    .split(';', 1)[0]
+    .trim()
+    .toLowerCase();
+  return disposition === 'attachment';
+}
+
+function isoNow() {
+  return new Date().toISOString();
+}
+
+function cleanRecord(record) {
+  const out = { ...record };
+  delete out._lastPersistAt;
+  return out;
+}
+
 export class DownloadMonitor {
   constructor(session, opts = {}) {
     this.session = session;
-    this.baseDir = opts.dir || process.env.AI_BROWSER_DOWNLOAD_DIR
-      || path.join(config.userDataDir, 'downloads');
-    // tabId -> Map<downloadId, record>（Map 保序，便于"最近的在后面"）
+    this.defaultDir = path.resolve(opts.defaultDir || path.join(config.userDataDir, 'downloads'));
+    this.historyPath = opts.historyPath || path.join(config.userDataDir, 'download-history.json');
+    this._persistenceEnabled = opts.persist !== false;
+    this._records = new Map();
     this._byTab = new Map();
+    this._activeItems = new Map();
+    this._reservedPaths = new Set();
     this._seq = 0;
     this._broadcast = opts.broadcast || (() => {});
-    // 下载**开始**时的钩子（不是 done）：调用方据此判断"这个 tab 是不是就为了
-    // 这次下载而开的"—— 那种 tab 永远等不到导航提交，会一直停在占位页上。
+    this._onChange = opts.onChange || (() => {});
     this._onStart = opts.onStart || null;
-    this._installed = false;
-    // 多身份池：一个池一个 session，will-download 要**每个 session 都装**。
-    // 只装 base 的后果是"profile 里的页点了导出，什么都没发生"。
+    this._resolveWebContents = opts.resolveWebContents || (() => null);
+    this._frameAttachmentDelayMs = Number.isFinite(Number(opts.frameAttachmentDelayMs))
+      ? Math.max(0, Number(opts.frameAttachmentDelayMs))
+      : 250;
+    this._pendingFrameAttachments = new Map();
     this._sessions = new Set();
+    this._installed = false;
+    this._closed = false;
+
+    const saved = this._readHistory();
+    const envDir = process.env.AI_BROWSER_DOWNLOAD_DIR;
+    this.baseDir = path.resolve(opts.dir || envDir || saved.dir || this.defaultDir);
+    for (const raw of saved.downloads) {
+      if (!raw || typeof raw !== 'object' || !raw.id || !raw.path) continue;
+      const rec = {
+        ...raw,
+        tab: null,
+        state: raw.state === 'progressing' ? 'interrupted' : raw.state,
+      };
+      this._records.set(String(rec.id), rec);
+      this._index(rec);
+      const n = Number(String(rec.id).replace(/^dl-/, ''));
+      if (Number.isFinite(n)) this._seq = Math.max(this._seq, n);
+    }
+    this._prune();
+    this._persist();
   }
 
-  /** 装到指定 session（可多次调用；同一 session 去重）。 */
+  _readHistory() {
+    if (!this._persistenceEnabled) return { dir: null, downloads: [] };
+    try {
+      const data = JSON.parse(fs.readFileSync(this.historyPath, 'utf8'));
+      return {
+        dir: typeof data.dir === 'string' && data.dir ? data.dir : null,
+        downloads: Array.isArray(data.downloads) ? data.downloads : [],
+      };
+    } catch {
+      return { dir: null, downloads: [] };
+    }
+  }
+
+  _persist() {
+    if (this._closed || !this._persistenceEnabled) return false;
+    try {
+      fs.mkdirSync(path.dirname(this.historyPath), { recursive: true });
+      const payload = {
+        version: 1,
+        dir: this.baseDir,
+        downloads: Array.from(this._records.values(), cleanRecord),
+      };
+      const temp = this.historyPath + '.' + process.pid + '.tmp';
+      fs.writeFileSync(temp, JSON.stringify(payload), { mode: 0o600 });
+      fs.renameSync(temp, this.historyPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _index(rec) {
+    if (rec.tab === null || rec.tab === undefined) return;
+    const key = rec.tab;
+    if (!this._byTab.has(key)) this._byTab.set(key, new Map());
+    this._byTab.get(key).set(rec.id, rec);
+  }
+
+  _unindex(rec) {
+    if (rec.tab === null || rec.tab === undefined) return;
+    const map = this._byTab.get(rec.tab);
+    if (!map) return;
+    map.delete(rec.id);
+    if (!map.size) this._byTab.delete(rec.tab);
+  }
+
+  _prune() {
+    if (this._records.size <= MAX_RECORDS) return;
+    for (const [id, rec] of this._records) {
+      if (this._records.size <= MAX_RECORDS) break;
+      if (rec.state === 'progressing') continue;
+      this._unindex(rec);
+      this._records.delete(id);
+    }
+  }
+
+  _changed(rec, persist = false) {
+    const snapshot = cleanRecord(rec);
+    try { this._broadcast('download', snapshot); } catch {}
+    try { this._onChange({ type: 'download', download: snapshot, dir: this.baseDir }); } catch {}
+    if (persist) this._persist();
+  }
+
+  /** Attach to each real session; profile sessions must each receive their own hook. */
   attach(session) {
     const s = session || this.session;
-    if (!s || typeof s.on !== 'function') return false;
-    if (this._sessions.has(s)) return false;
+    if (!s || typeof s.on !== 'function' || this._sessions.has(s)) return false;
     this._sessions.add(s);
     if (!this.session) this.session = s;
     this._installed = true;
-    // ⚠️ 第三个参数才是发起下载的 webContents。漏掉它就没办法把下载归属到 tab，
-    // 于是所有记录都落到 'unknown' 下，而按 tab 查询（ui.downloads 的默认行为）
-    // 会返回空 —— 表现就是"下载明明发生了却查不到"。
     s.on('will-download', (_event, item, webContents) => this._onWillDownload(item, webContents));
     return true;
   }
 
-  /** 兼容旧调用：装到构造时给的那个 session。 */
   install() {
     return this.attach(this.session);
   }
 
+  _frameAttachmentKey(webContentsId, url) {
+    return JSON.stringify([String(webContentsId), String(url)]);
+  }
+
+  /**
+   * Chromium may treat an attachment navigated inside a sub-frame as an
+   * automatic download and block it when the originating user activation has
+   * expired (common for sites that await work before navigating a hidden
+   * iframe). Let the native request run first; if Electron does not emit its
+   * normal will-download event, hand the same URL back to the owning
+   * WebContents through Electron's downloadURL API.
+   */
+  handleSubframeAttachment(details) {
+    if (!details || details.resourceType !== 'subFrame') return false;
+    if (!isAttachmentResponse(details.responseHeaders)) return false;
+
+    const url = String(details.url || '');
+    let protocol = '';
+    try { protocol = new URL(url).protocol; } catch {}
+    if (protocol !== 'http:' && protocol !== 'https:') return false;
+
+    let wc = null;
+    try { wc = this._resolveWebContents(details.webContentsId); } catch {}
+    if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) ||
+        typeof wc.downloadURL !== 'function') return false;
+
+    const key = this._frameAttachmentKey(details.webContentsId, url);
+    const pending = {
+      webContents: wc,
+      url,
+      referrer: String(details.referrer || ''),
+      timer: null,
+    };
+    let queue = this._pendingFrameAttachments.get(key);
+    if (!queue) this._pendingFrameAttachments.set(key, queue = []);
+    queue.push(pending);
+
+    pending.timer = setTimeout(() => {
+      const current = this._pendingFrameAttachments.get(key);
+      if (!current) return;
+      const index = current.indexOf(pending);
+      if (index < 0) return;
+      current.splice(index, 1);
+      if (!current.length) this._pendingFrameAttachments.delete(key);
+
+      const owner = pending.webContents;
+      if (this._closed || !owner ||
+          (typeof owner.isDestroyed === 'function' && owner.isDestroyed())) return;
+      try {
+        const options = pending.referrer
+          ? { headers: { Referer: pending.referrer } }
+          : undefined;
+        if (options) owner.downloadURL(pending.url, options);
+        else owner.downloadURL(pending.url);
+      } catch (error) {
+        console.error('[download] sub-frame attachment handoff failed:',
+          String(error && error.message || error).slice(0, 240));
+      }
+    }, this._frameAttachmentDelayMs);
+    return true;
+  }
+
+  _consumeFrameAttachmentFallback(webContents, url) {
+    if (!webContents || !url) return;
+    const key = this._frameAttachmentKey(webContents.id, url);
+    const queue = this._pendingFrameAttachments.get(key);
+    if (!queue || !queue.length) return;
+    const pending = queue.shift();
+    clearTimeout(pending.timer);
+    if (!queue.length) this._pendingFrameAttachments.delete(key);
+  }
+
+  _clearFrameAttachmentFallbacks() {
+    for (const queue of this._pendingFrameAttachments.values()) {
+      for (const pending of queue) clearTimeout(pending.timer);
+    }
+    this._pendingFrameAttachments.clear();
+  }
+
   _onWillDownload(item, webContents) {
+    if (!item || this._closed) return;
+    try { this._consumeFrameAttachmentFallback(webContents || item.webContents, item.getURL()); } catch {}
     const tabId = this._tabIdOf(item, webContents);
     const id = 'dl-' + (++this._seq);
-    // 文件名要净化：站点可能给出含路径分隔符或 `..` 的名字，直接拼会写到目录外。
-    const raw = String(item.getFilename() || 'download');
-    const safe = path.basename(raw).replace(/[\u0000-\u001f"*/:<>?\\|]/g, '_') || 'download';
-    const dir = path.join(this.baseDir, String(tabId));
-    const savePath = uniquePath(dir, safe);
+    const filename = safeFilename(item.getFilename());
+    const dir = this.baseDir;
+    let savePath = uniquePath(dir, filename, this._reservedPaths);
+    let saveError = null;
 
-    try { fs.mkdirSync(dir, { recursive: true }); } catch (_) { /* 落盘失败在下面体现 */ }
-    item.setSavePath(savePath);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      this._reservedPaths.add(reservationKey(savePath));
+      item.setSavePath(savePath);
+    } catch (error) {
+      this._reservedPaths.delete(reservationKey(savePath));
+      saveError = String(error && error.message || error);
+      try { item.cancel(); } catch {}
+    }
 
     const rec = {
       id,
       tab: tabId,
-      filename: safe,
+      filename,
       path: savePath,
-      url: item.getURL(),
-      mime: item.getMimeType(),
-      total_bytes: item.getTotalBytes(),
-      received_bytes: 0,
-      state: 'progressing',
-      started_at: new Date().toISOString(),
+      url: safeSource(item.getURL()),
+      mime: String(item.getMimeType() || ''),
+      total_bytes: Number(item.getTotalBytes()) || 0,
+      received_bytes: Number(item.getReceivedBytes()) || 0,
+      state: saveError ? 'interrupted' : 'progressing',
+      started_at: isoNow(),
+      ...(saveError ? { error: '无法保存到下载目录：' + saveError, finished_at: isoNow() } : {}),
     };
-    this._push(tabId, rec);
+    this._records.set(id, rec);
+    this._index(rec);
+    if (!saveError) this._activeItems.set(id, item);
+    this._prune();
+    this._changed(rec, true);
+    if (saveError) return;
+
     if (typeof this._onStart === 'function') {
-      // 这个钩子绝不能拖垮下载本身：它只做 UI 接管，出错就当地不存在。
-      try { this._onStart(rec, tabId); } catch (_) { /* ignore */ }
+      try { this._onStart(cleanRecord(rec), tabId); } catch {}
     }
 
-    item.on('updated', (_e, state) => {
-      rec.received_bytes = item.getReceivedBytes();
-      rec.total_bytes = item.getTotalBytes();
-      // 'progressing' 是唯一值得反复推的状态；interrupted 会紧跟一个 done。
+    item.on('updated', (_event, state) => {
+      rec.received_bytes = Number(item.getReceivedBytes()) || 0;
+      rec.total_bytes = Number(item.getTotalBytes()) || 0;
       if (state === 'interrupted') rec.state = 'interrupted';
+      this._changed(rec, false);
+      // Push every native progress event; checkpoint disk at most once per second.
+      const now = Date.now();
+      if (!rec._lastPersistAt || now - rec._lastPersistAt >= 1000) {
+        rec._lastPersistAt = now;
+        this._persist();
+      }
     });
-    item.on('done', (_e, state) => {
-      rec.received_bytes = item.getReceivedBytes();
-      rec.total_bytes = item.getTotalBytes();
-      rec.state = state;                       // completed | cancelled | interrupted
-      rec.finished_at = new Date().toISOString();
-      if (state === 'completed') {
-        // 报告"文件在哪儿"才是终点。setSavePath 之后 Electron 可能因重名改名，
-        // 所以用回读的 getSavePath()，而不是我们自己拼的那个。
+
+    item.on('done', (_event, state) => {
+      rec.received_bytes = Number(item.getReceivedBytes()) || 0;
+      rec.total_bytes = Number(item.getTotalBytes()) || 0;
+      rec.state = ['completed', 'cancelled', 'interrupted'].includes(state) ? state : 'interrupted';
+      rec.finished_at = isoNow();
+      if (rec.state === 'completed') {
         rec.path = item.getSavePath() || savePath;
         rec.filename = path.basename(rec.path);
       }
-      this._broadcast('download', { ...rec });
+      this._activeItems.delete(id);
+      this._reservedPaths.delete(savePath);
+      this._changed(rec, false);
+      this._prune();
+      this._persist();
     });
   }
 
-  /**
-   * 决定这条下载归属哪个 tab。
-   *
-   * webContents 来自 will-download 的第三个参数（**不是** item.webContents ——
-   * DownloadItem 上并没有可靠的公开属性）。由 PageManager 注入解析器做
-   * webContents → tabId。查不到就归到 'unknown' —— **不能因此丢掉记录**，
-   * 丢掉就等于回到"静默失败"，那正是这个模块要消灭的东西。
-   */
   _tabIdOf(item, webContents) {
     const wc = webContents || (item && item.webContents) || null;
     try {
       if (typeof this._resolveTab === 'function') {
-        const t = this._resolveTab(wc);
-        if (t !== undefined && t !== null) return t;
+        const tab = this._resolveTab(wc);
+        if (tab !== undefined && tab !== null) return tab;
       }
-    } catch (_) { /* ignore */ }
+    } catch {}
     return 'unknown';
   }
 
-  _push(tabId, rec) {
-    if (!this._byTab.has(tabId)) this._byTab.set(tabId, new Map());
-    const m = this._byTab.get(tabId);
-    m.set(rec.id, rec);
-    while (m.size > MAX_RECORDS_PER_TAB) {
-      const oldest = m.keys().next();
-      if (oldest.done) break;
-      m.delete(oldest.value);
-    }
-  }
-
   list(tabId) {
-    if (tabId === undefined || tabId === null) {
-      const all = [];
-      for (const m of this._byTab.values()) for (const r of m.values()) all.push(r);
-      return { ok: true, downloads: all, dir: this.baseDir };
+    let downloads = Array.from(this._records.values());
+    if (tabId !== undefined && tabId !== null) {
+      downloads = downloads.filter((rec) => rec.tab === tabId);
     }
-    const m = this._byTab.get(tabId);
-    return { ok: true, downloads: m ? Array.from(m.values()) : [], dir: this.baseDir };
+    downloads.sort((a, b) => {
+      const byTime = String(b.started_at || '').localeCompare(String(a.started_at || ''));
+      return byTime || Number(String(b.id).replace(/^dl-/, '')) - Number(String(a.id).replace(/^dl-/, ''));
+    });
+    return {
+      ok: true,
+      downloads: downloads.map((rec) => ({
+        ...cleanRecord(rec),
+        exists: Boolean(rec.path && fs.existsSync(rec.path)),
+      })),
+      dir: this.baseDir,
+      active: downloads.filter((rec) => rec.state === 'progressing').length,
+    };
   }
 
-  /**
-   * 这一页有没有**还没结束**的下载。
-   *
-   * 存在的理由只有一个：标签页上限挤掉一页时会连带取消它正在进行的下载，
-   * 所以淘汰判据（shared/tab_group.cjs 的 pickEvictable）要能问出这一条。
-   * 'interrupted' 不算保护：它已经停了，关掉这一页不会让情况更坏，而"卡住的下载
-   * 永远占住一页"会让上限失效。
-   */
   hasActive(tabId) {
-    const m = this._byTab.get(tabId);
-    if (!m) return false;
-    for (const r of m.values()) if (r.state === 'progressing') return true;
+    const map = this._byTab.get(tabId);
+    if (!map) return false;
+    for (const rec of map.values()) if (rec.state === 'progressing') return true;
     return false;
   }
 
+  activeCount() {
+    let count = 0;
+    for (const rec of this._records.values()) if (rec.state === 'progressing') count += 1;
+    return count;
+  }
+
+  cancel(id) {
+    const item = this._activeItems.get(String(id));
+    if (!item) return { ok: false, error: 'download_not_active' };
+    try {
+      item.cancel();
+      return { ok: true, id: String(id) };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message || error) };
+    }
+  }
+
+  setDirectory(directory) {
+    const value = String(directory || '').trim();
+    if (!value) return { ok: false, error: 'directory_required' };
+    const dir = path.resolve(value);
+    try {
+      const stat = fs.statSync(dir);
+      if (!stat.isDirectory()) return { ok: false, error: 'not_a_directory' };
+      fs.accessSync(dir, fs.constants.W_OK);
+    } catch (error) {
+      return { ok: false, error: 'directory_not_writable', message: String(error && error.message || error) };
+    }
+    this.baseDir = dir;
+    this._persist();
+    try { this._onChange({ type: 'directory', dir }); } catch {}
+    return { ok: true, dir };
+  }
+
+  hasPath(value) {
+    const candidate = path.resolve(String(value || ''));
+    for (const rec of this._records.values()) {
+      if (rec.path && path.resolve(rec.path) === candidate) return true;
+    }
+    return false;
+  }
+
+  /** A closed tab must not erase download history or the downloaded file. */
   clearTab(tabId) {
+    const map = this._byTab.get(tabId);
+    if (!map) return;
+    for (const rec of map.values()) rec.tab = null;
     this._byTab.delete(tabId);
+    this._persist();
   }
 
   clearAll() {
+    for (const rec of this._records.values()) rec.tab = null;
     this._byTab.clear();
+    this._persist();
+  }
+
+  close() {
+    if (this._closed) return;
+    this._persist();
+    this._closed = true;
+    this._activeItems.clear();
+    this._reservedPaths.clear();
+    this._clearFrameAttachmentFallbacks();
+    this._sessions.clear();
   }
 }
 
-export { uniquePath };
+export { uniquePath, safeFilename, safeSource };
