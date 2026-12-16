@@ -13,7 +13,7 @@
 //                        断言每个字段要么登记在 PER_TAB，要么在白名单里写明理由。
 //                        新增容器忘登记 = 这个测试红，而不是半年后一次泄漏。
 import { describe, it, expect, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import tabState from '../src/shared/tab_state.cjs';
 
@@ -170,8 +170,16 @@ describe('tab_state — 完整性闸门：新增 per-tab 容器必须登记', ()
     }
   });
 
-  it('TS-13: 表里的字段确实存在于 page_manager（防止改名后表变成僵尸）', () => {
-    const missing = PER_TAB.map((r) => r.field).filter((f) => !pmSrc.includes('this.' + f));
+  // S3a 起 page_manager 的部分方法拆到同原型的 pm_*.js 协作者里：字段的"存在性"
+  // 必须按整个 PageManager 实现（主文件 + 协作者）判断，否则拆一次就误报僵尸字段。
+  const collaboratorSrc = readdirSync(join(process.cwd(), 'src/main'))
+    .filter((f) => /^pm_.*\.js$/.test(f))
+    .map((f) => readFileSync(join(process.cwd(), 'src/main', f), 'utf8'))
+    .join('\n');
+
+  it('TS-13: 表里的字段确实存在于 page_manager（含 pm_*.js 协作者；防止改名后表变成僵尸）', () => {
+    const implSrc = pmSrc + '\n' + collaboratorSrc;
+    const missing = PER_TAB.map((r) => r.field).filter((f) => !implSrc.includes('this.' + f));
     expect(missing, '表里登记了但源码里不存在（大概改名了）').toEqual([]);
   });
 });

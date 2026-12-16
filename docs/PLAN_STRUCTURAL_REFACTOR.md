@@ -24,8 +24,8 @@
 | S0 | 基线确认 | DONE |
 | S1 | 重复实现收敛（真重复才合并） | DONE |
 | S2 | PageManager 启动契约 + 移除 `typeof pageManager.x` 守卫 | DONE |
-| S3a | 抽出 canvas / 对话框 / 网络查询协作者 | PLANNED |
-| S3b | 抽出 CDP 受信输入协作者 | PLANNED |
+| S3a | 抽出 canvas / 对话框 / 网络查询协作者 | DONE |
+| S3b | 抽出 CDP 受信输入协作者 | DONE |
 | S3c | 抽出白屏自检（paint）协作者 | PLANNED |
 | S4 | 测试纪律收敛（静态断言只留契约不变量） | PLANNED |
 | S5 | 能力使用数据决定 G/C 投入 | PLANNED（非本轮代码） |
@@ -109,3 +109,13 @@
   只能在运行时身份核对通过后发生）；被测语义（核对通过前不建组、不执行）未变。
   `tests/test_ws_handlers.js` 的 TAB-1/TAB-3 改为在桩的 `tabs` Map 里放入目标页——这是生产
   路径本来就要求的前置条件（`tabs.has`），不再依赖"桩没有 tabs 所以跳过检查"。
+- 2026-12-17（S3a）：`tests/test_tab_state_reset.js` 的 TS-13（PER_TAB 僵尸字段闸门）原本只在
+  `page_manager.js` 里找 `this.<field>`；协作者拆出后字段只出现在 `pm_*.js`。闸门改为读
+  「page_manager.js + 全部 pm_*.js」，判据意图（登记的字段必须真实存在）不变。
+- 2026-12-17（S3b）：`tests/test_page_manager.js` 的 PM-94 同样按整个 PageManager 实现
+  （page_manager.js + pm_*.js）读取 `_typeChars`；PM-95 实际读取的 `blurAfterInput` 仍在主文件，
+  一并按实现读取不改变判据。
+  S3b 搬移时发现 `pm_cdp_input.js` 还引用 `refGuard`（`_uploadViaFrameJs` 内），已补导入；
+  这是"按块搬移 + 原生行为测试"价值的一个直接例子（缺导入只有走到那条分支才会炸）。
+- 2026-12-17（记账）：S3a 与 S3b 的改动在同一个工作区里连续完成，未能拆成两个提交，合并为
+  一个提交 `refactor(S3a+S3b)`；验收标准分别满足。

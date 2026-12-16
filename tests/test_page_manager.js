@@ -1758,7 +1758,10 @@ describe('键入字符映射（ASCII 标点和 Unicode）', () => {
 });
 
 describe('输入链路的两个真实站点闸门（2026-11-29）', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'page_manager.js'), 'utf8');
+  // S3b 起输入方法位于同原型的 pm_*.js 协作者里：闸门按整个 PageManager 实现读取。
+  const src = ['page_manager.js', ...fs.readdirSync(path.join(__dirname, '..', 'src', 'main')).filter((f) => /^pm_.*\.js$/.test(f))]
+    .map((f) => fs.readFileSync(path.join(__dirname, '..', 'src', 'main', f), 'utf8'))
+    .join('\n');
 
   // ① 逐字符键入曾经硬编码 code:''、windowsVirtualKeyCode:0。事件照样落进
   //    DOM（所以从回执上看不出问题），但页面凡是"判断这次输入像不像真人敲的"
