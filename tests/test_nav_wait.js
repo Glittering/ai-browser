@@ -7,6 +7,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import WebSocket from 'ws';
 import { normalizeWaitUntil, LEVELS, DEFAULT_LEVEL } from '../src/shared/nav_wait.cjs';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager as makeStubPM } from './_page_manager_stub.js';
 
 describe('normalizeWaitUntil()', () => {
   it('NW-1: default is domcontentloaded, never load', () => {
@@ -43,22 +44,10 @@ let client;
 let lastNavArgs = null;
 
 function makePageManager() {
-  return {
+  return makeStubPM({
     navigate: async (url, tabId, opts) => { lastNavArgs = { url, tabId, opts }; return { ok: true, waited_for: opts && opts.waitUntil }; },
-    evaluate: async () => null,
     getTree: async () => ({ tree: {}, context: {} }),
-    executeAction: async () => ({ success: true }),
-    newTab: () => 1,
-    closeTab: () => true,
-    setActive: () => true,
-    listTabs: () => [],
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
-    registerClient: () => {},
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
-  };
+  });
 }
 
 function rpc(ws, method, params = {}, id = 1) {

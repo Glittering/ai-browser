@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import WebSocket from 'ws';
 import { hoistActParams } from '../src/shared/act_params.cjs';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager as makeStubPM } from './_page_manager_stub.js';
 
 describe('hoistActParams()', () => {
   it('AP-1: canonical nested params pass through untouched', () => {
@@ -54,22 +55,11 @@ describe('hoistActParams()', () => {
 let server, client, calls;
 
 function makePageManager() {
-  return {
+  return makeStubPM({
     executeAction: async (action, target, params) => { calls.push({ action, target, params }); return { success: true, filled: params.text || '' }; },
-    evaluate: async () => null,
     getTree: async () => ({ tree: {}, context: {} }),
     navigate: async () => ({ ok: true }),
-    newTab: () => 1,
-    closeTab: () => true,
-    setActive: () => true,
-    listTabs: () => [],
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
-    registerClient: () => {},
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
-  };
+  });
 }
 
 function rpc(ws, method, params = {}, id = 1) {

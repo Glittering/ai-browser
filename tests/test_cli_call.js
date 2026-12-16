@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager as makeStubPM } from './_page_manager_stub.js';
 import runtimeIdentity from '../src/shared/runtime_identity.cjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -23,25 +24,16 @@ let pm;
 let port;
 
 function makePageManager() {
-  return {
+  return makeStubPM({
     activeTab: 1,
-    _lastActParams: null,
     getTree: async () => ({ tree: { id: 'e:body-0', role: 'generic', children: [] }, context: { modals: [] } }),
     executeAction: async (action, target, params) => { this._lastActParams = params; return { success: true, action, target }; },
     listTabs: () => [{ id: 1, url: 'https://example.com/', title: 'Example', active: true }],
     navigate: async () => ({ ok: true }),
-    registerClient: () => {},
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
     newTab: () => 2,
-    closeTab: () => true,
-    setActive: () => true,
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
     // ui.evaluate 的桩：把收到的表达式原样回显，用来验证"参数名有没有被正确解读"
     evaluate: async (js) => String(js),
-  };
+  });
 }
 
 /** 跑一次 CLI，收集 stdout/stderr/exitCode。 */

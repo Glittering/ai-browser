@@ -7,6 +7,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import net from 'node:net';
 import { startWSServer } from '../src/main/ws_server.js';
 import { createWsClient } from '../src/main/mcp_ws.js';
+import { makePageManager } from './_page_manager_stub.js';
 
 // Grab a deterministic port that is momentarily free (not listening), so the WS
 // client provably fails to connect to it.
@@ -26,48 +27,27 @@ function makeServer(pm) {
 }
 
 function makeMockPM() {
-  let n = 0;
-  const obj = {
+  const obj = makePageManager({
     _connections: 0,
     _evalValue: 0,
-    registerClient: () => { obj._connections += 1; },
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
-    evaluate: async (js) => { obj._evalValue += 1; return obj._evalValue; },
+    evaluate: async () => { obj._evalValue += 1; return obj._evalValue; },
     getTree: async () => ({ tree: {}, context: {} }),
-    executeAction: async () => ({ success: true }),
     navigate: async () => true,
-    newTab: () => 1,
-    closeTab: () => true,
-    setActive: () => true,
-    listTabs: () => [],
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
-    _evalCount: () => n, // unused placeholder kept out of hot path
-  };
+  });
+  obj.registerClient = () => { obj._connections += 1; };
   return obj;
 }
 
 // A pageManager whose evaluate never resolves — used to force a client timeout.
 function makeHangingPM() {
-  return {
+  const obj = makePageManager({
     _connections: 0,
-    registerClient: function () { this._connections += 1; },
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
     evaluate: () => new Promise(() => {}),
     getTree: async () => ({ tree: {}, context: {} }),
-    executeAction: async () => ({ success: true }),
     navigate: async () => true,
-    newTab: () => 1,
-    closeTab: () => true,
-    setActive: () => true,
-    listTabs: () => [],
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
-  };
+  });
+  obj.registerClient = function () { this._connections += 1; };
+  return obj;
 }
 
 let pm;

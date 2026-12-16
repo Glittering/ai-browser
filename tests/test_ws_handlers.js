@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import WebSocket from 'ws';
 import vm from 'node:vm';
 import { startWSServer, attachWorkspaceNote } from '../src/main/ws_server.js';
+import { makePageManager as makeStubPM } from './_page_manager_stub.js';
 import runtimeIdentityUtil from '../src/shared/runtime_identity.cjs';
 import { config } from '../src/shared/config.js';
 
@@ -25,7 +26,7 @@ let getTreeImpl = () => ({ tree: {}, context: { modals: [], messages: [] } });
 let networkGetImpl = async () => ({ id: 'n1', request: { url: 'https://x/' } });
 
 function makePageManager() {
-  const obj = {
+  const obj = makeStubPM({
     _evaluateCalls: [],
     _snapshotCalls: [],
     _diffCalls: [],
@@ -43,11 +44,7 @@ function makePageManager() {
     getNetworkBody: async () => null,
     networkGet: async (...a) => networkGetImpl(...a),
     networkList: () => ({ requests: [], pagination: {} }),
-    registerClient: () => {},
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
-  };
+  });
   return obj;
 }
 
@@ -333,6 +330,7 @@ describe('ws_server ui.act deadline (RPC boundary)', () => {
 // ---------------------------------------------------------------------------
 describe('ws_server ui.set_active_tab 回执', () => {
   it('TAB-1: 切换成功回 {ok:true} —— agent 必须能拿到确认，不能是空对象', async () => {
+    pm.tabs.set(1, {});
     pm.setActive = () => true;
     const res = await rpc(client, 'ui.set_active_tab', { tab: 1 });
     expect(res.result).toEqual({ ok: true });
@@ -362,6 +360,8 @@ describe('ws_server ui.set_active_tab 回执', () => {
       },
     };
     wrapSetActive(fake, () => {});
+    // 真实 PageManager 的 tabs 是 Map；桩要与被替换的 setActive 看到同一份表
+    pm.tabs = fake.tabs;
     pm.setActive = fake.setActive.bind(fake);
     const res = await rpc(client, 'ui.set_active_tab', { tab: 2 });
     expect(res.result).toEqual({ ok: true });   // 事故时是 {}

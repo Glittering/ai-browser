@@ -21,6 +21,9 @@ import path from 'node:path';
 
 import { initErrorLog, recentErrors } from '../src/main/error_log.js';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager } from './_page_manager_stub.js';
+
+const STUB_PM = makePageManager();
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'aib-bug6-'));
 initErrorLog({ dir: TMP, meta: { test: 'bug6' } });
@@ -44,7 +47,7 @@ afterAll(() => {
 describe('Bug 6 — WS 监听失败必须是可观测的失败，不是静默', () => {
   it('B6-01: 端口被占用时 ready 必须 reject，且 code=EADDRINUSE', async () => {
     const held = await occupy();
-    const srv = startWSServer(null, held.port, null);
+    const srv = startWSServer(STUB_PM, held.port, null);
     await expect(srv.ready).rejects.toMatchObject({ code: 'EADDRINUSE' });
     expect(srv.listenError).toBeTruthy();
     expect(srv.listenError.code).toBe('EADDRINUSE');
@@ -53,7 +56,7 @@ describe('Bug 6 — WS 监听失败必须是可观测的失败，不是静默', 
 
   it('B6-02: 监听失败必须落盘 ws_listen_error（Finder 启动时 stderr 是黑洞）', async () => {
     const held = await occupy();
-    const srv = startWSServer(null, held.port, null);
+    const srv = startWSServer(STUB_PM, held.port, null);
     await srv.ready.catch(() => {});
     const found = recentErrors(20, 'ws_listen_error');
     expect(found.items.length, '没有任何 ws_listen_error 记录 —— 又是一次静默失败').toBeGreaterThan(0);
@@ -64,7 +67,7 @@ describe('Bug 6 — WS 监听失败必须是可观测的失败，不是静默', 
   });
 
   it('B6-03: 端口可用时 ready 正常 resolve，listenError 为 null（阳性对照）', async () => {
-    const srv = startWSServer(null, 0, null);
+    const srv = startWSServer(STUB_PM, 0, null);
     await srv.ready;
     expect(srv.listenError).toBe(null);
     expect(srv.port).toBeGreaterThan(0);
@@ -73,12 +76,12 @@ describe('Bug 6 — WS 监听失败必须是可观测的失败，不是静默', 
   });
 
   it('B6-04: 关掉之后端口真的释放，同端口能再起来', async () => {
-    const first = startWSServer(null, 0, null);
+    const first = startWSServer(STUB_PM, 0, null);
     await first.ready;
     const p = first.port;
     first.close();
     for (let i = 0; i < 40; i++) {
-      const probe = startWSServer(null, p, null);
+      const probe = startWSServer(STUB_PM, p, null);
       try {
         await probe.ready;
         expect(probe.port).toBe(p);

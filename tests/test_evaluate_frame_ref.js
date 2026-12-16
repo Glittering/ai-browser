@@ -5,29 +5,19 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import WebSocket from 'ws';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager as makeStubPM } from './_page_manager_stub.js';
 
 let server;
 let client;
 let lastEvalArgs = null;
 
 function makePageManager() {
-  return {
+  return makeStubPM({
     // 记录完整调用参数（含第三参 opts），这是本测试的观测点。
     evaluate: async (js, tabId, opts) => { lastEvalArgs = { js, tabId, opts }; return 'ok'; },
     getTree: async () => ({ tree: {}, context: {} }),
-    executeAction: async () => ({ success: true }),
     navigate: async () => true,
-    newTab: () => 1,
-    closeTab: () => true,
-    setActive: () => true,
-    listTabs: () => [],
-    getFocused: async () => null,
-    getNetworkBody: async () => null,
-    registerClient: () => {},
-    unregisterClient: () => {},
-    addSubscription: () => {},
-    removeSubscription: () => {},
-  };
+  });
 }
 
 function rpc(ws, method, params = {}, id = 1) {

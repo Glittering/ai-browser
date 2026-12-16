@@ -22,8 +22,8 @@
 | 步骤 | 内容 | 状态 |
 |---|---|---|
 | S0 | 基线确认 | DONE |
-| S1 | 重复实现收敛（真重复才合并） | PLANNED |
-| S2 | PageManager 启动契约 + 移除 `typeof pageManager.x` 守卫 | PLANNED |
+| S1 | 重复实现收敛（真重复才合并） | DONE |
+| S2 | PageManager 启动契约 + 移除 `typeof pageManager.x` 守卫 | DONE |
 | S3a | 抽出 canvas / 对话框 / 网络查询协作者 | PLANNED |
 | S3b | 抽出 CDP 受信输入协作者 | PLANNED |
 | S3c | 抽出白屏自检（paint）协作者 | PLANNED |
@@ -99,4 +99,13 @@
 - S3 是机械搬移：每子步独立提交，任何失败可单独 `git revert` 该提交；外部行为由既有 2411 条测试兜底。
 
 ## 5. 规划变更记录
-- （暂无）
+- 2026-12-17（S1 执行中）：评审时按"同名"列为重复的 `headerValue` 与 `limitFromEnv`，实测是
+  不同输入形态（`Record<string,string[]>` vs `[{name,value}]`）与不同策略（TAB_LIMIT/上限 64
+  vs MAX_PROFILES/默认 16）。合并只能造出带 mode 参数的伪通用函数 → 不合并，仅收敛两组真重复
+  （code-point 切片、无调用方的 `media_doc.isPlaceholderUrl`）。
+- 2026-12-17（S2 执行中）：`tests/test_runtime_identity.js` 的 `groupCalls === 1` 断言依赖了
+  "桩缺 `sessionTabOf` → 自动工作区分支被 `typeof` 守卫跳过"。契约桩补齐后，首条业务 RPC 会
+  真实走一次自动工作区 `ensureGroup`，故该断言改为 `2`（hello 一次 + 自动工作区一次，均可且
+  只能在运行时身份核对通过后发生）；被测语义（核对通过前不建组、不执行）未变。
+  `tests/test_ws_handlers.js` 的 TAB-1/TAB-3 改为在桩的 `tabs` Map 里放入目标页——这是生产
+  路径本来就要求的前置条件（`tabs.has`），不再依赖"桩没有 tabs 所以跳过检查"。

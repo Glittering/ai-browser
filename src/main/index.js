@@ -82,7 +82,7 @@ function startRuntimeHeartbeat(everyMs = 5 * 60 * 1000) {
     const info = { uptime_s: Math.round(process.uptime()), ...memSnapshot() };
     try {
       if (pageManager) {
-        info.tabs = pageManager.tabs && typeof pageManager.tabs.size === 'number' ? pageManager.tabs.size : null;
+        info.tabs = pageManager.tabs.size;
         info.active_tab = pageManager.activeTab == null ? null : pageManager.activeTab;
       }
     } catch { /* PageManager 正在拆 */ }

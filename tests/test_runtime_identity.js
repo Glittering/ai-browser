@@ -6,6 +6,7 @@ import { startWSServer } from '../src/main/ws_server.js';
 import { createWsClient } from '../src/main/mcp_ws.js';
 import WebSocket, { WebSocketServer } from 'ws';
 import runtimeIdentity from '../src/shared/runtime_identity.cjs';
+import { makePageManager } from './_page_manager_stub.js';
 
 describe('runtime identity handshake', () => {
   let server;
@@ -24,9 +25,7 @@ describe('runtime identity handshake', () => {
   it('rejects a wrong-version runtime before any business RPC or agent-group creation', async () => {
     let evaluateCalls = 0;
     let ensureGroupCalls = 0;
-    const pageManager = {
-      registerClient() {},
-      unregisterClient() {},
+    const pageManager = makePageManager({
       ensureGroup() {
         ensureGroupCalls += 1;
         return { id: 'g1', label: 'Agent 1' };
@@ -35,8 +34,7 @@ describe('runtime identity handshake', () => {
         evaluateCalls += 1;
         return { value: 1 };
       },
-      listTabs: () => [],
-    };
+    });
 
     server = startWSServer(pageManager, 0);
     await server.ready;
@@ -108,9 +106,7 @@ describe('MCP client runtime handshake', () => {
   it('accepts the exact build and only then sends the first business RPC', async () => {
     let evaluateCalls = 0;
     let groupCalls = 0;
-    const pageManager = {
-      registerClient() {},
-      unregisterClient() {},
+    const pageManager = makePageManager({
       ensureGroup() {
         groupCalls += 1;
         return { id: 'g1', label: 'Agent 1' };
@@ -119,8 +115,7 @@ describe('MCP client runtime handshake', () => {
         evaluateCalls += 1;
         return { value: 'ok' };
       },
-      listTabs: () => [],
-    };
+    });
 
     server = startWSServer(pageManager, 0);
     await server.ready;
@@ -138,7 +133,9 @@ describe('MCP client runtime handshake', () => {
     });
 
     await client.call('ui.evaluate', { js: '1' });
-    expect(groupCalls).toBe(1);
+    // hello 建组一次；首条业务 RPC 触发自动工作区再ensureGroup 一次（真实
+    // PageManager 按 key 幂等）。两者都只能发生在 runtime identity 核对通过之后。
+    expect(groupCalls).toBe(2);
     expect(evaluateCalls).toBe(1);
   });
 
@@ -194,9 +191,7 @@ describe('server runtime identity enforcement', () => {
   it('rejects a legacy hello without identity and blocks its later business RPCs', async () => {
     let evaluateCalls = 0;
     let groupCalls = 0;
-    const pageManager = {
-      registerClient() {},
-      unregisterClient() {},
+    const pageManager = makePageManager({
       ensureGroup() {
         groupCalls += 1;
         return { id: 'legacy', label: 'Legacy' };
@@ -205,8 +200,7 @@ describe('server runtime identity enforcement', () => {
         evaluateCalls += 1;
         return { value: 'must-not-run' };
       },
-      listTabs: () => [],
-    };
+    });
     server = startWSServer(pageManager, 0);
     await server.ready;
     client = new WebSocket(`ws://127.0.0.1:${server.port}`);
@@ -308,9 +302,7 @@ describe('server rejects a failed profile handshake', () => {
   it('blocks business RPC after a first identity-valid hello fails profile validation', async () => {
     let evaluateCalls = 0;
     let ensureGroupCalls = 0;
-    const pageManager = {
-      registerClient() {},
-      unregisterClient() {},
+    const pageManager = makePageManager({
       ensureGroup() {
         ensureGroupCalls += 1;
         return { id: 'profile-group', label: 'Profile' };
@@ -319,8 +311,7 @@ describe('server rejects a failed profile handshake', () => {
         evaluateCalls += 1;
         return { value: 'must-not-run' };
       },
-      listTabs: () => [],
-    };
+    });
     server = startWSServer(pageManager, 0);
     await server.ready;
     client = new WebSocket(`ws://127.0.0.1:${server.port}`);
@@ -378,20 +369,15 @@ describe('server keeps accepted identity atomic across re-hello', () => {
 
   it('keeps the accepted connection identity unchanged after an invalid re-hello', async () => {
     const groups = [];
-    const pageManager = {
-      registerClient() {},
-      unregisterClient() {},
+    const pageManager = makePageManager({
       ensureGroup(key, label, options) {
         groups.push({ key, label, options });
         return { id: 'group-1', label };
       },
-      sessionTabOf: () => null,
-      bindSessionTab() {},
       newTab: () => 'owned-tab',
       evaluate: async () => ({ value: 'ok' }),
-      listTabs: () => [],
       resolveTargetTab: () => ({ tab: null, source: 'unknown' }),
-    };
+    });
     server = startWSServer(pageManager, 0);
     await server.ready;
     client = new WebSocket(`ws://127.0.0.1:${server.port}`);

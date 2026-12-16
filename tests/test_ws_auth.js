@@ -9,12 +9,10 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import WebSocket from 'ws';
 import { startWSServer } from '../src/main/ws_server.js';
+import { makePageManager } from './_page_manager_stub.js';
 
-const pm = {
-  registerClient() {}, unregisterClient() {},
-  addSubscription() {}, removeSubscription() {},
-  listTabs: () => [],
-};
+// 传输层判据只看握手；PageManager 是满足契约的最小桩。
+const pm = makePageManager();
 
 /** 起一个服务器，返回 { srv, port, close }。opts 透传给 startWSServer。 */
 async function boot(opts) {

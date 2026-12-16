@@ -14,9 +14,9 @@ import { recordError, recordDiag, noteCall, recentErrors, flightBegin, flightEnd
 // 默认目标标签页的判据（explicit > session > active > first），理由与两条不可
 // 退让的约束见 shared/tab_route.cjs 顶部（多 agent 并用时"目标被别人改掉"）。
 import tabRoute from '../shared/tab_route.cjs';
-import tabGroup from '../shared/tab_group.cjs';
 import profileUtil from '../shared/profile.cjs';
 import runtimeIdentityUtil from '../shared/runtime_identity.cjs';
+import { assertPageManagerContract } from './page_manager_contract.js';
 
 // Each startWSServer() owns a private WebSocketServer. Keeping it local (not a
 // module global) means multiple servers can coexist — required by tests that
@@ -82,6 +82,9 @@ export function attachWorkspaceNote(payload, workspaceNote) {
 }
 
 export function startWSServer(pageManager, port = config.wsPort, onQuit = null, opts = {}) {
+  // 接口核对放在最早：缺方法必须在开始监听前就抛带方法名的错误，
+  // 而不是等到某条 RPC 走进缺方法的那个分支才发现（见 page_manager_contract.js）。
+  assertPageManagerContract(pageManager);
   // Runtime identity is calculated from the code actually loaded by this process,
   // not from MCP's claim. It is returned during ui.hello before an Agent group is made.
   const runtimeIdentity = opts.runtimeIdentity || runtimeIdentityUtil.getRuntimeIdentity({
@@ -253,19 +256,17 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // Resolve/create the candidate group before committing connection state.
       // If group setup throws, the prior accepted identity remains intact.
       let g = null;
-      if (typeof pageManager.ensureGroup === 'function') {
-        try {
-          g = pageManager.ensureGroup(nextGroupKey, nextClientName, {
-            capped: params.capped !== false,
-            sessionId,
-            scope: nextGroupScope,
-            profile: nextConnProfile,
-          });
-        } catch (e) {
-          const error = String((e && e.code) || 'runtime_group_failed');
-          if (!helloAccepted) runtimeIdentityError = error;
-          return { ok: false, error, message: String((e && e.message) || e) };
-        }
+      try {
+        g = pageManager.ensureGroup(nextGroupKey, nextClientName, {
+          capped: params.capped !== false,
+          sessionId,
+          scope: nextGroupScope,
+          profile: nextConnProfile,
+        });
+      } catch (e) {
+        const error = String((e && e.code) || 'runtime_group_failed');
+        if (!helloAccepted) runtimeIdentityError = error;
+        return { ok: false, error, message: String((e && e.message) || e) };
       }
 
       // Atomic commit: no connection identity field changes until validation
@@ -346,26 +347,10 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       // 目标都变成它；人切一下标签页，把所有 agent 的目标一起切走。判据集中在
       // shared/tab_route.cjs，这里只负责把会话维度接上去。
       //
-      // 全程 try/catch + 能力探测：单测用的是 Mock PageManager（没有 tabs /
-      // sessionTabOf），路由不该因此把每个方法都打成 500。
+      // 全程 try/catch：路由是连接状态上的纯计算，单次异常不该把每个方法都打成 500。
       let routed;
       try {
-        if (typeof pageManager.resolveTargetTab === 'function') {
-          routed = pageManager.resolveTargetTab({ explicit: params.tab, sessionId });
-        } else {
-          const known = (pageManager.tabs && typeof pageManager.tabs.keys === 'function')
-            ? Array.from(pageManager.tabs.keys()) : [];
-          routed = tabRoute.resolveTarget({
-            explicit: params.tab,
-            session: typeof pageManager.sessionTabOf === 'function' ? pageManager.sessionTabOf(sessionId) : null,
-            active: pageManager.activeTab,
-            tabs: known,
-          });
-          // 拿不到标签页清单（单测 mock）→ 不参与路由，按调用方给的来
-          if (!known.length && (params.tab === undefined || params.tab === null)) {
-            routed = { tab: null, source: 'unknown' };
-          }
-        }
+        routed = pageManager.resolveTargetTab({ explicit: params.tab, sessionId });
       } catch (_) {
         routed = { tab: params.tab === undefined ? null : params.tab, source: 'unknown' };
       }
@@ -414,12 +399,9 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
       //   4. AI_BROWSER_AUTO_WORKSPACE=0：留着给"我就想让它打当前页"的场景。
       if (isAgentConn && autoWorkspace && !TAB_OWN_METHODS.has(method) &&
           (params.tab === undefined || params.tab === null) &&
-          typeof pageManager.newTab === 'function' &&
-          typeof pageManager.sessionTabOf === 'function' &&
           pageManager.sessionTabOf(sessionId) === null) {
         try {
-          const g = typeof pageManager.ensureGroup === 'function'
-            ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: connProfile }) : null;
+          const g = pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: connProfile });
           // 第一页必须是连接默认身份 —— 否则 agent 的第一步用公共池（人的登录态），
           // 第二步起才换成自己的账号，前后不一致且没有任何提示。
           const wid = pageManager.newTab(null, {
@@ -564,7 +546,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 // 所以这条兜底路径也要能识别"是对话框把页面冻住了"—— 否则用户
                 // 看到的就是"点了删除，超时"，而屏幕上那个原生确认框没人应答。
                 const dlg = await Promise.resolve()
-                  .then(() => pageManager.recoverBlockedTab?.(tabId))
+                  .then(() => pageManager.recoverBlockedTab(tabId))
                   .catch(() => null);
                 send({
                   jsonrpc: '2.0', id,
@@ -753,9 +735,8 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 });
                 break;
               }
-              const pg = typeof pageManager.groupMeta === 'function'
-                ? pageManager.groupMeta(pageManager.groupOfTab(privTab)) : null;
-              if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, privTab);
+              const pg = pageManager.groupMeta(pageManager.groupOfTab(privTab));
+              pageManager.bindSessionTab(sessionId, privTab);
               send({
                 jsonrpc: '2.0', id,
                 result: {
@@ -807,9 +788,8 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 });
                 break;
               }
-              const gm = typeof pageManager.groupMeta === 'function'
-                ? pageManager.groupMeta(String(params.group)) : null;
-              if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, gTab);
+              const gm = pageManager.groupMeta(String(params.group));
+              pageManager.bindSessionTab(sessionId, gTab);
               send({
                 jsonrpc: '2.0', id,
                 result: {
@@ -839,8 +819,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             }
             // 归属：这一页算谁的。agent 开的页进它自己的组（上限按组算），
             // 人点「+」开的页进 human 组（没有上限）。
-            const g = typeof pageManager.ensureGroup === 'function'
-              ? pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: profileName }) : null;
+            const g = pageManager.ensureGroup(groupKey || sessionId, clientName, { sessionId, scope: groupScope, profile: profileName });
             const groupId = g ? g.id : undefined;
             // 上限：**拒绝**而不是偷偷挤掉一页。挤掉是破坏性的（agent 可能正
             // 在那一页上跑流程），而拒绝是一次必须做的决定 —— 这正是上限存在
@@ -848,11 +827,9 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             //
             // 只对**声明过自己是 agent** 的连接生效：裸 WS（e2e / 脚本 / 调试）
             // 不受限，否则那些一次性开二十个标签的回归套件会突然开始报 group-full。
-            const cap = (isAgentConn && g && typeof pageManager.canOpenInGroup === 'function')
-              ? pageManager.canOpenInGroup(groupId) : { allowed: true };
+            const cap = isAgentConn ? pageManager.canOpenInGroup(groupId) : { allowed: true };
             if (!cap.allowed) {
-              const open = typeof pageManager.tabsInGroup === 'function'
-                ? pageManager.tabsInGroup(groupId) : [];
+              const open = pageManager.tabsInGroup(groupId);
               send({
                 jsonrpc: '2.0', id,
                 error: {
@@ -900,7 +877,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               break;
             }
             // 新标签页立刻成为**这个连接的**工作目标（不影响别的连接、也不影响人）。
-            if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, newTabId);
+            pageManager.bindSessionTab(sessionId, newTabId);
             send({
               jsonrpc: '2.0', id,
               result: {
@@ -920,8 +897,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 之后的调用照浏览器惯例落到当前可见页。
             // 别人的页被关掉时绑定要留着 —— 下一次调用必须明确报"你的页没了"，
             // 否则 agent 会在**另一个 agent 的页面**上继续执行，回执还是 success。
-            if (ok && typeof pageManager.sessionTabOf === 'function' &&
-                pageManager.sessionTabOf(sessionId) === target) {
+            if (ok && pageManager.sessionTabOf(sessionId) === target) {
               pageManager.bindSessionTab(sessionId, null);
             }
             send({ jsonrpc: '2.0', id, result: { ok, tab: target } });
@@ -931,13 +907,13 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             const tabs = pageManager.listTabs();
             // mine：只在自己那一条上出现（不加的人拿不到这个字段，省 token）。
             // 多 agent 时"我在哪个标签页上"必须能问出来，否则 agent 只能靠猜。
-            const mine = typeof pageManager.sessionTabOf === 'function' ? pageManager.sessionTabOf(sessionId) : null;
+            const mine = pageManager.sessionTabOf(sessionId);
             if (mine !== null && mine !== undefined) {
               for (const t of tabs) if (t.id === mine) t.mine = true;
             }
             // groups：每组的页数与上限。agent 要能**事先**知道自己还有几个名额，
             // 而不是撞到 group-full 才知道 —— 那时代码已经写到一半了。
-            const groups = typeof pageManager.listGroups === 'function' ? pageManager.listGroups() : [];
+            const groups = pageManager.listGroups();
             // evicted：被上限挤掉（只可能是页面自己弹窗撑爆的时候）的页，
             // 回采一次就清空 —— 不说的话 agent 会以为那一页"自己消失了"。
             const evicted = Array.isArray(pageManager.evictions) ? pageManager.evictions.splice(0) : [];
@@ -952,9 +928,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                     limit: g.capped === true ? g.limit : null,
                     // mine：哪一组是**这条连接**的。不能拿 agent:<sessionId> 去比 ——
                     // 组可能是从上一个进程那儿收养来的，id 不是本连接的 sessionId。
-                    ...(g.id === (typeof pageManager.groupOfSession === 'function'
-                      ? pageManager.groupOfSession(sessionId)
-                      : tabGroup.groupIdForSession(sessionId)) ? { mine: true } : {}),
+                    ...(g.id === pageManager.groupOfSession(sessionId) ? { mine: true } : {}),
                   })),
                 } : {}),
                 ...(evicted.length ? { evicted } : {}),
@@ -979,24 +953,15 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             // 这是"这一次切换没成功"，不是"这次调用本身不合法"，调用方要能用同一个
             // 回执通道区分它和"路由崩了"。契约由 test_ws_handlers 的 TAB-2 钉住。
             const target = params.tab;
-            const exists = target !== undefined && target !== null &&
-              pageManager.tabs && typeof pageManager.tabs.has === 'function' && pageManager.tabs.has(target);
+            const exists = target !== undefined && target !== null && pageManager.tabs.has(target);
             // 回执形状是 2026-10-19 那次事故的回归点（agent 曾收到 `{}`）：
             // 成功就回 `{ok:true}`，多余字段一个都不加 —— 只有调用方显式要
             // `show:false`（新语义）时才多一个 `shown`。
-            if (!exists && pageManager.tabs && typeof pageManager.tabs.has === 'function') {
+            if (!exists) {
               send({ jsonrpc: '2.0', id, result: { ok: false, error: 'no-such-tab', tab: target } });
               break;
             }
-            if (!exists) {
-              // 没有 tabs 能力的调用方（单测 mock）：按老契约让 setActive 自己回
-              const okMock = typeof pageManager.setActive === 'function' ? pageManager.setActive(target) : false;
-              send({ jsonrpc: '2.0', id, result: okMock
-                ? (params.show === false ? { ok: true, shown: false } : { ok: true })
-                : { ok: false, error: 'no-such-tab' } });
-              break;
-            }
-            if (typeof pageManager.bindSessionTab === 'function') pageManager.bindSessionTab(sessionId, target);
+            pageManager.bindSessionTab(sessionId, target);
             const ok = params.show === false ? true : pageManager.setActive(target);
             send({ jsonrpc: '2.0', id, result: ok
               ? (params.show === false ? { ok: true, shown: false } : { ok: true })
@@ -1006,10 +971,6 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           // 窗口可见性 / 最小化。后台运行（无头式无人值守）的唯一开关，
           // 详见 page_manager.windowState 的注释。
           case 'ui.window': {
-            if (typeof pageManager.windowState !== 'function') {
-              send({ jsonrpc: '2.0', id, result: { ok: false, error: 'window control not available (no Electron window)' } });
-              break;
-            }
             let r;
             if (params.visible !== undefined) r = pageManager.setWindowVisible(params.visible === true, { focus: params.focus === true });
             else if (params.minimized !== undefined) r = await pageManager.setWindowMinimized(params.minimized === true);
@@ -1146,7 +1107,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
           // 只读，不改任何状态：不动 index、不导航，问完就走。
           case 'ui.history': {
             const wantTab = (params.tab === undefined || params.tab === null) ? tabId : params.tab;
-            const view = typeof pageManager._getView === 'function' ? pageManager._getView(wantTab) : null;
+            const view = pageManager._getView(wantTab);
             const wc = view && view.webContents;
             if (!wc || wc.isDestroyed()) {
               send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'no such tab', data: { tab: wantTab } } });

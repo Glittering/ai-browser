@@ -29,6 +29,7 @@ import path from 'node:path';
 // 我们这个模块的绑定就绪之后跑。
 import * as electronMock from 'electron';
 import { PageManager } from '../src/main/page_manager.js';
+import { PAGE_MANAGER_METHODS } from '../src/main/page_manager_contract.js';
 import { recentErrors } from '../src/main/error_log.js';
 import { config } from '../src/shared/config.js';
 import tabState from '../src/shared/tab_state.cjs';
@@ -6907,5 +6908,14 @@ describe('snapshot / diff frame scope: same-document URL updates', () => {
     const diff = await pm.diff({ tab: tid, snapshot: baseline.snapshot });
 
     expect(diff).toMatchObject({ ok: true, changed: true, verdict: 'changed' });
+  });
+});
+
+// S2：ws_server 依赖的方法契约必须被真实 PageManager 实现。
+// 防止"方法改名/漏实现"在运行时静默降级成另一条分支（见 page_manager_contract.js）。
+describe('PageManager ↔ ws_server 契约', () => {
+  it('真实 PageManager.prototype 实现契约清单中的每一个方法', () => {
+    const missing = PAGE_MANAGER_METHODS.filter((name) => typeof PageManager.prototype[name] !== 'function');
+    expect(missing).toEqual([]);
   });
 });
