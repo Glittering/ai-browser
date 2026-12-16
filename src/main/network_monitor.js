@@ -10,6 +10,13 @@
 //
 // 这个模块不依赖 Electron：CDP 事件由 page_manager 喂进来，body 抓取通过一个
 // 注入的 fetcher（tabId -> (requestId, kind) => body），因此可在纯 Node 下单测。
+//
+// code point 切片与 node.value 截断共用同一契约实现（shared/value_contract.cjs）：
+// 两份实现曾各自存在，且对非有限 limit 的语义不同。
+
+import valueContract from '../shared/value_contract.cjs';
+
+const { codePointLength, sliceByCodePoints } = valueContract;
 
 const SENSITIVE_HEADERS = new Set(['authorization', 'cookie', 'set-cookie', 'proxy-authorization']);
 const REDACTED = '[REDACTED]';
@@ -66,14 +73,6 @@ export const MAX_POST_DATA_SIZE = envInt('AI_BROWSER_NETWORK_MAX_POST_DATA', 102
 
 function nowIso(ms) {
   try { return new Date(ms).toISOString(); } catch (e) { return new Date().toISOString(); }
-}
-
-function codePointLength(s) { return Array.from(s == null ? '' : String(s)).length; }
-function sliceByCodePoints(s, offset, limit) {
-  const arr = Array.from(s == null ? '' : String(s));
-  const start = Math.max(0, Math.min(arr.length, Number(offset) || 0));
-  const end = limit == null ? arr.length : Math.min(arr.length, start + Math.max(0, Math.floor(limit)));
-  return arr.slice(start, end).join('');
 }
 
 // CDP headers 可能是对象（request.headers / extraInfo.headers）或数组。

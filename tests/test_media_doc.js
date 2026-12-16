@@ -6,12 +6,15 @@
 // 所以白名单必须窄，且"没把握"时一律回到浏览器的默认行为（下载）。
 import { describe, it, expect } from 'vitest';
 import mediaDoc from '../src/shared/media_doc.cjs';
+// 占位页判据的权威实现在 placeholder.cjs；media_doc 曾有一份无调用方的弱化副本，已删。
+import placeholder from '../src/shared/placeholder.cjs';
 
 const {
   headerValue, mimeOf, dispositionOf, isRenderableMime,
   shouldRenderInline, stripDisposition, kindOf, humanSize,
-  isPlaceholderUrl, placeholderTarget, isChromePageUrl,
+  placeholderTarget, isChromePageUrl,
 } = mediaDoc;
+const { isPlaceholderUrl } = placeholder;
 
 /** Electron 的 responseHeaders 是 Record<string, string[]>。 */
 const H = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, [v]]));

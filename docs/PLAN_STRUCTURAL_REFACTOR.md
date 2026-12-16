@@ -1,0 +1,102 @@
+# 结构化重构规划（评审后第一轮）
+
+> 状态：ACTIVE — 按步骤执行
+> 立项日期：2026-12-17
+> 依据：2026-12-17 第一性原理 + Linus 式评审（结论：核心通用可靠；主要债为
+> `page_manager.js` 过度集中、`ws_server` 的鸭子类型守卫、少量重复实现与实现耦合的静态测试）。
+
+## 1. 原则与执行纪律
+
+1. **对外契约不变**：WS/RPC 方法名、参数、回执形状、MCP 工具表一律不动；本规划只有结构调整。
+2. **每步测试先行**：先写新测试 → 在未改代码上确认 RED（失败点与设计一致）→ 最小实现 → GREEN。
+3. **每步验收 = 该步新测试通过 + 全量单测通过**（基线 2026-12-17：135 files / 2411 tests）。
+4. **一步一提交**：每个步骤单独本地 commit；不 push、不改版本号。
+5. **不碰另一专项**：工作区中 Docker 效率专项的未提交文件（`.dockerignore`、`Dockerfile`、
+   `docs/product/ROADMAP.md`、`tests/test_docker_deployment.js`、`docs/PLAN_RUNTIME_EFFICIENCY_AND_GAME_CONTROL.md`、
+   `docs/evidence/`、`tests/test_docker_build_context.js`）不属于本规划，除 S4 注明外不修改。
+6. **偏离必须先记录**：遇到规划假设与代码事实不符时，在 §5「规划变更记录」写明证据、原假设、
+   调整内容与理由，再继续；不允许实现途中静默改方向。
+
+## 2. 步骤总览
+
+| 步骤 | 内容 | 状态 |
+|---|---|---|
+| S0 | 基线确认 | DONE |
+| S1 | 重复实现收敛（真重复才合并） | PLANNED |
+| S2 | PageManager 启动契约 + 移除 `typeof pageManager.x` 守卫 | PLANNED |
+| S3a | 抽出 canvas / 对话框 / 网络查询协作者 | PLANNED |
+| S3b | 抽出 CDP 受信输入协作者 | PLANNED |
+| S3c | 抽出白屏自检（paint）协作者 | PLANNED |
+| S4 | 测试纪律收敛（静态断言只留契约不变量） | PLANNED |
+| S5 | 能力使用数据决定 G/C 投入 | PLANNED（非本轮代码） |
+
+## 3. 各步骤验收标准
+
+### S0 基线 — DONE
+- `env -u NODE_OPTIONS npx vitest run`：135 files / 2411 tests 全通过（2026-12-17 05:01，27.7s）。
+- 工作区含另一专项未提交改动，保持原样。
+
+### S1 重复实现收敛
+事实核查（对评审「四组重复」逐组验证）：
+- `codePointLength` / `sliceByCodePoints`：`src/shared/value_contract.cjs` 与 `src/main/network_monitor.js` 两份实现，
+  且对 `limit` 非有限值的语义不同（shared 视为"取到尾部"，network 返回空串）→ **真重复，合并到 shared**。
+- `isPlaceholderUrl`：`src/shared/media_doc.cjs` 的一份在 `src/` 内**无任何调用方**（仅测试导入），
+  且与 `src/shared/placeholder.cjs` 的权威实现语义不同 → **死重复，删除并把测试指向权威实现**。
+- `headerValue`：`media_doc.cjs` 吃 `Record<string,string[]>`（Electron responseHeaders），
+  `network_monitor.js` 吃 `[{name,value}]`（CDP 归一化头）→ **同名不同物，不合并**（强行统一是伪通用）。
+- `limitFromEnv`：`tab_group.cjs` 读 `AI_BROWSER_TAB_LIMIT`（默认 8、上限 64），
+  `profile.cjs` 读 `AI_BROWSER_MAX_PROFILES`（默认 16）→ **不同策略，不合并**。
+
+验收：
+- 新增测试先 RED：network 的正文分页对非有限 `limit`（如 `Infinity`/`NaN`）与 shared 契约一致。
+- `network_monitor.js` 不再定义 `codePointLength` / `sliceByCodePoints`（单测断言唯一实现）。
+- `media_doc.cjs` 不再导出 `isPlaceholderUrl`；`test_media_doc.js` 改用 `placeholder.cjs`。
+- 全量单测通过。
+
+### S2 PageManager 启动契约 + 移除守卫
+问题：`ws_server.js` 25 处 `typeof pageManager.x === 'function'`（`index.js` 1 处针对 `tabs.size`）。
+真实 `PageManager` 永远有这些方法，守卫只会在方法被改名/漏实现时**静默降级**成另一条分支。
+
+验收：
+- 新增 `src/main/page_manager_contract.js`：`PAGE_MANAGER_METHODS` 列出 ws_server 调用的全部方法，
+  `assertPageManagerContract(pm)` 对缺失方法 / 不可用的 `tabs` 抛出 `TypeError`（消息含缺失方法名）。
+- 新测试 `tests/test_page_manager_contract.js`：
+  1. 真实 `PageManager.prototype` 满足契约（防止改名漏改）；
+  2. 缺任一方法的对象被拒且错误消息点名该方法；
+  3. `tabs` 不具备 `has/keys` 时被拒；
+  4. `startWSServer(缺方法对象, 0)` 同步抛错且不开始监听。
+- `ws_server.js` 中 `typeof pageManager.` 出现次数为 **0**；`index.js` 去掉 `typeof pageManager.tabs.size` 检查。
+- 测试桩统一走 `tests/_page_manager_stub.js`（完整契约的最小内存实现，允许单测覆写具体方法）。
+- 全量单测通过。
+
+### S3 page_manager 拆分（保持 `PageManager` 为唯一门面）
+方式：把内聚的方法块原样移到 `src/main/pm_*.js` 导出 `xxxMethods` 对象，
+`page_manager.js` 末尾 `Object.assign(PageManager.prototype, xxxMethods)`。
+方法内部 `this` 语义不变（仍是 PageManager 实例），对调用方零影响；逐步删除页面管理器里的对应行。
+每个子步：先为该模块写行为测试（用最小 `this` 替身直接调用模块方法，未创建模块时 RED），再搬代码，再全量回归。
+
+- **S3a**：`pm_canvas.js`（`_canvasHookWanted`、`_ensureCanvasHook`、`_canvasTab`、`canvasList/Read/Configure/Capture`）、
+  `pm_dialogs.js`（`_armDialogWatch` ... `_dialogSince`）、`pm_network_query.js`（`networkList/Get/Clear/Configure`）。
+  验收：三模块存在且各自在独立单测中可驱动；`page_manager.js` 行数下降 ≥ 400；全量单测通过。
+- **S3b**：`pm_cdp_input.js`（`_canCdp` ... `_typeChars` 的 CDP 受信输入段，含 `keySpec` 等输入辅助的迁出）。
+  验收：该段方法全部可由新模块调用；`page_manager.js` 行数再降 ≥ 1500；全量单测通过。
+- **S3c**：`pm_paint.js`（`paintCheck`、`_audit*`、`_attachPaintHook`、`_attachCrashRecovery`、`_noteRenderDeath`、`repaint` 等）。
+  验收：`page_manager.js` 行数降至 ≤ 7500；全量单测通过。
+
+### S4 测试纪律收敛
+- 已在 S1–S3 中落实：新增/改写的测试只断言行为或不可破坏的结构不变量（契约清单、预算）。
+- Docker 测试（`test_docker_deployment.js` / `test_docker_build_context.js`）属于另一专项未提交工作，
+  **本规划不修改**；建议由该专项将验收口径以「构建报告 + 镜像体积/健康检查」为准，字面量断言只保留
+  安全/边界类不变量。状态：DEFERRED（非本专项可改）。
+- 其余静态断言审计：产出清单（文件 → 断言内容 → 保留理由/改写建议），本轮不改行为测试。
+
+### S5 能力使用数据
+- 本轮不做代码；在 G/C 能力继续投入前，用真实会话数据回答 `browse_canvas` / `ui.app_model`
+  的使用频率与收益。状态：PLANNED。
+
+## 4. 风险与回退
+- S1/S2 风险低，单测可回退。
+- S3 是机械搬移：每子步独立提交，任何失败可单独 `git revert` 该提交；外部行为由既有 2411 条测试兜底。
+
+## 5. 规划变更记录
+- （暂无）

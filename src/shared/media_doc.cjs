@@ -116,11 +116,6 @@ function humanSize(bytes) {
   return s + units[i];
 }
 
-/** 这个 URL 是不是我们自己的"正在打开…"占位页（file:///…/loading.html?url=…）。 */
-function isPlaceholderUrl(url) {
-  return /\/renderer\/loading\.html(\?|$)/.test(String(url || ''));
-}
-
 /** 占位页 query 里带的目标地址（用于核对"这次下载是不是这个 tab 存在的理由"）。 */
 function placeholderTarget(url) {
   const s = String(url || '');
@@ -148,7 +143,6 @@ module.exports = {
   stripDisposition,
   kindOf,
   humanSize,
-  isPlaceholderUrl,
   placeholderTarget,
   isChromePageUrl,
 };
