@@ -51,13 +51,23 @@ const BRIDGE_SURFACE = {
   // 生产代码里没有任何调用方 —— 我们自己回树走的是本文件内部的 `ipcRenderer.send`，
   // 页面不需要这个能力。2026-10-31 删除，并由 tests/test_bridge_surface.js 钉住白名单。
   // 我们自己的界面页（renderer/download.html）用的最小通道：
-  // 查这条下载的进度、打开文件、在 Finder 中显示。
+  // 查这条下载的进度、打开文件、在文件夹中显示。
   // 站点页面既拿不到这个桥（shouldExposeBridge），主进程侧也仍然校验 sender
   // 的 URL 是不是自家 renderer 页面 —— 见 index.js 的 isChromeSender，两层各自独立。
   dl: {
     record: function() { return ipcRenderer.invoke('dl:record'); },
+    list: function() { return ipcRenderer.invoke('dl:list'); },
+    cancel: function(id) { return ipcRenderer.invoke('dl:cancel', id); },
+    chooseDirectory: function() { return ipcRenderer.invoke('dl:choose-directory'); },
+    openDirectory: function() { return ipcRenderer.invoke('dl:open-directory'); },
     open: function(p) { ipcRenderer.send('dl:open', p); },
-    reveal: function(p) { ipcRenderer.send('dl:reveal', p); }
+    reveal: function(p) { ipcRenderer.send('dl:reveal', p); },
+    onUpdate: function(callback) {
+      if (typeof callback !== 'function') return function() {};
+      var listener = function(_event, payload) { callback(payload); };
+      ipcRenderer.on('dl:updated', listener);
+      return function() { ipcRenderer.removeListener('dl:updated', listener); };
+    }
   },
   // 错误页的「返回」。
   //

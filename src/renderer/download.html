@@ -11,10 +11,10 @@
   站点用新标签打开一个 `Content-Disposition: attachment` 的地址（zip/dmg/exe，
   或者带 download 属性的图片）。这种导航**永远不会提交** —— 那个标签页于是
   停在 loading.html 上，只剩一句「正在打开…」和一坨 URL，永远不动。
-  下载其实成功了，但落在 ~/.ai-browser/downloads/<tab>/ 里，界面上零回执。
+  下载其实成功了，但界面上没有统一的进度和历史入口。
 
   所以：这个 tab 没有真页面可丢（它从没加载成功过），就把它换成本页 ——
-  文件名、大小、保存位置，以及「打开」「在 Finder 中显示」。
+  文件名、大小、保存位置，以及「打开」「在文件夹中显示」。
   下载还在进行时这里显示进度，完成后自动变成按钮（轮询 dl:record）。
 
   这里调用的 `__ai_browser__.dl` 只在**我们自己的界面页**上被主进程受理，
@@ -87,7 +87,7 @@
     <div class="bar" id="bar"><i id="barfill"></i></div>
     <div class="row">
       <button id="open">打开</button>
-      <button id="reveal" class="ghost">在 Finder 中显示</button>
+      <button id="reveal" class="ghost">在文件夹中显示</button>
       <button id="copy" class="ghost">复制路径</button>
     </div>
     <div class="url" id="url"></div>

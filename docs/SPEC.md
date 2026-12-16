@@ -879,7 +879,7 @@ fixture：6 个标签页 —— 1 个前台静态 + 1 个后台静态 + 4 个后
 
 事故（2026-10-27）：用户点省级教师继续教育平台的「证书下载」，标签页停在一句
 **「正在打开…」** 加一长串 png 地址上，永远不动。文件其实下载成功了，落在
-`~/.ai-browser/downloads/<tab>/` 里 —— 界面上零回执，人只能判断成"卡住了"。
+旧实现把文件保存在 ~/.ai-browser/downloads/<tab>/ 里 —— 界面上零回执，人只能判断成"卡住了"。
 
 根因是两个独立的东西叠在一起：
 
@@ -914,25 +914,36 @@ fixture：6 个标签页 —— 1 个前台静态 + 1 个后台静态 + 4 个后
 | 场景 | 行为 |
 |---|---|
 | 可显示的类型（图片/视频/PDF） | **直接显示**；工具条出现「↓」按钮，点一下就把当前页存进下载目录（`ui.download` 是同一个实现） |
-| 不可显示的类型，且那个标签页是**为它而开**的 | 标签页换成**下载结果页** `renderer/download.html`：文件名 / 大小 / 类型 / 图片缩略图 / 进度条 /「打开」「在 Finder 中显示」「复制路径」 |
-| 页面里点导出（页面不会被顶掉） | 页面保持不动；工具条出现 **「↓ 已下载 xxx」** 回执（8 秒），点一下在 Finder 中显示 |
+| 不可显示的类型，且那个标签页是**为它而开**的 | 标签页换成**下载结果页** `renderer/download.html`：文件名 / 大小 / 类型 / 图片缩略图 / 进度条 /「打开」「在 文件夹中显示」「复制路径」 |
+| 页面里点导出（页面不会被顶掉） | 页面保持不动；工具条出现 **「↓ 已下载 xxx」** 回执（8 秒），点一下在 文件夹中显示 |
 
 判据是"这个标签页还停在占位页吗"（`mediaDoc.isPlaceholderUrl`）：停在占位页说明它
 从没加载成功过，接管它没有任何代价；而页面里点"导出 CSV"时标签页上是真实页面，
 **绝不能**动它。
 
+### 保存位置、命名和历史
+
+下载是浏览器级资源，不属于发起下载的某一个标签页：
+
+- 默认目录使用 Electron 的 app.getPath(downloads)，即当前操作系统用户的标准下载目录；用户可在工具栏的「下载记录」页用系统文件夹选择器修改，选择结果保存在 userData/download-history.json，下次启动继续使用。
+- AI_BROWSER_DOWNLOAD_DIR 仍作为部署/管理员显式覆盖项；设置它时优先于界面保存的目录。
+- 每个下载直接保存到所选目录根部，不再创建 tab ID 数字目录。并发同名文件使用 name (1).ext 等确定性后缀；文件名中的路径分隔、控制字符和 Windows 保留设备名会被规范化；来源 URL 去掉 query/hash，data URL 不保存正文内容。
+- DownloadMonitor 按浏览器全局记录所有 Session 的下载，最多保留最近 500 条；关闭标签不会删除历史或文件。应用重启后，未结束的记录标记为 interrupted，不冒充完成。
+- will-download / updated / done 是唯一生命周期来源。管理页用事件推送进度，已知总大小显示真实百分比，未知总大小显示不确定进度；取消只作用于仍活动的 DownloadItem。文件被用户从磁盘删除后，历史保留并明确显示文件不存在。
+
+管理页只负责历史和操作，不复制或移动用户文件，也不承担下载缓存清理。旧版已经生成的 tab ID 文件夹原地保留，不自动迁移或删除。
+
+
 ### `dl:*` 通道的边界
 
-下载结果页要「打开文件」「在 Finder 中显示」，但标签页的 `preload` 挂在**每个**
+下载结果页要「打开文件」「在文件夹中显示」，但标签页的 `preload` 挂在**每个**
 页面的 window 上（包括任意站点）。所以：
 
-- `dl:record` / `dl:open` / `dl:reveal` 在 `main/index.js` 里校验 `sender.getURL()`
-  是**我们自己的 renderer 页面**（`mediaDoc.isChromePageUrl`），站点页面调用一律返回
-  `{found:false}`；
-- 路径还必须落在下载目录之内（`insideDownloads`）—— 否则任意站点都能让浏览器
-  "打开/高亮"用户下载过的文件。
+- dl:record / dl:open / dl:reveal 只允许我们自己的 renderer 页面调用（mediaDoc.isChromePageUrl）；站点页面调用一律拒绝；
+- 全局 dl:list / dl:cancel / dl:choose-directory / dl:open-directory 只允许 downloads_manager.html 调用；
+- dl:open / dl:reveal 还必须匹配 DownloadMonitor 历史中的精确文件路径，不能只因位于某个下载目录就放行。
 
-回归：`npm run download`（23 断言，自带 fixture）：图片带 attachment 必须显示且不产生
+回归：`npm run download`（31 断言，自带 fixture）：图片带 attachment 必须显示且不产生
 下载记录、zip 必须下载且标签页变成结果页、就地下载不许顶掉页面、本来就 inline 的
 图片照旧显示、`ui.download` 能把正在显示的图片存成文件。**负向验证做过**：
 `AI_BROWSER_MEDIA_INLINE=0` 跑同一套件，D1 四条全红（`cert.png` 变成下载、导航不提交）。
@@ -1188,7 +1199,7 @@ node bin/ai-browser.cjs call ui.errors '{"limit":20}'   # 找 kind=captcha_wall 
 | `AI_BROWSER_GPU` | `auto` | `on`/`off` 强制硬件或软件合成。`auto` = 默认硬件加速；连续两次 GPU 进程崩溃（2 分钟内）写 `~/.ai-browser/.gpu-off` 并自动重启到软件合成 |
 | `AI_BROWSER_MEDIA_INLINE` | 开 | `0` 关闭"图片/音视频/PDF 即使带 `Content-Disposition: attachment` 也按内容类型显示"，回到"一律当下载"。用于二分"某站点的显示问题是不是这条钩子造成的" |
 | `AI_BROWSER_START_HIDDEN` | 关 | `1` = 后台模式：进程起来但**不出窗口**（无人值守）。Dock 图标点击或 `ui.window{visible:true}` 随时把窗口叫回来；所有页面能力不受影响 |
-| `AI_BROWSER_DOWNLOAD_DIR` | `<userData>/downloads` | 下载落盘根目录（每 tab 一个子目录） |
+| `AI_BROWSER_DOWNLOAD_DIR` | 操作系统 Downloads | 显式覆盖下载根目录；默认使用 `app.getPath('downloads')`，用户选择的目录保存在 `download-history.json` |
 | `AI_BROWSER_TAB_LIMIT` | 8 | 每个 agent 组的标签页上限（人的组不限）。`ui.new_tab` 超了**拒绝**并给可关清单；页面自己弹窗超了则牺牲一页，没有可牺牲的就允许超限 |
 | `AI_BROWSER_BG_MUTE` | 开 | `0`/`off` 关掉"agent 的后台页不出声"。开着时除"人眼前那一页"和"人的组"一律 `setAudioMuted(true)` —— 按住的是**输出增益**，不是播放，`currentTime` 照旧前进，所以这条规则不会把 agent 眼里的页面变成"卡住" |
 | `AI_BROWSER_INPUT_FOCUS` | 开 | `0`/`off` 只关掉"给收不到输入的那一页补一发焦点伪造"，**不**关掉"别说谎"：量到 hidden 而没补救时照样回 `success:false` + `input_blocked:true`，而不是旧的 `success:true`。留着它的唯一用途是二分定位（怀疑焦点伪造本身把某一站点的前后台逻辑带偏时）。判据、实测过的杠杆清单与失败形状见"受信输入的路由"一节 |

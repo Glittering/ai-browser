@@ -2,7 +2,7 @@
 //
 // 事故（2026-10-27，用户报）：省级教师继续教育平台 →「证书下载」→ 标签页停在
 // 「正在打开…」，下面挂着一坨 png URL，永远不动。文件其实下载成功了，落在
-// ~/.ai-browser/downloads/<tab>/ 里，但界面上零回执 —— 人只能判断成"卡住了"。
+// 新版直接保存到用户选择的下载目录根部，不再使用 tab ID 子目录。
 //
 // 两个独立的原因，本套件各钉一组：
 //   D1 服务端用 `Content-Disposition: attachment` 送一张 png。以前浏览器把它当
@@ -22,6 +22,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const guard = require('./_spawn_guard.cjs');
+const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
 const { Browser } = require(path.join(ROOT, 'tools/browser.cjs'));
@@ -38,6 +39,7 @@ const PNG = Buffer.from(
 );
 // 假 zip：足够大，能看出"落盘的是同一个东西"。
 const ZIP = Buffer.alloc(64 * 1024, 0x5a);
+const SLOW_SIZE = 512 * 1024;
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>download fixture</title>
 <style>body{font:14px/1.7 -apple-system,sans-serif;padding:24px}a{display:block;margin:8px 0}</style>
@@ -48,6 +50,8 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>download f
 <a id="inline" href="/inline.png" target="_blank">普通图片（inline）</a>
 <a id="same" href="/pkg-same.zip">就地下载（不开新标签）</a>
 </body></html>`;
+
+const IFRAME_PAGE = "<!doctype html><html><head><meta charset=\"utf-8\"><title>iframe download fixture</title></head>\n<body><button id=\"download-trigger\">保存图片</button><script>\ndocument.getElementById('download-trigger').addEventListener('click', () => {\n  Promise.resolve().then(() => new Promise((resolve) => setTimeout(resolve, 50))).then(() => {\n    const frame = document.createElement('iframe');\n    frame.style.display = 'none';\n    document.body.appendChild(frame);\n    frame.contentWindow.location.href = '/frame-attachment';\n  });\n});\n</script></body></html>";
 
 let PASS = 0, FAIL = 0;
 const fails = [];
@@ -69,12 +73,48 @@ function startServer() {
         res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
         return res.end(PNG);
       }
+      if (url === '/iframe-page') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(IFRAME_PAGE);
+      }
+      if (url === '/frame-attachment') {
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'no-store',
+          'Content-Disposition': 'attachment; filename="frame-export.png"',
+        });
+        return res.end(PNG);
+      }
       if (url === '/pkg.zip' || url === '/pkg-same.zip') {
         res.writeHead(200, {
           'Content-Type': 'application/zip', 'Cache-Control': 'no-store',
           ...attach(path.basename(url)),
         });
         return res.end(ZIP);
+      }
+      if (url === '/slow.zip') {
+        res.writeHead(200, {
+          'Content-Type': 'application/zip', 'Cache-Control': 'no-store',
+          'Content-Length': String(SLOW_SIZE),
+          ...attach('slow.zip'),
+        });
+        let sent = 0;
+        const timer = setInterval(() => {
+          const size = Math.min(16 * 1024, SLOW_SIZE - sent);
+          if (size <= 0) {
+            clearInterval(timer);
+            res.end();
+            return;
+          }
+          sent += size;
+          res.write(Buffer.alloc(size, 0x53));
+          if (sent >= SLOW_SIZE) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 80);
+        res.on('close', () => clearInterval(timer));
+        return;
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(PAGE);
@@ -135,6 +175,27 @@ async function downloads(b, tab) {
   return r.downloads || [];
 }
 
+async function managerState(b, tab) {
+  const r = unwrap(await b.call('ui.evaluate', {
+    tab,
+    js: 'JSON.stringify({href:location.href,dir:(document.getElementById("directory")||{}).textContent||"",active:[...document.querySelectorAll("#active-list .filename")].map(x=>x.textContent),activeText:(document.getElementById("active-list")||{}).textContent||"",history:[...document.querySelectorAll("#history-list .filename")].map(x=>x.textContent),historyText:(document.getElementById("history-list")||{}).textContent||""})',
+  }));
+  const raw = r && r.value !== undefined ? r.value : r;
+  return typeof raw === 'string' ? JSON.parse(raw) : raw;
+}
+
+async function waitManager(b, tab, predicate, timeoutMs = 12000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const state = await managerState(b, tab);
+      if (state && predicate(state)) return state;
+    } catch (_) {}
+    await sleep(100);
+  }
+  return null;
+}
+
 /** 轮询到某个 tab 出现 completed 的下载记录。 */
 async function waitDownload(b, tab, timeoutMs = 15000) {
   const t0 = Date.now();
@@ -183,6 +244,7 @@ async function main() {
     check('D2 产生了下载记录', !!rec, JSON.stringify(await downloads(b, zipTab)));
     check('D2 状态 completed', !!rec && rec.state === 'completed', rec && rec.state);
     check('D2 文件真的落盘了', !!rec && fs.existsSync(rec.path), rec && rec.path);
+    check('D2 文件直接位于下载目录（不再创建 tab ID 数字目录）', !!rec && path.dirname(rec.path) === child.__downloadDir, rec && rec.path);
     check('D2 落盘大小与响应一致', !!rec && fs.existsSync(rec.path) && fs.statSync(rec.path).size === ZIP.length,
       rec && String(fs.existsSync(rec.path) ? fs.statSync(rec.path).size : 'missing'));
 
@@ -200,7 +262,7 @@ async function main() {
     const raw = dom && dom.value !== undefined ? dom.value : dom;
     const d = typeof raw === 'string' ? JSON.parse(raw) : raw;
     check('D2 结果页显示了文件名', !!d && d.name === 'pkg.zip', d && d.name);
-    check('D2 结果页有「打开 / 在 Finder 中显示」', !!d && d.buttons.length >= 3, d && JSON.stringify(d.buttons));
+    check('D2 结果页有「打开 / 在文件夹中显示」', !!d && d.buttons.length >= 3, d && JSON.stringify(d.buttons));
     check('D2 结果页标出大小（64KB 的假 zip）', !!d && /KB/.test(d.meta), d && d.meta);
   }
 
@@ -242,6 +304,67 @@ async function main() {
       rec && rec.path);
     const s = await waitUrl(b, imgTab, (x) => x.href.endsWith('/cert.png'));
     check('D5 页面仍然是那张图（下载不该顶掉正在看的文档）', !!s && s.ct === 'image/png', s && s.href);
+  }
+
+  // ---- D6：全局下载管理、实时进度、跨 tab 历史 ----
+  console.log('\n[D6] 全局下载管理页：跨标签历史 + 实时下载进度 + 完成状态');
+  {
+    const managerUrl = pathToFileURL(path.join(ROOT, 'src/renderer/downloads_manager.html')).href;
+    const managerTab = unwrap(await b.call('ui.new_tab', { url: managerUrl })).tab;
+    const initial = await waitManager(b, managerTab, (state) =>
+      state.href.indexOf('/renderer/downloads_manager.html') >= 0 &&
+      state.dir === child.__downloadDir);
+    check('D6 内部下载管理页能加载并读取真实下载目录', !!initial, initial && initial.dir);
+    check('D6 已关闭来源标签的下载仍出现在全局历史',
+      !!initial && initial.history.includes('pkg-same.zip'),
+      initial && JSON.stringify(initial.history));
+
+    const slowTab = unwrap(await b.call('ui.new_tab', { url: base + '/slow.zip' })).tab;
+    const active = await waitManager(b, managerTab, (state) =>
+      state.active.includes('slow.zip') && /%/.test(state.activeText), 10000);
+    check('D6 慢速下载在管理页实时出现，并显示真实百分比',
+      !!active, active && active.activeText.slice(0, 180));
+
+    const rec = await waitDownload(b, slowTab, 15000);
+    check('D6 慢速下载真实完成', !!rec && rec.state === 'completed', rec && rec.state);
+    check('D6 慢速文件位于下载目录根部',
+      !!rec && path.dirname(rec.path) === child.__downloadDir, rec && rec.path);
+    check('D6 慢速文件字节数完整',
+      !!rec && fs.existsSync(rec.path) && fs.statSync(rec.path).size === SLOW_SIZE,
+      rec && rec.path);
+
+    const finished = await waitManager(b, managerTab, (state) =>
+      state.history.includes('slow.zip') && !state.active.includes('slow.zip'));
+    check('D6 完成事件自动把任务移入历史，不需手动刷新',
+      !!finished, finished && JSON.stringify({ active: finished.active, history: finished.history.slice(0, 5) }));
+    unwrap(await b.call('ui.close_tab', { tab: slowTab }));
+    unwrap(await b.call('ui.close_tab', { tab: managerTab }));
+  }
+
+  // ---- D7: hidden iframe attachment (generic browser download case) ----
+  console.log('\\n[D7] page click asynchronously creates a hidden iframe for an attachment');
+  {
+    const tab = unwrap(await b.call('ui.new_tab', { url: base + '/iframe-page' })).tab;
+    const ready = await waitUrl(b, tab, (x) => x.href.endsWith('/iframe-page') && x.rs === 'complete');
+    check('D7 iframe fixture page loaded', !!ready, ready && ready.href);
+
+    const clicked = unwrap(await b.call('ui.act', {
+      tab, action: 'click', target: 'download-trigger',
+    }));
+    check('D7 save button received a trusted click', !!clicked && clicked.success === true,
+      clicked && JSON.stringify(clicked));
+
+    const rec = await waitDownload(b, tab, 5000);
+    check('D7 hidden iframe attachment enters DownloadMonitor',
+      !!rec && rec.state === 'completed', rec && JSON.stringify({
+        filename: rec.filename, state: rec.state, path: rec.path,
+      }));
+    check('D7 attachment saved intact without replacing the source page',
+      !!rec && fs.existsSync(rec.path) && fs.statSync(rec.path).size === PNG.length,
+      rec && rec.path);
+    const stillThere = await waitUrl(b, tab, (x) => x.href.endsWith('/iframe-page'));
+    check('D7 original page remains in place', !!stillThere, stillThere && stillThere.href);
+    unwrap(await b.call('ui.close_tab', { tab }));
   }
 
   console.log(`\n==== PASS=${PASS} FAIL=${FAIL} ====`);

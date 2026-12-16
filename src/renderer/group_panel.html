@@ -19,8 +19,8 @@
     user-select: none;
     display: flex; flex-direction: column;
   }
-  /* 圆角靠 border-radius + 透明底，但 WebContentsView 的底色不一定是透明 ——
-     边缘留一圈同色底，即使圆角被底色填掉，看起来也只是"方一点"，不会出现白角。 */
+  /* WebContentsView 的原生底色必须透明；面板的深色底与边框只由 body 绘制，
+     这样 border-radius 外的区域才能真正透出底下内容，四角完整。 */
 
   #head {
     display: flex; align-items: center; gap: 6px; flex: none;

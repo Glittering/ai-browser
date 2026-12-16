@@ -115,6 +115,7 @@ describe('占位页与自家页面判定', () => {
   });
   it('自家界面页（dl:* 通道只对它们放行）', () => {
     expect(isChromePageUrl('file:///a/src/renderer/download.html?name=x')).toBe(true);
+    expect(isChromePageUrl("file:///a/src/renderer/downloads_manager.html")).toBe(true);
     expect(isChromePageUrl('file:///a/src/renderer/tab_bar.html')).toBe(true);
     expect(isChromePageUrl('https://evil.example/renderer/download.html')).toBe(false);
     expect(isChromePageUrl('https://x.com/')).toBe(false);

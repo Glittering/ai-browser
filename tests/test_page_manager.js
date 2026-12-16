@@ -307,6 +307,56 @@ describe('PageManager 真的能构造起来（闸门）', () => {
     expect(view.opts.webPreferences.contextIsolation).toBe(true);
     expect(view.opts.webPreferences.nodeIntegration).toBe(false);
   });
+
+  it('PM-2f 派生新标签插在来源标签之后，而不是整个标签栏末尾', () => {
+    const opener = pm.newTab('https://opener.example/');
+    const unrelated = pm.newTab('https://unrelated.example/', { show: false });
+    const child = pm.newTab('https://child.example/', {
+      show: false,
+      insertAfterTabId: opener,
+    });
+
+    expect([...pm.tabs.keys()]).toEqual([opener, child, unrelated]);
+    expect(pm.listTabs().map(tab => tab.id)).toEqual([opener, child, unrelated]);
+  });
+
+  it('PM-2c 页面 WebContents 获得焦点时只通知当前活动标签', () => {
+    const onPageFocus = vi.fn();
+    pm.onPageFocus = onPageFocus;
+    const active = pm.newTab('https://active.example/');
+    const background = pm.newTab('https://background.example/', { show: false });
+
+    pm.tabs.get(background).webContents.emit('focus');
+    expect(onPageFocus).not.toHaveBeenCalled();
+
+    pm.setActive(background);
+    pm.tabs.get(background).webContents.emit('focus');
+    expect(onPageFocus).toHaveBeenLastCalledWith(background);
+
+    pm.tabs.get(active).webContents.emit('focus');
+    expect(onPageFocus).toHaveBeenCalledTimes(1);
+  });
+
+  it('PM-2e 下载管理页是单例，重复点击只切回现有页面', () => {
+    const first = pm.openDownloadsManager();
+    expect(first).toBeTruthy();
+    expect(pm.tabs.get(first).webContents.getURL()).toContain('/renderer/downloads_manager.html');
+    expect(pm.tabs.size).toBe(1);
+
+    const second = pm.openDownloadsManager();
+    expect(second).toBe(first);
+    expect(pm.tabs.size).toBe(1);
+    expect(pm.activeTab).toBe(first);
+  });
+
+  it('PM-2d 新标签登记完成后同步通知 UI，不依赖轮询发现', () => {
+    const onTabCreated = vi.fn();
+    pm.onTabCreated = onTabCreated;
+    const tid = pm.newTab('https://new.example/');
+    expect(pm.tabs.has(tid)).toBe(true);
+    expect(onTabCreated).toHaveBeenCalledTimes(1);
+    expect(onTabCreated).toHaveBeenCalledWith(tid);
+  });
 });
 
 describe('screenshot 附属元数据探测', () => {
@@ -705,6 +755,7 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
 
   it('PM-33b 那一页真有了文档才收成标签页（首个非 blank 导航提交时）', () => {
     const opener = pm.newTab('https://a.example/');
+    const unrelated = pm.newTab('https://unrelated.example/', { show: false });
     const wc = pm.tabs.get(opener).webContents;
     const base = pm.listTabs().length;
     const guest = new (wc.constructor)();
@@ -732,7 +783,8 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     guest.emit('did-navigate', {}, 'https://login.example/x');
     const tabs = pm.listTabs();
     expect(tabs.length, '提交后必须成一页').toBe(base + 1);
-    const fresh = tabs[tabs.length - 1];
+    const fresh = tabs.find(tab => tab.id !== opener && tab.id !== unrelated);
+    expect(tabs.map(tab => tab.id), 'window.open 子标签必须紧跟 opener').toEqual([opener, fresh?.id, unrelated]);
     const view = pm.tabs.get(fresh.id);
     expect(view.webContents, '★ 收编的是内核建的那个 webContents（不是新建一个）').toBe(guest);
     expect(view.opts.webPreferences, '接管现有 guest 时必须原样保留 Electron 最终合并的全部 WebPreferences')

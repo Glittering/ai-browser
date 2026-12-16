@@ -25,6 +25,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 鼠标离开面板后等一小会儿再收。不加这段，从 pill 移到面板、或从面板移回 pill
 // 时中间那一瞬的 mouseleave 会把面板闪掉（两个视图之间的过界必然产生一次 leave）。
 const LEAVE_GRACE_MS = 220;
+const PANEL_BORDER_RADIUS = 8;
 
 /**
  * @param {object} deps
@@ -36,8 +37,10 @@ export function createGroupPanel(deps) {
   const getWindow = deps.getWindow;
   const getPageManager = deps.getPageManager;
   const onState = deps.onState || (() => {});
+  const getCursorScreenPoint = deps.getCursorScreenPoint || null;
 
   let view = null;
+  let nativeBorderRadiusApplied = false;
   let visible = false;
   let group = null;
   let mode = 'list';
@@ -89,8 +92,12 @@ export function createGroupPanel(deps) {
       view = createView({
         webPreferences: { contextIsolation: false, nodeIntegration: true },
       });
-      // 不透明底色：面板的边缘在加载瞬间若露出页面，会闪一下白。
-      try { view.setBackgroundColor('#202021'); } catch { /* 老内核没有这个方法 */ }
+      // 圆角必须施加在原生 View 上，而不只是 HTML body。
+      // WebContentsView 继承 Electron.View；setBorderRadius 会裁剪原生表面本身。
+      // 只用 CSS border-radius 会留下矩形 native surface，透明背景也不能代替原生裁剪。
+      view.setBackgroundColor('#202021');
+      view.setBorderRadius(PANEL_BORDER_RADIUS);
+      nativeBorderRadiusApplied = true;
       attach(win, view);
       view.webContents.loadFile(path.join(__dirname, '../renderer/group_panel.html'));
       // 第一次打开时视图还在加载，push() 必然落空 —— 加载完补一次，
@@ -219,11 +226,30 @@ export function createGroupPanel(deps) {
 
   function place(size) {
     if (!view) return;
-    try { view.setBounds({ x: size.x, y: size.y, width: size.width, height: size.height }); }
-    catch { /* 视图正在销毁 */ }
+    const next = { x: size.x, y: size.y, width: size.width, height: size.height };
+    // setBounds 即使给出相同矩形也会进入原生 view 层。refresh() 可能由导航、
+    // 标题更新等频繁触发；无变化时不碰原生层，避免无意义的命中区/合成层抖动。
+    try {
+      const current = view.getBounds();
+      if (!current || current.x !== next.x || current.y !== next.y ||
+          current.width !== next.width || current.height !== next.height) {
+        view.setBounds(next);
+      }
+    } catch {
+      try { view.setBounds(next); } catch { /* 视图正在销毁 */ }
+    }
     const win = windowUsable();
-    // 置顶：页面被 setActive 提上来时会盖住面板，每次摆位置都顺手提一次。
-    if (win) { try { raise(win, view); } catch { /* 已销毁 */ } }
+    // 只在确实被别的视图盖住时才置顶。重复 addChildView 会重排原生视图树，
+    // 没有必要每次 refresh 都做一遍（鼠标正在面板上时尤其不应该）。
+    if (win) {
+      let alreadyTop = false;
+      try {
+        const children = win.contentView && win.contentView.children;
+        alreadyTop = Array.isArray(children) && children.length > 0 &&
+          children[children.length - 1] === view;
+      } catch { /* 旧内核或窗口销毁中：按未置顶处理 */ }
+      if (!alreadyTop) { try { raise(win, view); } catch { /* 已销毁 */ } }
+    }
   }
 
   /**
@@ -322,11 +348,49 @@ export function createGroupPanel(deps) {
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
   }
 
-  /** 鼠标离开面板：给一小段宽限，期间 enter() 可以取消。 */
+  /**
+   * 鼠标离开面板：给一小段宽限，期间 enter() 可以取消。
+   *
+   * 标签栏与面板属于两个独立 WebContents；它们发出的 enter/leave IPC 之间
+   * 没有跨发送方的全局顺序保证。迟到的 leave 可能排在 enter 后面到达。
+   * 所以定时器到期不能只相信历史事件，必须检查此刻的真实鼠标位置。
+   */
+  function cursorKeepsPanelOpen() {
+    if (typeof getCursorScreenPoint !== 'function' || !view) return false;
+    const win = windowUsable();
+    if (!win) return false;
+    try {
+      const point = getCursorScreenPoint();
+      const content = win.getContentBounds();
+      const bounds = view.getBounds();
+      if (!point || !content || !bounds) return false;
+      const x = Number(point.x) - Number(content.x || 0);
+      const y = Number(point.y) - Number(content.y || 0);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+
+      const overPanel =
+        x >= bounds.x && x < bounds.x + bounds.width &&
+        y >= bounds.y && y < bounds.y + bounds.height;
+      // 标签栏与面板是两个原生视图。面板离开后回到标签行时也必须保留；
+      // TOP 正是面板顶边（标签行下沿），因此 [0, TOP) 是触发区的稳定几何边界。
+      const overTriggerRow =
+        x >= 0 && x < content.width &&
+        y >= 0 && y < groupPanel.TOP;
+      return overPanel || overTriggerRow;
+    } catch {
+      return false;
+    }
+  }
+
   function scheduleHide() {
     if (!visible) return;
     cancelHide();
-    hideTimer = setTimeout(() => { hideTimer = null; hide(); }, LEAVE_GRACE_MS);
+    hideTimer = setTimeout(() => {
+      hideTimer = null;
+      // 迟到/乱序的 leave 不得关闭鼠标当前仍处于面板或标签行触发区。
+      if (cursorKeepsPanelOpen()) return;
+      hide();
+    }, LEAVE_GRACE_MS);
   }
 
   /**
@@ -452,6 +516,7 @@ export function createGroupPanel(deps) {
       platform: process.platform,
       electron: process.versions && process.versions.electron,
       bounds, mode, group, group_label: null,
+      native_border_radius: nativeBorderRadiusApplied ? PANEL_BORDER_RADIUS : null,
       dom: d,
       // 渲染层报回来的量测 + 据此拟合的高度：出问题时先看这两项
       measured: lastMeasure,
@@ -488,6 +553,7 @@ export function createGroupPanel(deps) {
       try { bounds = view && view.getBounds ? view.getBounds() : null; } catch { bounds = null; }
       return {
         open: visible ? group : null, mode: visible ? mode : 'list', bounds,
+        native_border_radius: nativeBorderRadiusApplied ? PANEL_BORDER_RADIUS : null,
         measured: lastMeasure, fit: lastFit, scrolls: lastScrolls,
         thumbs: { ...thumbStats },
       };

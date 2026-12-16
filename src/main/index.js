@@ -1,6 +1,6 @@
 // main/index.js — Electron entry v5 (multi-tab, real UI)
 // One process, one WS server, multiple tabs with real tab bar.
-import { app, BrowserWindow, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage, Menu, clipboard } from 'electron';
 import { createView, attach, detach, raise } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -31,6 +31,7 @@ import { classifyShowReason, describeShowUrl } from '../shared/window_show.js';
 // 判据只能 grep 源码 —— 实测监听累到 3 个时测试照样全绿。
 import navFollow from '../shared/nav_follow.cjs';
 const { createNavFollower } = navFollow;
+import { createApplicationMenuTemplate, bindTextEditingContextMenu, bindPageContextMenu, createBrowserShortcutActions, toggleWebContentsDevTools, setWebContentsDevToolsMode } from './desktop_menu.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -222,6 +223,7 @@ function createTabBarView() {
   const view = createView({
     webPreferences: { contextIsolation: false, nodeIntegration: true },
   });
+  bindTextEditingContextMenu({ webContents: view.webContents, Menu, window: mainWindow });
   attach(mainWindow, view);
   try {
     const cb = mainWindow.getContentBounds();
@@ -752,6 +754,129 @@ function createWindow() {
 
   // Init PageManager
   pageManager = PageManager.getInstance(mainWindow);
+  // 进度明细只推给下载管理页；工具栏徽标只在活动任务数量变化时刷新。
+  let activeDownloadCount = pageManager.downloadMonitor.activeCount();
+  pageManager.onDownloadChange = () => {
+    const nextCount = pageManager.downloadMonitor.activeCount();
+    if (nextCount !== activeDownloadCount) {
+      activeDownloadCount = nextCount;
+      pushNavState();
+    }
+  };
+  // Chrome UI 只订阅两个浏览器交互边界：页面重新获得键盘焦点、真实标签创建完成。
+  // 不等轮询发现新 tab；页面 focus 也负责把地址栏编辑态交还给页面。
+  pageManager.onPageFocus = (tabId) => {
+    if (!pageManager || tabId !== pageManager.activeTab) return;
+    try {
+      if (isAlive(tabBarView)) tabBarView.webContents.send('nav:page-focused', tabId);
+    } catch (_) { /* tab bar 正在重建 */ }
+    pushNavState();
+  };
+  pageManager.onTabCreated = (tabId) => {
+    const view = pageManager.tabs.get(tabId);
+    if (view && view.webContents) {
+      const wc = view.webContents;
+      bindPageContextMenu({
+        webContents: wc,
+        Menu,
+        window: mainWindow,
+        actions: {
+          canGoBack: () => !wc.isDestroyed() && (wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack()),
+          canGoForward: () => !wc.isDestroyed() && (wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward()),
+          onBack: () => pageManager.back(tabId),
+          onForward: () => {
+            if (wc.isDestroyed()) return false;
+            const history = wc.navigationHistory;
+            if (history && history.canGoForward()) { history.goForward(); return true; }
+            if (wc.canGoForward()) { wc.goForward(); return true; }
+            return false;
+          },
+          onReload: () => { if (!wc.isDestroyed()) wc.reload(); },
+          onCopyLink: (url) => clipboard.writeText(String(url || '')),
+          onOpenLink: (url) => {
+            let target;
+            try { target = new URL(String(url || '')); } catch { return false; }
+            if (!['http:', 'https:'].includes(target.protocol)) return false;
+            const group = pageManager.groupOfTab(tabId);
+            const capacity = pageManager.canOpenInGroup(group);
+            if (!capacity.allowed) {
+              notifyTabBar('无法打开链接：', `标签组已满（${capacity.count}/${capacity.limit}）`);
+              return false;
+            }
+            const meta = pageManager.groupMeta(group);
+            const created = pageManager.newTab(target.href, {
+              group,
+              profile: meta && meta.profile ? meta.profile : undefined,
+              show: false,
+              insertAfterTabId: tabId,
+            });
+            refreshTabBar();
+            return created;
+          },
+        },
+      });
+    }
+    refreshTabBar();
+  };
+
+  // Browser shortcuts are application-menu accelerators. This keeps them
+  // working while focus is inside either the page view or the address bar.
+  const browserShortcutActions = createBrowserShortcutActions({
+    pageManager,
+    getActiveWebContents: activeWebContents,
+    newTab: () => {
+      const result = handleTabNew({
+        pageManager,
+        startUrl: START_URL,
+        notify: (msg) => notifyTabBar('无法新建标签页：', msg),
+      }, undefined);
+      refreshTabBar();
+      return result;
+    },
+    newPrivateTab: () => {
+      try {
+        const tabId = pageManager.newPrivateTab(START_URL);
+        refreshTabBar();
+        return tabId;
+      } catch (error) {
+        notifyTabBar('无法新建无痕标签页：', String((error && error.message) || error));
+        return false;
+      }
+    },
+    refreshTabBar,
+    focusAddressBar: () => {
+      const chrome = ensureTabBarAlive(false);
+      if (!isAlive(chrome)) return false;
+      try {
+        chrome.webContents.focus();
+        chrome.webContents.send('nav:focus-address');
+        return true;
+      } catch { return false; }
+    },
+    closeWindow: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      mainWindow.close();
+      return true;
+    },
+    openDownloads: () => pageManager.openDownloadsManager(),
+    hideGroupPanel: () => { if (groupPanel) groupPanel.hide(); },
+  });
+
+  // Native application menu: these accelerators override Electron's generic
+  // window-close behavior so Command+W closes a tab, not the whole browser.
+  try {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(createApplicationMenuTemplate({
+      platform: process.platform,
+      appName: APP_DISPLAY_NAME,
+      onToggleDevTools: toggleActiveDevTools,
+      onSetDevToolsMode: setActiveDevToolsMode,
+      actions: browserShortcutActions,
+    })));
+  } catch (error) {
+    recordError('application_menu_setup_failed', {
+      error: String((error && error.message) || error).slice(0, 240),
+    });
+  }
   // 页面背板：一层不透明 View，z 序固定在后台标签页之上、活动页之下。
   //
   // 为什么是结构性的：所有标签页视图都挂在同一块 bounds 上，靠 z 序决定谁可见。
@@ -813,6 +938,7 @@ function createWindow() {
   groupPanel = createGroupPanel({
     getWindow: () => mainWindow,
     getPageManager: () => pageManager,
+    getCursorScreenPoint: () => screen.getCursorScreenPoint(),
     // 状态回推给标签栏 —— pill 的高亮必须跟着**真实**状态走
     // （Esc、鼠标移出、组被回收都会改它，标签栏自己是猜不到这些的）。
     onState: () => pushPanelState(),
@@ -1051,28 +1177,33 @@ function createWindow() {
     if (!pageManager) return;
     pageManager.downloadCurrent(pageManager.activeTab);
   });
+  ipcMain.on('nav:downloads', () => {
+    if (!pageManager) return;
+    pageManager.openDownloadsManager();
+    refreshTabBar();
+  });
 
   // === 下载结果页（renderer/download.html）===
   //
   // ⚠️ `__ai_browser__.dl` 挂在每个标签页的 window 上（含站点页面），所以这里
-  // 必须自己把门：只受理我们自己的界面页，并且路径必须在下载目录之内。
-  // 少了这道门，任意站点都能让浏览器"打开/在 Finder 里高亮"用户下载过的文件。
+  // 必须自己把门：只受理我们自己的界面页，并且路径必须出现在下载历史里。
+  // 少了这道门，任意站点都能让浏览器打开或定位任意本地文件。
   const isChromeSender = (event) => {
     try { return mediaDoc.isChromePageUrl(event.sender.getURL()); } catch (_) { return false; }
   };
-  const insideDownloads = (p) => {
-    try {
-      const base = path.resolve(pageManager.downloadMonitor.baseDir);
-      const abs = path.resolve(String(p || ''));
-      return abs === base || abs.startsWith(base + path.sep);
-    } catch (_) { return false; }
+  const isDownloadManager = (event) => {
+    try { return (event.sender.getURL() || '').includes('/renderer/downloads_manager.html'); }
+    catch (_) { return false; }
+  };
+  const knownDownload = (p) => {
+    try { return pageManager.downloadMonitor.hasPath(p); } catch (_) { return false; }
   };
   ipcMain.handle('dl:record', (event) => {
     if (!isChromeSender(event)) return { found: false };
     const tab = pageManager._tabIdOfWebContents(event.sender);
     if (tab === undefined) return { found: false };
     const list = pageManager.downloadMonitor.list(tab).downloads || [];
-    const rec = list[list.length - 1];
+    const rec = list[0]; // DownloadMonitor.list() is newest-first.
     if (!rec) return { found: false };
     const out = {
       found: true,
@@ -1088,13 +1219,44 @@ function createWindow() {
     }
     return out;
   });
+  ipcMain.handle('dl:list', (event) => {
+    if (!isDownloadManager(event)) return { ok: false, error: 'forbidden' };
+    return pageManager.downloadMonitor.list();
+  });
+  ipcMain.handle('dl:cancel', (event, id) => {
+    if (!isDownloadManager(event)) return { ok: false, error: 'forbidden' };
+    return pageManager.downloadMonitor.cancel(id);
+  });
+  ipcMain.handle('dl:choose-directory', async (event) => {
+    if (!isDownloadManager(event)) return { ok: false, error: 'forbidden' };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择下载保存位置',
+      defaultPath: pageManager.downloadMonitor.baseDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths || !result.filePaths[0]) {
+      return { ok: false, cancelled: true };
+    }
+    return pageManager.downloadMonitor.setDirectory(result.filePaths[0]);
+  });
+  ipcMain.handle('dl:open-directory', async (event) => {
+    if (!isDownloadManager(event)) return { ok: false, error: 'forbidden' };
+    try {
+      const dir = pageManager.downloadMonitor.baseDir;
+      fs.mkdirSync(dir, { recursive: true });
+      const error = await shell.openPath(dir);
+      return error ? { ok: false, error } : { ok: true, dir };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message || error) };
+    }
+  });
   ipcMain.on('dl:open', (event, p) => {
-    if (!isChromeSender(event) || !insideDownloads(p)) return;
+    if (!isChromeSender(event) || !knownDownload(p)) return;
     try { if (fs.existsSync(p)) shell.openPath(p).catch(() => {}); } catch (_) { /* ignore */ }
   });
   ipcMain.on('dl:reveal', (event, p) => {
-    if (!isChromeSender(event) || !insideDownloads(p)) return;
-    try { shell.showItemInFolder(p); } catch (_) { /* ignore */ }
+    if (!isChromeSender(event) || !knownDownload(p)) return;
+    try { if (fs.existsSync(p)) shell.showItemInFolder(p); } catch (_) { /* ignore */ }
   });
 
   // 错误页的「返回」：页面自己 history.back() 会正好落回那条打不开的失败条目
@@ -1588,6 +1750,37 @@ function activeWebContents() {
   return view.webContents;
 }
 
+/** Toggle DevTools for the page the person is currently viewing. */
+function toggleActiveDevTools(mode = 'right') {
+  const wc = activeWebContents();
+  try {
+    return toggleWebContentsDevTools(wc, mode);
+  } catch (error) {
+    try {
+      recordError('devtools_toggle_failed', {
+        mode,
+        error: String((error && error.message) || error).slice(0, 240),
+      });
+    } catch { /* diagnostics must never block browser controls */ }
+    return false;
+  }
+}
+
+function setActiveDevToolsMode(mode) {
+  const wc = activeWebContents();
+  try {
+    return setWebContentsDevToolsMode(wc, mode);
+  } catch (error) {
+    try {
+      recordError('devtools_layout_failed', {
+        mode,
+        error: String((error && error.message) || error).slice(0, 240),
+      });
+    } catch { /* diagnostics must never block browser controls */ }
+    return false;
+  }
+}
+
 /**
  * 窗口标题 = "当前页标题 — AI Browser"，没有页标题时只显示产品名。
  *
@@ -1620,7 +1813,7 @@ function updateWindowTitle() {
 function buildNavState() {
   const wc = activeWebContents();
   if (!wc) {
-    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null, pending_url: null };
+    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null, pending_url: null, active_downloads: pageManager ? pageManager.downloadMonitor.activeCount() : 0 };
   }
   const tab = pageManager.activeTab;
   // 加载窗口期显示**请求中的地址**，避免地址栏闪回上一页（判据在
@@ -1644,6 +1837,7 @@ function buildNavState() {
     // 页面里发起的下载（导出 CSV、点附件…）完成后的回执。下载结果页本身就在
     // 展示文件，再弹一条是重复信息，所以那里不显示。
     download: recentDownloadOf(tab, url),
+    active_downloads: pageManager.downloadMonitor.activeCount(),
   };
 }
 

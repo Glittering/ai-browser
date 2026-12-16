@@ -223,7 +223,7 @@ dmg 反而给不了这个。
    **应用自身的可执行文件**（同样是 `process.execPath`），`APP_ROOT` 参数也不再需要。
 
 **已经确认可打包的部分**（这不是猜测，是查过的）：所有运行时写操作都在包外——
-日志在 `~/.ai-browser/logs/`（`config.userDataDir`）、下载在 `~/.ai-browser/downloads/`、
+日志在 `~/.ai-browser/logs/`（`config.userDataDir`）、下载默认在操作系统 Downloads（用户可改目录，历史保存在 `config.userDataDir/download-history.json`）、
 截图在调用方给的路径。asar 只读不影响。
 
 **两个必须说清的代价：**

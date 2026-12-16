@@ -89,7 +89,7 @@ describe('preload 暴露面白名单', () => {
   it('B4 dl 三件套仍然是函数（自己的下载页要用）', () => {
     const { exposed } = loadBridge();
     const dl = exposed.__ai_browser__.dl || {};
-    for (const k of ['record', 'open', 'reveal']) expect(typeof dl[k], `dl.${k}`).toBe('function');
+    for (const k of ['record', 'list', 'cancel', 'chooseDirectory', 'openDirectory', 'open', 'reveal', 'onUpdate']) expect(typeof dl[k]).toBe('function');
   });
 
   it('B5 bridge 自己仍然会回树（走的是内部 IPC，不是暴露给页面的函数）', () => {
