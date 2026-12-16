@@ -27,7 +27,7 @@
 | S3a | 抽出 canvas / 对话框 / 网络查询协作者 | DONE |
 | S3b | 抽出 CDP 受信输入协作者 | DONE |
 | S3c | 抽出白屏自检（paint）协作者 | DONE |
-| S4 | 测试纪律收敛（静态断言只留契约不变量） | PLANNED |
+| S4 | 测试纪律收敛（静态断言只留契约不变量） | DONE |
 | S5 | 能力使用数据决定 G/C 投入 | PLANNED（非本轮代码） |
 
 ## 3. 各步骤验收标准
@@ -83,12 +83,13 @@
 - **S3c**：`pm_paint.js`（`paintCheck`、`_audit*`、`_attachPaintHook`、`_attachCrashRecovery`、`_noteRenderDeath`、`repaint` 等）。
   验收：`page_manager.js` 行数降至 ≤ 7500；全量单测通过。
 
-### S4 测试纪律收敛
+### S4 测试纪律收敛 — DONE
 - 已在 S1–S3 中落实：新增/改写的测试只断言行为或不可破坏的结构不变量（契约清单、预算）。
 - Docker 测试（`test_docker_deployment.js` / `test_docker_build_context.js`）属于另一专项未提交工作，
   **本规划不修改**；建议由该专项将验收口径以「构建报告 + 镜像体积/健康检查」为准，字面量断言只保留
   安全/边界类不变量。状态：DEFERRED（非本专项可改）。
-- 其余静态断言审计：产出清单（文件 → 断言内容 → 保留理由/改写建议），本轮不改行为测试。
+- 静态断言审计清单已产出：`docs/STATIC_TEST_AUDIT.md`（22 个不 import src 的测试文件分类：
+  行为/DOM 保留、结构不变量闸门保留、实现耦合的 3 组建议收敛；本轮不改行为测试）。
 
 ### S5 能力使用数据
 - 本轮不做代码；在 G/C 能力继续投入前，用真实会话数据回答 `browse_canvas` / `ui.app_model`
