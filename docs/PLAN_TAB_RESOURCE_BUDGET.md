@@ -104,7 +104,8 @@
 - 根因：每个无痕组 `~private-N` 新建一个 in-memory partition → Electron 按 partition 常驻 Session 直到进程退出；关组 `clearCache/clearStorageData` 后网络服务的分配高水位不回落；`_hookedSessions` 还用强 `Set` 持有全部 Session。
 - 快速复现（非 10 小时）：测试实例反复开/关无痕组加载 5MB 可缓存资源，28 次网络服务 7.6 → 34 MB（~0.94 MB/次）；独立 Electron 对照：每次新分区 +0.94 MB/次，复用同一分区恒定 49.4 MB。
 - 修复：`SessionPool.acquireEphemeral/releaseEphemeral` 槽位复用（清干净才回池；清理失败作废不复用）；`_hookedSessions` 改 `WeakSet`；PageManager 接入。修复后同一复现 10 次：7.7 → 8.8 MB 后恒定；旧 cookie 不残留。
-- 另发现（未修，待评估）：看门狗每 30s 的 `net.request` 探测会让主进程原生内存升到 ~250 MB 平台（10k 次探测 115→250 MB，强 GC 不回落）；主进程当前 243 MB 与此吻合。可单独降频/换探测方式/复用连接验证，不影响本规划。
+- 另发现 1（2026-12-17 复核：**不是 bug，不修**）：看门狗每 30s 的 `net.request` 探测让 `process.memoryUsage().rss` 升到 ~250–290 MB 平台，但这是 RSS 记账假象（macOS resident_size 含可回收页）。用 `footprint`/`vmmap` 实测真实物理占用：20k 次探测 112→123 MB、200k 次 132→143 MB（约 +10 MB，已进平台）；同一路径 `net.request` 的 response 消费/销毁、GET/HEAD、session、成功/失败各变体曲线相同，与 JS 堆无关（GC 后 heapUsed 3.7 MB）。看门狗维持现状。另：主进程心跳里的 `rss_mb` 会 195↔370 MB 跳（同一进程），不能当真实内存指标用。
+- 另发现 2（2026-12-17 已修）：`PageManager._networkRequestMap` 原是一张全进程表、只增不删（`loadingFinished` 只置 `finished=true`，关页才遍历全表清），长生命周期标签（轮询/SPA）会无界累积。改为按 tab 分表 `tabId -> Map(requestId -> {url, finished})`、每表上限 `NETWORK_REQUEST_INDEX_CAP=500`（超限淘汰最旧**已完成**条目，在途保留）、`loadingFailed` 立即删除、关页 `delete(tabId)` O(1)。`getNetworkBody` 回退路径行为不变。
 
 ## 7. 验证与度量口径
 

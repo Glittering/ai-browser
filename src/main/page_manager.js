@@ -199,6 +199,11 @@ const FAST_PATH_ACTIONS = new Set(['click', 'hover', 'type', 'setContent', 'clea
 // 请求头都拿不到）。关闭开关：AI_BROWSER_NETWORK_CAPTURE=0。
 const NETWORK_CAPTURE_DEFAULT = !(process.env.AI_BROWSER_NETWORK_CAPTURE === '0' || process.env.AI_BROWSER_NETWORK_CAPTURE === 'false');
 
+// 旧 getNetworkBody 回退索引的每标签上限（2026-12-17）：原来是一张全进程表、只增不删，
+// 长生命周期标签（轮询/SPA）会无界累积，关页还要 O(全表) 扫描。现在按 tab 分表并设上限：
+// 超限时淘汰最旧的**已完成**条目，在途请求保留。抓包主体（network_monitor）另有 1000 条上限。
+export const NETWORK_REQUEST_INDEX_CAP = 500;
+
 // 风控墙的 URL 形状（验证码 / 反爬拦截 / "网络环境异常"）。命中就把**现场**记下来。
 // 为什么要有这个：2026-11-06 用四种姿势在百度上都没能复现用户报的"经常弹验证码"
 // （深链 4 发、表单键入 3 发、空 profile、真实 profile 各 1 发，全 0）。没有那一发
@@ -5826,9 +5831,7 @@ class PageManager {
     // entry 退休保留（绝不把 detach 当作"命令已取消"的证据）（T-ATT-29）。
     const entry = this._cdpTabs.get(tabId);
     if (entry) this._retireCdpEntry(tabId, entry, 'tab-closed');
-    for (const [requestId, r] of this._networkRequestMap) {
-      if (r.tabId === tabId) this._networkRequestMap.delete(requestId);
-    }
+    this._networkRequestMap.delete(tabId);
     // 释放该 tab 的抓包日志与 body 内存，避免关掉的 tab 继续占着配额。
     this.networkMonitor.clearBodyFetcher(tabId);
     this.networkMonitor.clear(tabId);
@@ -6236,7 +6239,21 @@ class PageManager {
     if (events.includes('js_error') || events.includes('unhandledrejection')) this._startRuntimeMonitor(sessionId);
   }
 
-  _networkRequestMap = new Map(); // requestId -> {url, tabId, finished}
+  // tabId -> Map(requestId -> {url, finished})：旧 getNetworkBody 的回退索引（见 _indexNetworkRequest）。
+  _networkRequestMap = new Map();
+
+  _indexNetworkRequest(tabId, requestId, url) {
+    let table = this._networkRequestMap.get(tabId);
+    if (!table) { table = new Map(); this._networkRequestMap.set(tabId, table); }
+    table.set(requestId, { url: url || '', finished: false });
+    if (table.size > NETWORK_REQUEST_INDEX_CAP) {
+      for (const [id, entry] of table) {
+        if (table.size <= NETWORK_REQUEST_INDEX_CAP) break;
+        if (entry.finished) table.delete(id);
+      }
+    }
+    return table;
+  }
 
   // DEPRECATED：被 ui.network_list / ui.network_get 取代（下一主版本删除）。
   // 兼容行为：按 url_pattern 选【最近完成】的匹配项（旧实现按 Map 正向遍历，
@@ -6264,12 +6281,15 @@ class PageManager {
     }
 
     // 抓包关闭时退回旧索引路径（Network 域可能由订阅启用但未记日志）。
-    for (const [requestId, entry] of this._networkRequestMap) {
-      if (entry.tabId === tid && entry.finished && entry.url.indexOf(urlPattern) >= 0) {
-        try {
-          const result = await dbg.sendCommand('Network.getResponseBody', { requestId });
-          return result.body ? result.body.slice(0, 5000) : null;
-        } catch(e) { return null; }
+    const table = this._networkRequestMap.get(tid);
+    if (table) {
+      for (const [requestId, entry] of table) {
+        if (entry.finished && entry.url.indexOf(urlPattern) >= 0) {
+          try {
+            const result = await dbg.sendCommand('Network.getResponseBody', { requestId });
+            return result.body ? result.body.slice(0, 5000) : null;
+          } catch(e) { return null; }
+        }
       }
     }
     return null;
@@ -7465,12 +7485,8 @@ class PageManager {
     switch (method) {
       case 'Network.requestWillBeSent': {
         const rec = m.onRequestWillBeSent(tabId, params);
-        // 旧 getNetworkBody 的索引（结构保持 {url, tabId, finished}）。
-        this._networkRequestMap.set(params.requestId, {
-          url: rec ? rec.url : (params.request && params.request.url) || '',
-          tabId,
-          finished: false,
-        });
+        // 旧 getNetworkBody 的回退索引（按 tab 分表、有上限，见 _indexNetworkRequest）。
+        this._indexNetworkRequest(tabId, params.requestId, rec ? rec.url : (params.request && params.request.url) || '');
         return;
       }
       case 'Network.requestWillBeSentExtraInfo':
@@ -7485,23 +7501,28 @@ class PageManager {
       case 'Network.responseReceived': {
         m.onResponseReceived(tabId, params);
         const r = params.response || {};
-        const entry = this._networkRequestMap.get(params.requestId);
+        const table = this._networkRequestMap.get(tabId);
+        const entry = table && table.get(params.requestId);
         if (entry) entry.url = r.url;
-        else this._networkRequestMap.set(params.requestId, { url: r.url, tabId, finished: false });
+        else this._indexNetworkRequest(tabId, params.requestId, r.url);
         this._broadcast('network_response', { url: r.url, status: r.status, statusText: r.statusText, mimeType: r.mimeType, tabId });
         return;
       }
       case 'Network.loadingFinished': {
         m.onLoadingFinished(tabId, params);
-        const entry = this._networkRequestMap.get(params.requestId);
+        const table = this._networkRequestMap.get(tabId);
+        const entry = table && table.get(params.requestId);
         if (entry) entry.finished = true;
         return;
       }
       case 'Network.loadingFailed': {
         m.onLoadingFailed(tabId, params);
         const requestId = params.requestId || '';
-        const entry = this._networkRequestMap.get(requestId);
+        const table = this._networkRequestMap.get(tabId);
+        const entry = table && table.get(requestId);
         const url = entry ? entry.url : requestId;
+        // 失败请求没有 body 可取，索引里留着只会占内存。
+        if (table) table.delete(requestId);
         this._broadcast('network_response', { url, status: 0, statusText: 'Failed', errorText: params.errorText || '', tabId });
         return;
       }

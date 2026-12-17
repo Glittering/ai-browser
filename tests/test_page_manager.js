@@ -28,7 +28,7 @@ import path from 'node:path';
 // 而 page_manager 顶层就 import 了 electron。electronMock 放前面，工厂才会在
 // 我们这个模块的绑定就绪之后跑。
 import * as electronMock from 'electron';
-import { PageManager } from '../src/main/page_manager.js';
+import { PageManager, NETWORK_REQUEST_INDEX_CAP } from '../src/main/page_manager.js';
 import { PAGE_MANAGER_METHODS } from '../src/main/page_manager_contract.js';
 import { recentErrors } from '../src/main/error_log.js';
 import { config } from '../src/shared/config.js';
@@ -6952,5 +6952,43 @@ describe('无痕组槽位接线（PM-PRIV-SLOT）', () => {
     expect(pm.groupOfTab(t2)).toBe('private:2');
     expect(pm.groupMeta('private:2').label).toBe('无痕 2');
     expect(pool.acquireEphemeral).toHaveBeenCalledTimes(2);
+  });
+});
+
+// 2026-12-17：_networkRequestMap 改成"按 tab 分表 + 每表上限"。
+// 原问题：requestWillBeSent 只 set、loadingFinished 只置 finished=true，只有关 tab
+// 才清；长生命周期标签（轮询/SPA）会无界累积，关一页还要 O(全表) 扫描。
+describe('网络请求索引有界（PM-NETIDX）', () => {
+  const fire = (tabId, method, params) => pm._onNetworkCdpMessage(tabId, method, params, null);
+  const sent = (tabId, id, url) => fire(tabId, 'Network.requestWillBeSent', { requestId: id, request: { url } });
+
+  it('PM-NETIDX-1: 单标签索引不超过上限，淘汰最旧已完成条目、保留在途请求', () => {
+    sent(1, 'inflight', 'https://example.com/inflight');
+    const total = NETWORK_REQUEST_INDEX_CAP + 300;
+    for (let i = 0; i < total; i += 1) {
+      sent(1, 'r' + i, 'https://example.com/' + i);
+      fire(1, 'Network.loadingFinished', { requestId: 'r' + i });
+    }
+    const table = pm._networkRequestMap.get(1);
+    expect(table).toBeTruthy();
+    expect(table.size).toBeLessThanOrEqual(NETWORK_REQUEST_INDEX_CAP + 1);
+    expect(table.has('inflight')).toBe(true);
+    expect(table.has('r' + (total - 1))).toBe(true);
+    expect(table.has('r0')).toBe(false);
+  });
+
+  it('PM-NETIDX-2: loadingFailed 的请求立即从索引移除（失败请求没有 body 可取）', () => {
+    sent(2, 'f1', 'https://example.com/fail');
+    expect(pm._networkRequestMap.get(2).has('f1')).toBe(true);
+    fire(2, 'Network.loadingFailed', { requestId: 'f1', errorText: 'net::ERR_FAILED' });
+    expect(pm._networkRequestMap.get(2).has('f1')).toBe(false);
+  });
+
+  it('PM-NETIDX-3: 关标签只删自己那张表，别的标签不受影响', () => {
+    sent(3, 'a1', 'https://example.com/a');
+    sent(4, 'b1', 'https://example.com/b');
+    pm._cleanupTabResources(3);
+    expect(pm._networkRequestMap.has(3)).toBe(false);
+    expect(pm._networkRequestMap.get(4).has('b1')).toBe(true);
   });
 });
