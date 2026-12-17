@@ -908,9 +908,7 @@ function createWindow() {
     fromPartition: (partition) => session.fromPartition(partition),
     basePartition: config.viewPartition,
     limit: profileUtil.limitFromEnv(process.env),
-    // 无痕组（内存 session）另有一条上限：它不占具名账号的名额，但同样是一个
-    // BrowserContext，不设限就等于"点几十下把内存吃满"。
-    ephemeralLimit: profileUtil.ephemeralLimitFromEnv(process.env),
+    // 无痕组不设数量上限（2026-12-17）。
     userDataDir: config.userDataDir,
     // 新池建好立刻装钩子：下载/权限/client-hint 都必须按 session 各一套。
     onSession: (ses, name) => {

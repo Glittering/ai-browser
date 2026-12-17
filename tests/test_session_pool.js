@@ -223,7 +223,7 @@ describe('临时池（无痕组）', () => {
     expect(second.pool.has('a1')).toBe(true);
   });
 
-  it('不占具名池名额，另有独立上限', () => {
+  it('不占具名池名额（具名池满额时无痕组照开）', () => {
     const { pool } = makePool({ limit: 1 });
     pool.ensure('a1');                       // 具名池已满（limit=1）
     expect(() => pool.ensure('a2')).toThrow(/profile limit reached/);
@@ -232,11 +232,22 @@ describe('临时池（无痕组）', () => {
     expect(pool.ephemeralCount()).toBe(1);
   });
 
-  it('临时池到自己的上限时明确报错', () => {
-    const { pool } = makePool({ ephemeralLimit: 2 });
-    pool.ensure('~private-1');
-    pool.ensure('~private-2');
-    expect(() => pool.ensure('~private-3')).toThrow(/incognito/);
+  it('无痕组没有数量上限：连续开 30 个都成功', () => {
+    const { pool } = makePool({ limit: 2 });
+    for (let i = 1; i <= 30; i += 1) {
+      expect(pool.ensure(`~private-${i}`)).toBeTruthy();
+    }
+    expect(pool.ephemeralCount()).toBe(30);
+    // 具名池的上限仍然只管具名池，不把无痕组算进去
+    pool.ensure('a1');
+    pool.ensure('a2');
+    expect(() => pool.ensure('a3')).toThrow(/profile limit reached/);
+  });
+
+  it('旧的 ephemeralLimit 选项不再限制无痕组（上限已移除）', () => {
+    const { pool } = makePool({ ephemeralLimit: 1 });
+    expect(pool.ensure('~private-1')).toBeTruthy();
+    expect(pool.ensure('~private-2')).toBeTruthy();
   });
 
   it('删除临时池不排队清磁盘目录（内存 session 没有目录）', async () => {

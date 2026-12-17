@@ -29,7 +29,9 @@ const EPHEMERAL_BASE = 'incognito';
 // 于是"这个名字是临时的"可以从名字本身判定 —— 池、partition、registry 三处
 // 不会因为传参丢了标志而对不上。
 const EPHEMERAL_PREFIX = '~';
-const MAX_EPHEMERAL = 8;
+// 无痕组不设数量上限（2026-12-17 用户要求）：每开一组就是一次「+无痕」，
+// 关掉最后一页即回收；不在这里用一个人为上限拦住正常使用。具名池仍受
+// DEFAULT_LIMIT 约束（它们会落盘、跨重启保留）。
 const PARTITION_SUFFIX = '@p-';
 
 class ProfileError extends Error {
@@ -144,14 +146,7 @@ function ephemeralName(seq) {
   return EPHEMERAL_PREFIX + 'private-' + String(seq);
 }
 
-/** 无痕组数量上限（内存 session 也是 BrowserContext，同样要防爆）。 */
-function ephemeralLimitFromEnv(env) {
-  const n = Number(env && env.AI_BROWSER_MAX_INCOGNITO);
-  if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  return MAX_EPHEMERAL;
-}
-
-/** 池数量上限。不是产品配额，是防爆：每个池都是一个独立的 BrowserContext。 */
+/** 池数量上限（只约束具名池）。不是产品配额，是防爆：每个池都是一个独立的 BrowserContext。 */
 function limitFromEnv(env) {
   const raw = env && env.AI_BROWSER_MAX_PROFILES;
   const n = Number(raw);
@@ -163,7 +158,6 @@ module.exports = {
   PUBLIC,
   MAX_NAME_CHARS,
   DEFAULT_LIMIT,
-  MAX_EPHEMERAL,
   EPHEMERAL_BASE,
   EPHEMERAL_PREFIX,
   PARTITION_SUFFIX,
@@ -175,6 +169,5 @@ module.exports = {
   isPublic,
   isEphemeral,
   ephemeralName,
-  ephemeralLimitFromEnv,
   limitFromEnv,
 };

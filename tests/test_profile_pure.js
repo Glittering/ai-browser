@@ -140,9 +140,8 @@ describe('临时池的判据（PRIV-*）', () => {
     expect(p).not.toBe(profile.partitionFor('~private-1', 'persist:ai-browser'));
   });
 
-  it('PRIV-P3 无痕上限默认 8，可被环境变量覆盖', () => {
-    expect(profile.ephemeralLimitFromEnv({})).toBe(profile.MAX_EPHEMERAL);
-    expect(profile.ephemeralLimitFromEnv({ AI_BROWSER_MAX_INCOGNITO: '3' })).toBe(3);
-    expect(profile.ephemeralLimitFromEnv({ AI_BROWSER_MAX_INCOGNITO: 'x' })).toBe(profile.MAX_EPHEMERAL);
+  it('PRIV-P3 无痕组数量上限已移除：profile 不再导出上限判据', () => {
+    expect(profile.MAX_EPHEMERAL).toBeUndefined();
+    expect(profile.ephemeralLimitFromEnv).toBeUndefined();
   });
 });

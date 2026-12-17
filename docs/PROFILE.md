@@ -125,7 +125,7 @@ localStorage、IndexedDB、HTTP 缓存、Service Worker），而一个 `webConte
 | partition | `incognito@p-…`（**无** `persist:`）→ 内存 session | `persist:ai-browser@p-…` |
 | 退出后 | 消失 | 登录态还在 |
 | 注册表 `profiles.json` | 从不写入 | 记名字与创建时间 |
-| 数量上限 | 8（`AI_BROWSER_MAX_INCOGNITO`），**不占**具名池名额 | 16（`AI_BROWSER_MAX_PROFILES`） |
+| 数量上限 | 不设上限（关最后一页即回收），**不占**具名池名额 | 16（`AI_BROWSER_MAX_PROFILES`） |
 | 回收 | 关掉这组最后一页 → 组消失 + session 释放 | 手动 `ui.profile_delete` |
 | `profile_list` | 带 `ephemeral: true` | 不带 |
 

@@ -728,7 +728,7 @@ if (ipcRenderer) ipcRenderer.on('nav:focus-address', () => { addrEl.focus(); add
 backBtn.addEventListener('click', () => send('nav:back'));
 newPrivateEl.addEventListener('click', () => send('tab:new', { private: true }));
 
-// 主进程的临时提示（例如"无痕组到上限了"）。3.5 秒后自动消失。
+// 主进程的临时提示（例如无痕组创建失败）。3.5 秒后自动消失。
 // 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。
 let noticeTimer = null;
 if (ipcRenderer) {

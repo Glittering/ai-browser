@@ -37,13 +37,11 @@ class SessionPool {
     this._fromPartition = opts.fromPartition;
     this._basePartition = opts.basePartition;
     this._limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : profileUtil.DEFAULT_LIMIT;
-    // 临时池（无痕组）单独一个 base 和上限：
+    // 临时池（无痕组）单独一个 base：
     //   · base 不带 persist: → 内存 session，退出即消失（这就是"无痕"本身）
-    //   · 上限独立 —— 无痕组不该吃掉持久账号的名额，但它照样是 BrowserContext，
-    //     所以也不能无限开
+    //   · 不设数量上限（2026-12-17 用户要求）；关掉最后一页就会 remove，
+    //     不留资源。具名池仍有自己的防爆上限（会落盘，跨重启保留）。
     this._ephemeralBase = opts.ephemeralBase || profileUtil.EPHEMERAL_BASE;
-    this._ephemeralLimit = Number.isFinite(opts.ephemeralLimit) && opts.ephemeralLimit > 0
-      ? Math.floor(opts.ephemeralLimit) : profileUtil.MAX_EPHEMERAL;
     this._userDataDir = opts.userDataDir || null;
     this._onSession = opts.onSession || null;
     this._now = opts.now || Date.now;
@@ -98,14 +96,8 @@ class SessionPool {
     const hit = this._sessions.get(id);
     if (hit) return hit;
 
-    if (profileUtil.isEphemeral(id)) {
-      if (this.ephemeralCount() >= this._ephemeralLimit) {
-        throw new profileUtil.ProfileError(
-          'profile_limit',
-          `too many incognito groups (${this._ephemeralLimit}); close one before opening another`
-        );
-      }
-    } else if (this._sessions.size - this.ephemeralCount() >= this._limit) {
+    // 只有具名池受数量上限约束（`limit` 防爆）；无痕组没有数量上限。
+    if (!profileUtil.isEphemeral(id) && this._sessions.size - this.ephemeralCount() >= this._limit) {
       throw new profileUtil.ProfileError(
         'profile_limit',
         `profile limit reached (${this._limit}); delete one with ui.profile_delete before creating "${id}"`

@@ -66,7 +66,7 @@ browse_tabs {"op":"new","url":"https://example.com","profile":"shop-a"}
 - **一组一池**：自己的 cookie，与公共池、别的无痕组、任何具名池都不相通
 - **不落磁盘**：内存 session（partition 不带 `persist:`），退出即清空，也不写注册表
 - **关掉就回收**：这组最后一页关掉 → 组从标签栏消失、session 一起释放
-- **上限 8 组**（`AI_BROWSER_MAX_INCOGNITO`），到顶在状态栏提示
+- **不限组数**：开多少都可以，没有数量上限
 
 agent 也能要一份（裸 WS / CLI）：`ui.new_tab {"url":"...","private":true}` —— 回执里
 `private:true`、`profile` 形如 `~private-3`（带 `~` 就是临时池）。**MCP 的 `browse_tabs`
