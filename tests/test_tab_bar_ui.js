@@ -38,11 +38,15 @@ function makeHarness(tabs) {
   // 主进程 → 标签栏的推送（nav:state / tabbar:notice）要能被测试主动触发，
   // 所以把 handler 存下来，而不是丢掉。
   const handlers = {};
+  const invoked = [];
   const ipcRenderer = {
     send: (ch, payload) => sent.push([ch, payload]),
-    invoke: async (ch) => {
+    invoke: async (ch, payload) => {
+      invoked.push([ch, payload]);
       if (ch === 'tab:list') return state.tabs;
       if (ch === 'nav:state') return null;
+      if (ch === 'app:version-info') return state.versionInfo || null;
+      if (ch === 'update:check') return state.updateCheckResult || null;
       return null;
     },
     on: (ch, fn) => { handlers[ch] = fn; },
@@ -60,7 +64,7 @@ function makeHarness(tabs) {
   const { window } = dom;
   // 让轮询不要在测试里乱跑
   for (let i = 1; i < 1000; i++) window.clearInterval(i);
-  return { dom, window, doc: window.document, sent, state, handlers };
+  return { dom, window, doc: window.document, sent, invoked, state, handlers };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -760,5 +764,80 @@ describe('地址栏：输入法组合态与点击全选（2026-12-17）', () => 
     const second = new window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
     addr.dispatchEvent(second);
     expect(second.defaultPrevented, '已聚焦时交给浏览器原生处理').toBe(false);
+  });
+});
+
+describe('版本号与在线更新提示（2026-12-17）', () => {
+  const click = (h2, el) => el.dispatchEvent(new h2.window.MouseEvent('click', { bubbles: true }));
+  const noUpdate = { current: '3.2.0', latest: null, status: 'unknown', update_available: false, checked_at: null };
+
+  it('TB-29: 版本号来自主进程推送；有新版时高亮为 当前 → 新版，点击打开官方 release 页', () => {
+    const h2 = makeHarness(mkTabs(2));
+    const v = h2.doc.getElementById('version');
+    h2.handlers['update:state']({}, { version: '3.2.0', update: noUpdate });
+    expect(v.textContent).toBe('v3.2.0');
+    expect(v.classList.contains('has-update')).toBe(false);
+
+    h2.handlers['update:state']({}, {
+      version: '3.2.0',
+      update: { current: '3.2.0', latest: '3.3.0', status: 'update', update_available: true, checked_at: '2026-12-17T00:00:00.000Z' },
+    });
+    expect(v.textContent).toBe('v3.2.0 → v3.3.0');
+    expect(v.classList.contains('has-update')).toBe(true);
+    expect(v.title).toContain('3.3.0');
+
+    click(h2, v);
+    expect(h2.sent).toContainEqual(['update:open-release', undefined]);
+  });
+
+  it('TB-30: 已是最新时点击版本号触发手动检查，显示当前已是最新', async () => {
+    const h2 = makeHarness(mkTabs(2));
+    const v = h2.doc.getElementById('version');
+    h2.handlers['update:state']({}, { version: '3.2.0', update: noUpdate });
+    h2.state.updateCheckResult = {
+      ok: true, cached: false, error: null, current: '3.2.0', latest: '3.2.0',
+      status: 'up-to-date', update_available: false, checked_at: '2026-12-17T00:00:00.000Z',
+      release_url: 'https://github.com/Glittering/ai-browser/releases/latest',
+    };
+    click(h2, v);
+    await flush();
+    expect(h2.invoked.some(([ch]) => ch === 'update:check')).toBe(true);
+    expect(v.textContent).toBe('v3.2.0');
+    expect(h2.doc.getElementById('status').textContent).toContain('当前已是最新版本 v3.2.0');
+  });
+
+  it('TB-31: 手动检查发现新版 → 切换箭头高亮并在状态栏提示，再点去下载页', async () => {
+    const h2 = makeHarness(mkTabs(2));
+    const v = h2.doc.getElementById('version');
+    h2.handlers['update:state']({}, { version: '3.2.0', update: noUpdate });
+    h2.state.updateCheckResult = {
+      ok: true, cached: false, error: null, current: '3.2.0', latest: '3.4.0',
+      status: 'update', update_available: true, checked_at: '2026-12-17T00:00:00.000Z',
+    };
+    click(h2, v);
+    await flush();
+    expect(v.textContent).toBe('v3.2.0 → v3.4.0');
+    expect(v.classList.contains('has-update')).toBe(true);
+    expect(h2.doc.getElementById('status').textContent).toContain('发现新版本 v3.4.0');
+
+    h2.sent.length = 0;
+    click(h2, v);
+    expect(h2.sent).toContainEqual(['update:open-release', undefined]);
+    expect(h2.invoked.filter(([ch]) => ch === 'update:check')).toHaveLength(1);
+  });
+
+  it('TB-32: 手动检查失败如实提示且版本号不丢；无 IPC 降级环境不抛错', async () => {
+    const h2 = makeHarness(mkTabs(2));
+    const v = h2.doc.getElementById('version');
+    h2.handlers['update:state']({}, { version: '3.2.0', update: noUpdate });
+    h2.state.updateCheckResult = {
+      ok: false, cached: false, error: 'timeout', current: '3.2.0', latest: null,
+      status: 'unknown', update_available: false, checked_at: null,
+    };
+    click(h2, v);
+    await flush();
+    expect(v.textContent).toBe('v3.2.0');
+    expect(v.classList.contains('has-update')).toBe(false);
+    expect(h2.doc.getElementById('status').textContent).toContain('检查更新失败：timeout');
   });
 });

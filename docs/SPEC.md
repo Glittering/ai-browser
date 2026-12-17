@@ -83,6 +83,33 @@ agent ──WS JSON-RPC┘        │                        └── preload (
 方法清单以 `VALID_METHODS`（`src/shared/protocol.js`）为准，并由
 `tests/test_protocol.js` 从 `ws_server.js` 的 `case 'ui.*':` 反推比对 —— 两边漂移即测试红。
 
+### 版本号与在线更新检测（2026-12-17）
+
+- **版本号唯一来源**仍是 `src/shared/version.js`（`tests/test_version.js` 钉住它与
+  `package.json` 一致）。界面展示不硬编码、不自己读 `package.json`：主进程通过
+  `shared/version.js` 经 IPC（`app:version-info` / `update:state`）推给标签栏。
+- **查看入口**：工具栏最右侧 `vX.Y.Z`（`#version`）；macOS「关于」面板由
+  `app.setAboutPanelOptions` 显式写版本号 + Electron/Chromium/Node；`ui.server_info`
+  回执带 `version` 与 `update` 快照；CLI `ai-browser --version`。
+- **在线检测只查询、只提示、只打开官方页**，不下载、不安装、不执行任何东西：
+  - 唯一数据源是 `https://registry.npmjs.org/@glittering0717%2Fai-browser/latest`
+    （`shared/update_check.cjs` 的常量），网络出口用 Electron `net.fetch`（跟随系统代理）；
+  - 响应里只取 `version` 字符串并严格校验正式 semver（`prerelease` 不提示）；
+    下载地址固定为代码常量 `https://github.com/Glittering/ai-browser/releases/latest`，
+    不采用响应里的 URL（上游被投毒最多只会误报一次"有新版"，不能改跳转目标）；
+  - 判断逻辑只在 `shared/update_check.cjs`（`compareSemver` / `evaluateUpdate`）；检查器
+    `main/update_checker.js` 负责 24h 限频、5s 超时、缓存与失败静默；
+  - 失败也记尝试时间（`<userData>/.update-check.json` 的 `attempted_at`），离线时不每次
+    启动都超时；网络失败保留上次成功查到的最新版（不能把"已知有新版"抹掉）；
+  - 启动后延迟 8s 做一次自动检查；`force:true` 来自用户手动点击（绕过 24h 限频）。
+- 标签栏：有新版时 chip 变 `v当前 → v新版` 高亮，点击 `update:open-release`
+  （`shell.openExternal` 固定官方地址）；无新版时点击触发一次手动检查，结果写状态栏
+  （已是最新 / 发现新版本 / 检查更新失败：原因）。
+- WS：`ui.check_update`（不要求标签页，属于 TABLESS）强制检查并返回
+  `{ok, cached, error, current, latest, status, update_available, checked_at, release_url}`；
+  `ui.server_info` 带 `version` 与同一份 `update` 快照。没有注入 checker 时
+  `ui.check_update` 明确回 `error:"update checker unavailable"`，不假装成功。
+
 ## 语义树与元素定位
 
 `ui.get_tree` 返回节点树 + 页面上下文（模态框、消息、表单、统计）。每个节点：

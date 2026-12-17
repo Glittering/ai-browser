@@ -16,6 +16,9 @@ import profileUtil from '../shared/profile.cjs';
 // 几何与开关判据在 shared/group_panel.cjs（纯函数），这里只接线。
 import { createGroupPanel } from './group_panel.js';
 import { config } from '../shared/config.js';
+import { VERSION } from '../shared/version.js';
+import updateUtil from '../shared/update_check.cjs';
+import { createUpdateChecker, UPDATE_START_DELAY_MS } from './update_checker.js';
 import mediaDoc from '../shared/media_doc.cjs';
 import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRestartLog, WATCHDOG_FAIL_LIMIT } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
@@ -994,8 +997,26 @@ function createWindow() {
   // 启动阶段崩溃排的队到这里兑现：窗口、标签栏、页面视图都已就绪，横幅才挂得上。
   flushPendingBanner();
 
+  // 在线更新检测：只查询 + 提示 + 打开官方 Releases，不下载/不安装任何东西。
+  // net.fetch 走 Chromium 网络栈（跟随系统代理）；结果缓存在 userData 下，
+  // 24h 内不重复请求（离线也不反复超时）。状态变化时才推送 UI/提示。
+  const updateChecker = createUpdateChecker({
+    userDataDir: config.userDataDir,
+    fetchImpl: (url, init) => net.fetch(url, init),
+    onStateChange: (snap) => {
+      try {
+        if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+          tabBarView.webContents.send('update:state', { version: VERSION, update: snap });
+          if (snap && snap.update_available && snap.latest) {
+            tabBarView.webContents.send('tabbar:notice', `发现新版本 v${snap.latest}，点击右侧版本号查看`);
+          }
+        }
+      } catch (_) { /* 更新提示失败不影响主流程 */ }
+    },
+  });
+
   // Start WS server — pass cleanupAndQuit so ui.quit can shut down the app
-  wsServer = startWSServer(pageManager, PORT, cleanupAndQuit);
+  wsServer = startWSServer(pageManager, PORT, cleanupAndQuit, { updateChecker });
   // 监听失败必须让人看见。此前 ws_server 把错误 `.catch(() => {})` 吞了，
   // 实测端口被占时窗口照常起来、却没有任何 WS，用户与 agent 都不知道为什么。
   wsServer.ready.catch(() => {
@@ -1051,6 +1072,34 @@ function createWindow() {
     refreshTabBar();
   });
   ipcMain.handle('tab:list', () => pageManager.listTabs());
+
+  // === 版本号与在线更新 ===
+  // 版本号唯一来源是 shared/version.js；标签栏只展示主进程给的值。
+  // update:check 是用户点击版本号的手动检查（force 绕过 24h 限频，失败如实回执）。
+  const versionState = () => ({ version: VERSION, update: updateChecker.snapshot() });
+  ipcMain.handle('app:version-info', () => versionState());
+  ipcMain.handle('update:state', () => versionState());
+  ipcMain.handle('update:check', async () => {
+    const r = await updateChecker.check({ force: true });
+    try {
+      if (tabBarView && !tabBarView.webContents.isDestroyed()) {
+        tabBarView.webContents.send('update:state', versionState());
+      }
+    } catch (_) { /* 推送失败时 renderer 仍会用 invoke 结果渲染 */ }
+    return r;
+  });
+  ipcMain.on('update:open-release', () => {
+    try {
+      shell.openExternal(updateUtil.RELEASES_URL);
+    } catch (e) {
+      try { recordError('open_release_failed', { error: String((e && e.message) || e) }); } catch (_) {}
+    }
+  });
+  // 首次在线检查延迟启动：不抢首屏加载；失败静默（尝试时间已落缓存）。
+  const updateTimer = setTimeout(() => {
+    updateChecker.check({ force: false }).catch(() => {});
+  }, UPDATE_START_DELAY_MS);
+  if (updateTimer && typeof updateTimer.unref === 'function') updateTimer.unref();
 
   // === 标签组浮层 ===
   // 标签栏只说"哪一组、什么形态、贴在哪"，开不开由 groupPanel 自己按
@@ -1926,6 +1975,17 @@ function normalizeUrlInput(input) {
 
 app.whenReady().then(() => {
   applyAppIcon();
+  // macOS 的"关于"面板默认可能显示 Electron 自己的版本；显式以 shared/version.js
+  // 为准，并把运行时三件套一起展示，排查问题时一眼可见。
+  try {
+    app.setAboutPanelOptions({
+      applicationName: APP_DISPLAY_NAME,
+      applicationVersion: VERSION,
+      version: VERSION,
+      copyright: 'MIT License',
+      credits: `Electron ${process.versions.electron} · Chromium ${process.versions.chrome} · Node ${process.versions.node}`,
+    });
+  } catch (_) { /* 仅影响"关于"面板，不影响启动 */ }
   createWindow();
   // 图标这条链的"实际状态"挂到 pageManager 上，由 ui.server_info 报出去 ——
   // "图标大小不对"否则只能靠肉眼比；有了 content_ratio 就能判定（期望 ≈0.867）。

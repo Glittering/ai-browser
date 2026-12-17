@@ -17,6 +17,7 @@ import tabRoute from '../shared/tab_route.cjs';
 import profileUtil from '../shared/profile.cjs';
 import runtimeIdentityUtil from '../shared/runtime_identity.cjs';
 import { assertPageManagerContract } from './page_manager_contract.js';
+import { VERSION } from '../shared/version.js';
 
 // Each startWSServer() owns a private WebSocketServer. Keeping it local (not a
 // module global) means multiple servers can coexist — required by tests that
@@ -58,7 +59,7 @@ const TABLESS_METHODS = new Set([
   'ui.new_tab', 'ui.list_tabs', 'ui.close_tab', 'ui.server_info', 'ui.errors',
   'ui.window', 'ui.window_bounds', 'ui.window_shown', 'ui.quit',
   'ui.subscribe', 'ui.unsubscribe', 'ui.groups_debug', 'ui.panel_debug',
-  'ui.profile_list', 'ui.profile_delete',
+  'ui.profile_list', 'ui.profile_delete', 'ui.check_update',
 ]);
 // 这些方法本来就在"管理标签页"，不能先替调用方开一个工作页再执行。
 const TAB_OWN_METHODS = new Set([
@@ -66,6 +67,7 @@ const TAB_OWN_METHODS = new Set([
   'ui.server_info', 'ui.errors', 'ui.window', 'ui.window_bounds',
   'ui.window_shown', 'ui.quit', 'ui.subscribe', 'ui.unsubscribe', 'ui.hello',
   'ui.groups_debug', 'ui.panel_debug', 'ui.profile_list', 'ui.profile_delete',
+  'ui.check_update',
 ]);
 
 export function attachWorkspaceNote(payload, workspaceNote) {
@@ -1072,8 +1074,14 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
               jsonrpc: '2.0', id,
               result: {
                 pid: process.pid,
+                // 应用版本（shared/version.js，与 package.json 同步由 test_version 钉住）。
+                version: VERSION,
                 // 进程启动时刻（秒）。pid 可被复用，两个数字一起才够稳。
                 started_at: serverStartedAt,
+                // 最近一次在线更新检查的状态（只查询/提示，不自动安装）。
+                ...(opts.updateChecker && typeof opts.updateChecker.snapshot === 'function'
+                  ? { update: opts.updateChecker.snapshot() }
+                  : {}),
                 runtime: runtimeIdentity,
                 ws_port: port,
                 platform: process.platform,
@@ -1095,6 +1103,21 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
                 ...(pageManager.sessionTabOf ? { session_tab: pageManager.sessionTabOf(sessionId) } : {}),
               },
             });
+            break;
+          }
+          // === 手动检查更新（agent / CLI）：绕过 24h 限频，结果与 UI 同一来源 ===
+          // 只返回版本判据；不做下载/安装。opts.updateChecker 由 index.js 注入。
+          case 'ui.check_update': {
+            const checker = opts.updateChecker;
+            if (!checker || typeof checker.check !== 'function') {
+              send({
+                jsonrpc: '2.0', id,
+                result: { ok: false, error: 'update checker unavailable', current: VERSION, update_available: false },
+              });
+              break;
+            }
+            const r = await checker.check({ force: true });
+            send({ jsonrpc: '2.0', id, result: r });
             break;
           }
           // === 只读诊断：这一页的导航历史长什么样 ===

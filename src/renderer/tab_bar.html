@@ -231,6 +231,18 @@
     font-size: 9px; line-height: 13px; text-align: center;
   }
   #downloads-count:empty { display: none; }
+  /* 版本号 / 更新提示：工具条最右侧的小字。版本值由主进程给（shared/version.js
+     是唯一来源），这里不硬编码。有新版时变成 "v当前 → v新版" 并高亮，
+     点击前往官方 Releases；平时点击触发一次手动检查。 */
+  #version {
+    flex: none; font-size: 11px; line-height: 26px; color: #6f6f78;
+    padding: 0 4px; border-radius: 4px; cursor: pointer;
+    -webkit-app-region: no-drag; user-select: none; white-space: nowrap;
+  }
+  #version:hover { color: #cfcfd6; background: rgba(255, 255, 255, 0.06); }
+  #version.has-update { color: #f0b46a; font-weight: 600; }
+  #version.has-update:hover { color: #ffd08a; background: rgba(240, 180, 106, 0.12); }
+  #version:empty { display: none; }
 </style>
 </head>
 <body>
@@ -258,6 +270,7 @@
   <button class="nav-btn" id="downloads" title="下载记录">&#8681;<span id="downloads-count"></span></button>
   <span id="receipt" title="点击在文件夹中显示"></span>
   <span id="status"></span>
+  <span id="version" title=""></span>
 </div>
 
 <script src="tab_bar_layout.js"></script>
@@ -330,7 +343,7 @@ function applyNavState(s) {
   const dl = s.download;
   receiptEl.classList.toggle('on', !!dl);
   if (dl) {
-    receiptEl.textContent = '\u2193 已下载 ' + shortName(dl.name);
+    receiptEl.textContent = '↓ 已下载 ' + shortName(dl.name);
     receiptEl.dataset.path = dl.path || '';
     receiptEl.title = (dl.path || '') + '\n点击在文件夹中显示';
   } else {
@@ -733,16 +746,70 @@ newPrivateEl.addEventListener('click', () => send('tab:new', { private: true }))
 // 主进程的临时提示（例如无痕组创建失败）。3.5 秒后自动消失。
 // 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。
 let noticeTimer = null;
-if (ipcRenderer) {
-  ipcRenderer.on('tabbar:notice', (_e, text) => {
-    const t = String(text || '');
-    if (!t) return;
-    statusEl.textContent = t;
-    statusEl.className = '';
-    if (noticeTimer) clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { statusEl.textContent = ''; }, 3500);
-  });
+function showNotice(text, ms) {
+  const t = String(text || '');
+  if (!t) return;
+  statusEl.textContent = t;
+  statusEl.className = '';
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    if (statusEl.textContent === t) statusEl.textContent = '';
+  }, typeof ms === 'number' ? ms : 3500);
 }
+if (ipcRenderer) {
+  ipcRenderer.on('tabbar:notice', (_e, text) => showNotice(text, 3500));
+}
+
+// ---- 版本号 + 在线更新提示 ----
+// 主进程持有唯一状态（版本号来自 shared/version.js，更新态来自 update_checker）；
+// 这里只展示，不自己发网络请求。tabBar 视图重建后通过 app:version-info 重新拉取。
+const versionEl = $('version');
+let versionState = null;
+
+function applyVersionState(st) {
+  if (!st || typeof st !== 'object' || !st.version) return;
+  versionState = st;
+  const version = String(st.version);
+  const up = st.update || null;
+  if (up && up.update_available && up.latest) {
+    versionEl.textContent = 'v' + version + ' → v' + up.latest;
+    versionEl.classList.add('has-update');
+    versionEl.title = '发现新版本 v' + up.latest + '（当前 v' + version + '）\n点击前往下载';
+  } else {
+    versionEl.textContent = 'v' + version;
+    versionEl.classList.remove('has-update');
+    versionEl.title = 'AI Browser v' + version + '\n点击检查更新';
+  }
+}
+if (ipcRenderer) {
+  ipcRenderer.on('update:state', (_e, st) => applyVersionState(st));
+  Promise.resolve(invoke('app:version-info')).then(applyVersionState).catch(() => {});
+}
+versionEl.addEventListener('click', async () => {
+  const up = versionState && versionState.update;
+  if (up && up.update_available && up.latest) {
+    send('update:open-release');
+    return;
+  }
+  if (!ipcRenderer) return;
+  versionEl.textContent = '检查中…';
+  let r = null;
+  try { r = await invoke('update:check'); } catch (_) { r = null; }
+  if (!r || typeof r !== 'object') {
+    if (versionState) applyVersionState(versionState); else versionEl.textContent = '';
+    showNotice('检查更新失败', 3500);
+    return;
+  }
+  const baseVersion = r.current || (versionState && versionState.version) || '';
+  applyVersionState({ version: baseVersion, update: r });
+  if (r.ok === false || r.status === 'unknown') {
+    showNotice('检查更新失败' + (r.error ? '：' + r.error : ''), 3500);
+  } else if (r.update_available) {
+    showNotice('发现新版本 v' + r.latest + '，点击版本号前往下载', 3500);
+  } else {
+    showNotice('当前已是最新版本 v' + r.current, 3500);
+  }
+});
 fwdBtn.addEventListener('click', () => send('nav:forward'));
 reloadBtn.addEventListener('click', () => send('nav:reload'));
 stopBtn.addEventListener('click', () => send('nav:stop'));
