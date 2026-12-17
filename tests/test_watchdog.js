@@ -5,6 +5,7 @@ import {
   DEFAULT_WATCHDOG_TARGETS,
   decideWatchdogAction,
   pruneRestartLog,
+  WATCHDOG_FAIL_LIMIT,
 } from '../src/shared/watchdog.js';
 
 describe('parseWatchdogTargets', () => {
@@ -137,5 +138,14 @@ describe('pruneRestartLog', () => {
 
   it('WD-A9 未来时间戳（时钟回拨）不能永久占住账本', () => {
     expect(pruneRestartLog([now + 5 * 60 * 1000], now, 1000)).toEqual([]);
+  });
+});
+
+// 看门狗重启阈值：单源在 shared/watchdog.js，index.js 直接导入使用。
+// 断言真实导出值（而非 index.js 源码正则），避免"改了常量测试还按文本放行"。
+describe('WATCHDOG_FAIL_LIMIT', () => {
+  it('WD-LIMIT-1 是数值且 ≥ 5（避免短时间误判重启打断人）', () => {
+    expect(typeof WATCHDOG_FAIL_LIMIT).toBe('number');
+    expect(WATCHDOG_FAIL_LIMIT).toBeGreaterThanOrEqual(5);
   });
 });

@@ -1,6 +1,7 @@
 {
   "plan_version": "0.9-draft",
   "baseline_date": "2026-12-13",
+  "progress_source": "阶段进展与当前状态只在 docs/PLAN_RUNTIME_EFFICIENCY_AND_GAME_CONTROL.md（Docker/Canvas/游戏控制）与 docs/PLAN_STRUCTURAL_REFACTOR.md（结构重构）维护；本文件只保留部署事实与 2026-12-13 的验证证据快照，不重复记录进度。",
   "current_operational_scope": {
     "as_of": "2026-12-13",
     "mode": "single-existing-synology-instance",
@@ -127,7 +128,6 @@
     "PASS: Both Workers' Viewer Basic Auth rejects anonymous and wrong credentials (401) and accepts each matching credential (200)."
   ],
   "environment_blocker": null,
-  "status": "MULTI_WORKER_DOCKER_AND_SECURE_MCP_ACCEPTANCE_PASS_FULL_REGRESSION_121_FILES_2112_TESTS",
   "runtime_verification": {
     "date": "2026-12-13",
     "host": "Apple Silicon Mac using Colima Linux ARM64 Docker Engine",
@@ -195,6 +195,5 @@
     "hosted_chatgpt": "NOT AUTOMATIC / NOT VERIFIED; LAN MCP is working. ChatGPT hosted runtime needs public DNS, publicly trusted TLS and a deliberate secure network route or supported private-network connector.",
     "full_regression": "PASS; Vitest 121 test files, 2112 tests, exit code 0.",
     "viewer_worker_authentication": "PASS; Worker A and B each return anonymous 401, wrong Basic Auth 401, matching per-Worker credentials 200."
-  },
-  "next_phase_status": "NOT_STARTED; future Canvas, web games and cloud streaming remain separate product tracks requiring their own scope."
+  }
 }

@@ -38,9 +38,14 @@
 ### C. 实现耦合的源码字面量断言 —— 建议收敛（本轮不改）
 | 文件 | 问题 | 建议 |
 |---|---|---|
-| test_docker_build_context.js（未提交，Docker 专项） | 断言 `COPY --chown=node:node ...`、`USER node` 的先后顺序等 Dockerfile 字面量 | 验收以「构建成功 + 镜像体积/层报告 + 容器 healthy」为准；静态断言只保留安全边界（如不得 `chown -R /app`） |
-| test_docker_deployment.js（未提交，Docker 专项） | 115 处 `toContain`，大量锁脚本/配置字面量；本次 Dockerfile 调序就需要同步改测试 | 同上：路径/凭据/端口安全边界保留，其余由运行脚本的烟测替代 |
-| test_multi_worker_deployment.js | 用 `toContain` 检查 compose/worker 脚本的行文 | 关键安全边界（端口不发布、卷不删除、token 权限）保留，其余改为运行 `--help`/干跑或解析配置 |
+| test_docker_build_context.js（未提交，Docker 专项） | 断言 `COPY --chown=node:node ...`、`USER node` 的先后顺序等 Dockerfile 字面量 | **2026-12-17：用户要求暂不做 Docker 相关测试**，维持原样 | 
+| test_docker_deployment.js（未提交，Docker 专项） | 115 处 `toContain`，大量锁脚本/配置字面量；本次 Dockerfile 调序就需要同步改测试 | **2026-12-17：用户要求暂不做 Docker 相关测试**，维持原样 |
+| test_multi_worker_deployment.js | 用 `toContain` 检查 compose/worker 脚本的行文 | **2026-12-17：属 Docker worker 部署，用户要求暂不做 Docker 相关测试**，维持原样 |
+
+### 2026-12-17 收敛记录
+- `tests/test_invariants.js` 不变量 3：`WATCHDOG_FAIL_LIMIT` 原为读 `index.js` 源码的正则断言，已改为
+  `src/shared/watchdog.js` 单源导出 + 测试断言真实值（`tests/test_watchdog.js` WD-LIMIT-1 同步覆盖）。
+- Docker / worker 部署相关测试文件本轮按用户要求未改动。
 
 ## 维护规则（自 S1–S3 起生效）
 1. 新增测试优先断言**行为或不可破坏的结构不变量**（契约清单、预算、安全边界）。

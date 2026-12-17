@@ -13,6 +13,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { WATCHDOG_FAIL_LIMIT } from '../src/shared/watchdog.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -105,17 +106,15 @@ describe('不变量 2：防遮挡开关必须齐全（否则 agent 的输入会�
 
 describe('不变量 3：看门狗阈值不能太小（重启会打断人）', () => {
   it('WATCHDOG_FAIL_LIMIT 必须 ≥ 5', () => {
-    const m = indexSrc.match(/WATCHDOG_FAIL_LIMIT\s*=\s*(\d+)/);
+    const limit = WATCHDOG_FAIL_LIMIT;
     expect(
-      m,
+      Number.isFinite(limit),
       [
-        `在 ${INDEX_JS} 里找不到 WATCHDOG_FAIL_LIMIT 的定义。`,
+        '从 src/shared/watchdog.js 拿不到 WATCHDOG_FAIL_LIMIT（应为数值导出，index.js 直接导入使用）。',
         '这个常量控制"连续多少次网络探测失败才重启整个 App"，是防止误判重启打断人的最后一道闸。',
-        '恢复方式：重新加回 const WATCHDOG_FAIL_LIMIT = 5;',
+        '恢复方式：在 shared/watchdog.js 恢复 export const WATCHDOG_FAIL_LIMIT = 5;',
       ].join('\n')
-    ).not.toBe(null);
-
-    const limit = Number(m[1]);
+    ).toBe(true);
     expect(
       limit >= 5,
       [

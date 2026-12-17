@@ -17,7 +17,7 @@ import profileUtil from '../shared/profile.cjs';
 import { createGroupPanel } from './group_panel.js';
 import { config } from '../shared/config.js';
 import mediaDoc from '../shared/media_doc.cjs';
-import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRestartLog } from '../shared/watchdog.js';
+import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRestartLog, WATCHDOG_FAIL_LIMIT } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
@@ -557,7 +557,7 @@ const TAB_BAR_HEIGHT = config.tabBarHeight;
 const WATCHDOG_TARGETS = parseWatchdogTargets(process.env.AI_BROWSER_WATCHDOG_URLS);
 const WATCHDOG_INTERVAL = 30000; // probe cadence
 const WATCHDOG_TIMEOUT = 5000;   // per-target per-probe deadline
-const WATCHDOG_FAIL_LIMIT = 5;   // relaunch after this many consecutive failures
+// WATCHDOG_FAIL_LIMIT 单源在 shared/watchdog.js（测试断言其真实值；不得低于 5）
 // 重拉账本（跨进程）：relaunch 是**新进程**，进程内计数会归零，于是"断网 →
 // 每 2 分钟重拉一次"能无限循环（2026-12-05 实测一天 121 次）。把它落盘。
 const WATCHDOG_RESTART_LIMIT = 3;         // 这个窗口内最多重拉 3 次

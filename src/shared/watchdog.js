@@ -19,6 +19,10 @@
 // loops), so baidu.com is a second, region-friendly probe.
 export const DEFAULT_WATCHDOG_TARGETS = ['https://example.com/', 'https://www.baidu.com/'];
 
+// 连续探测失败多少次才考虑 relaunch 的默认阈值（主进程探测循环直接使用）。
+// 放在这里而不是 index.js：这是安全下限，测试直接断言真实导出值，不用正则读源码。
+export const WATCHDOG_FAIL_LIMIT = 5;
+
 // Values that explicitly turn the watchdog off (case-insensitive).
 const WATCHDOG_OFF_VALUES = ['0', 'off', 'false', 'no'];
 
