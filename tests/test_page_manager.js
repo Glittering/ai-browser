@@ -6992,3 +6992,70 @@ describe('网络请求索引有界（PM-NETIDX）', () => {
     expect(pm._networkRequestMap.get(4).has('b1')).toBe(true);
   });
 });
+
+describe('首屏抓包 gate（PM-GATE）', () => {
+  function installFakeSession() {
+    let listener = null;
+    const fakeSession = { webRequest: { onBeforeRequest: (fn) => { listener = fn; } } };
+    expect(pm._installNetworkCaptureGate(fakeSession)).toBe(true);
+    return (details) => {
+      const calls = [];
+      listener(details, (r) => calls.push(r));
+      return calls;
+    };
+  }
+
+  it('PM-GATE-1 主文档直接放行，子资源暂扣到 release 后再放行', () => {
+    const fire = installFakeSession();
+    const wc = { id: 9001, isDestroyed: () => false, once: () => {} };
+    pm._armCaptureGate(wc);
+    expect(fire({ resourceType: 'mainFrame', webContentsId: 9001 })).toHaveLength(1);
+    const scriptCalls = fire({ resourceType: 'script', webContentsId: 9001 });
+    expect(scriptCalls).toHaveLength(0);
+    pm._releaseCaptureGate(wc);
+    expect(scriptCalls).toHaveLength(1);
+  });
+
+  it('PM-GATE-2 未 arm 的 tab / 其它 tab / 无 webContentsId 的请求立即放行', () => {
+    const fire = installFakeSession();
+    const wc = { id: 9002, isDestroyed: () => false, once: () => {} };
+    pm._armCaptureGate(wc);
+    expect(fire({ resourceType: 'script', webContentsId: 9999 })).toHaveLength(1);
+    expect(fire({ resourceType: 'image', webContentsId: undefined })).toHaveLength(1);
+    // 释放后同一个 tab 的新请求也直接放行
+    pm._releaseCaptureGate(wc);
+    expect(fire({ resourceType: 'script', webContentsId: 9002 })).toHaveLength(1);
+  });
+
+  it('PM-GATE-3 tab 销毁（destroyed 事件）时释放 waiters，不把请求挂死', () => {
+    const fire = installFakeSession();
+    let destroyedCb = null;
+    const wc = {
+      id: 9003,
+      isDestroyed: () => false,
+      once: (ev, fn) => { if (ev === 'destroyed') destroyedCb = fn; },
+    };
+    pm._armCaptureGate(wc);
+    const calls = fire({ resourceType: 'image', webContentsId: 9003 });
+    expect(calls).toHaveLength(0);
+    destroyedCb();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('PM-GATE-4 300ms 超时兜底放行（enable 一直不回来也不挂死页面）', async () => {
+    vi.useFakeTimers();
+    try {
+      const fire = installFakeSession();
+      const wc = { id: 9004, isDestroyed: () => false, once: () => {} };
+      pm._armCaptureGate(wc);
+      const calls = fire({ resourceType: 'stylesheet', webContentsId: 9004 });
+      expect(calls).toHaveLength(0);
+      vi.advanceTimersByTime(299);
+      expect(calls).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

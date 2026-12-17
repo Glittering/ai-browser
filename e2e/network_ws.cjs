@@ -54,6 +54,31 @@ function startServer() {
     const server = http.createServer((req, res) => {
       const p = (req.url || "").split("?")[0];
       const cors = { "Content-Type": "text/plain; charset=utf-8" };
+      // 首屏解析期子资源 fixture：new_tab({url}) 直开时，renderer 首个文档
+      // 开始解析可能早于 Network.enable 生效 —— requestWillBeSent 会丢，
+      // 但 responseReceived 仍会到，network_list 必须仍能看到这些请求。
+      if (p === "/net-first") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';",
+        });
+        return res.end(`<!doctype html><html><head><meta charset="utf-8"><title>FirstScreen</title>
+<script src="/net-first/a.js"></script><link rel="stylesheet" href="/net-first/s.css"></head>
+<body><p>first screen fixture</p><img src="/net-first/i.png"><script src="/net-first/b.js"></script></body></html>`);
+      }
+      if (p === "/net-first/a.js" || p === "/net-first/b.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600" });
+        return res.end("window.__first=(window.__first||0)+1;");
+      }
+      if (p === "/net-first/s.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=3600" });
+        return res.end("body{color:#111}");
+      }
+      if (p === "/net-first/i.png") {
+        res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "public, max-age=3600" });
+        return res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+      }
       if (p === "/api/get") {
         res.writeHead(200, cors);
         return res.end("GET-PAYLOAD-OK");
@@ -449,6 +474,48 @@ guard.track(child);
   const off = (await call("ui.network_configure", { tab, enabled: false })).result;
   check("N-20 可以关掉抓包（保留关闭开关）", off && off.enabled === false, JSON.stringify(off));
   await call("ui.network_configure", { tab, enabled: true, capture_bodies: "api" });
+
+  // =======================================================================
+  // H. 首屏解析期子资源：response 侧冷启动不丢记录
+  // =======================================================================
+  console.log("\n[H. 首屏解析期子资源不丢记录]");
+  const firstTab = (await call("ui.new_tab", { url: HOST + "/net-first" })).result?.tab;
+  for (let i = 0; i < 50; i++) {
+    const href = String((await ev("(function(){return location.href;})()", firstTab)) || "");
+    if (href.indexOf("/net-first") >= 0) break;
+    await sleep(200);
+  }
+  await sleep(1200);
+  const firstList = await netList({ tab: firstTab, limit: 200 });
+  const firstReqs = firstList.requests || [];
+  const firstByPath = (p) => firstReqs.find((r) => typeof r.url === "string" && r.url.indexOf(p) >= 0);
+  const docReq = firstByPath("/net-first");
+  const aJs = firstByPath("/net-first/a.js");
+  const bJs = firstByPath("/net-first/b.js");
+  const sCss = firstByPath("/net-first/s.css");
+  const iImg = firstByPath("/net-first/i.png");
+  check("N-21 直开 URL 的首屏解析期子资源全部出现在 network_list（不丢记录）",
+    !!docReq && !!aJs && !!bJs && !!sCss && !!iImg,
+    JSON.stringify({ doc: !!docReq, a: !!aJs, b: !!bJs, css: !!sCss, img: !!iImg, n: firstReqs.length, urls: firstReqs.map((r) => [r.url, r.request_phase, r.state, r.error && r.error.text]) }));
+  const subs = [aJs, bJs, sCss, iImg].filter(Boolean);
+  check("N-21b 首屏子资源有 status/mime/resource_type/request_phase，不伪造 method",
+    subs.length === 4 && subs.every((r) =>
+      r.status === 200 &&
+      typeof r.mime_type === "string" && r.mime_type.length > 0 &&
+      typeof r.resource_type === "string" && r.resource_type.length > 0 &&
+      (r.request_phase === "captured" || r.request_phase === "missed") &&
+      (r.request_phase === "captured" ? typeof r.method === "string" : r.method === null)),
+    JSON.stringify(subs.map((r) => ({ u: r.url && r.url.split("/").pop(), p: r.request_phase, m: r.method, s: r.status, b: r.response_body_state }))));
+  const missedSub = subs.find((r) => r.request_phase === "missed");
+  if (missedSub) {
+    check("N-21c request 侧缺失的记录如实标 request_body/response_body unavailable（不静默 null）",
+      missedSub.has_request_body === null &&
+      missedSub.request_body_state === "unavailable" &&
+      missedSub.response_body_state === "unavailable",
+      JSON.stringify({ hrb: missedSub.has_request_body, rbs: missedSub.request_body_state, resp: missedSub.response_body_state }));
+  } else {
+    note("本次首屏子资源全部在 Network.enable 生效后才被解析（request_phase=captured），未触发冷启动路径。");
+  }
 
   note("抓包只覆盖 Network.enable 之后、已附着 tab 内发生的请求；multipart 文件字节、"
     + "流式上传、SSE/WebSocket frame 不承诺全量。POST body 是【最终发出】的内容，"

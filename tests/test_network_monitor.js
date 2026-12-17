@@ -460,3 +460,131 @@ describe('兼容旧 ui.network_body 的选取规则', () => {
     expect(picked.request_id).toBe('dup2');
   });
 });
+
+describe('首屏 request 侧丢失：responseReceived 冷启动记录', () => {
+  const respParams = (requestId, over = {}) => ({
+    requestId,
+    loaderId: 'L1',
+    timestamp: 1000.05,
+    type: 'Script',
+    frameId: 'F1',
+    response: {
+      url: 'http://x.test/sync1.js',
+      status: 200,
+      statusText: 'OK',
+      mimeType: 'application/javascript',
+      headers: { 'content-type': 'application/javascript' },
+      timing: { requestTime: 1700000000, receiveHeadersEnd: 50 },
+      ...(over.response || {}),
+    },
+    ...over,
+  });
+
+  it('NM-26 没有 requestWillBeSent 时 responseReceived 仍建记录，请求侧如实标未知', () => {
+    const m = mkMonitor();
+    m.onResponseReceived(TAB, respParams('r-late'));
+    const rows = m.list({ tab: TAB }).requests;
+    expect(rows).toHaveLength(1);
+    const r = rows[0];
+    expect(r.url).toBe('http://x.test/sync1.js');
+    expect(r.method).toBe(null);
+    expect(r.request_phase).toBe('missed');
+    expect(r.has_request_body).toBe(null);
+    expect(r.request_body_state).toBe('unavailable');
+    expect(r.resource_type).toBe('Script');
+    expect(r.status).toBe(200);
+    expect(r.state).toBe('pending');
+    expect(r.started_at).toBe(new Date(1700000000 * 1000).toISOString());
+  });
+
+  it('NM-27 response 冷启动后 dataReceived/loadingFinished 正常收尾，body 明确 unavailable 且不浪费 CDP 往返', async () => {
+    const m = mkMonitor();
+    let fetchCalls = 0;
+    m.setBodyFetcher(TAB, async () => { fetchCalls += 1; return { data: 'x' }; });
+    m.onResponseReceived(TAB, respParams('r-late', { timestamp: 1000.05 }));
+    m.onDataReceived(TAB, { requestId: 'r-late', dataLength: 10, encodedDataLength: 12 });
+    m.onLoadingFinished(TAB, { requestId: 'r-late', timestamp: 1000.10, encodedDataLength: 12 });
+    await new Promise((r) => setImmediate(r));
+    const rec = m.list({ tab: TAB }).requests[0];
+    expect(rec.state).toBe('finished');
+    expect(rec.decoded_data_length).toBe(10);
+    expect(rec.encoded_data_length).toBe(12);
+    expect(rec.duration_ms).toBe(100);
+    expect(rec.response_body_state).toBe('unavailable');
+    expect(fetchCalls).toBe(0);
+    await expect(m.get(rec.network_id, { include_response_body: true }))
+      .rejects.toMatchObject({ rpcCode: NETWORK_ERROR_CODES.NETWORK_BODY_UNAVAILABLE });
+    await expect(m.get(rec.network_id, { include_request_body: true }))
+      .rejects.toMatchObject({ rpcCode: NETWORK_ERROR_CODES.NETWORK_BODY_UNAVAILABLE });
+  });
+
+  it('NM-28 冷启动记录参与过滤，method 未知不匹配 GET 过滤；详情如实给出未知请求侧', async () => {
+    const m = mkMonitor();
+    m.onResponseReceived(TAB, respParams('r-late'));
+    expect(m.list({ tab: TAB, url_contains: 'sync1' }).requests).toHaveLength(1);
+    expect(m.list({ tab: TAB, resource_type: ['Script'] }).requests).toHaveLength(1);
+    expect(m.list({ tab: TAB, method: ['GET'] }).requests).toHaveLength(0);
+    const d = await m.get(`${TAB}:r-late:0`, { include_request_headers: true });
+    expect(d.request.headers).toEqual([]);
+    expect(d.request.headers_source).toBe(null);
+    expect(d.request.initiator).toBe(null);
+    expect(d.request.document_url).toBe(null);
+    expect(d.request.frame_id).toBe('F1');
+    expect(d.request.loader_id).toBe('L1');
+    expect(d.record.request_phase).toBe('missed');
+  });
+
+  it('NM-29 正常 requestWillBeSent 记录标记 request_phase=captured（不回归）', () => {
+    const m = mkMonitor();
+    const id = fireGet(m, 'http://x.test/ok');
+    const rec = m.list({ tab: TAB }).requests.find((r) => r.request_id === id);
+    expect(rec.request_phase).toBe('captured');
+    expect(rec.method).toBe('GET');
+  });
+
+  it('NM-30 冷启动记录之后到达的 redirect 请求正常收尾上一跳并新建下一跳', async () => {
+    const m = mkMonitor();
+    m.onResponseReceived(TAB, respParams('r-redir', { response: { url: 'http://x.test/old', status: 302, headers: { location: '/new' } } }));
+    m.onRequestWillBeSent(TAB, {
+      requestId: 'r-redir',
+      type: 'Script',
+      request: { url: 'http://x.test/new', method: 'GET', headers: {} },
+      timestamp: 1000.2,
+      wallTime: 1700000001,
+      redirectResponse: { url: 'http://x.test/old', status: 302, headers: { location: '/new' } },
+    });
+    const rows = m.list({ tab: TAB }).requests;
+    expect(rows).toHaveLength(2);
+    const hop0 = rows.find((r) => r.network_id === `${TAB}:r-redir:0`);
+    const hop1 = rows.find((r) => r.network_id === `${TAB}:r-redir:1`);
+    expect(hop0.state).toBe('finished');
+    expect(hop0.status).toBe(302);
+    expect(hop1.url).toBe('http://x.test/new');
+    expect(hop1.method).toBe('GET');
+    expect(hop1.request_phase).toBe('captured');
+    const d1 = await m.get(hop1.network_id);
+    expect(d1.request.redirect_index).toBe(1);
+  });
+
+  it('NM-31 没有 requestWillBeSent 的 loadingFailed 也留记录（URL 未知但错误与类型可查）', () => {
+    const m = mkMonitor();
+    m.onLoadingFailed(TAB, {
+      requestId: 'r-fail',
+      timestamp: 1000.05,
+      type: 'Script',
+      errorText: 'net::ERR_CONNECTION_REFUSED',
+    });
+    const rows = m.list({ tab: TAB }).requests;
+    expect(rows).toHaveLength(1);
+    const r = rows[0];
+    expect(r.url).toBe(null);
+    expect(r.method).toBe(null);
+    expect(r.request_phase).toBe('missed');
+    expect(r.resource_type).toBe('Script');
+    expect(r.state).toBe('failed');
+    expect(r.error.text).toBe('net::ERR_CONNECTION_REFUSED');
+    expect(r.response_body_state).toBe('unavailable');
+    expect(m.list({ tab: TAB, url_contains: 'anything' }).requests).toHaveLength(0);
+    expect(m.list({ tab: TAB, state: ['failed'] }).requests).toHaveLength(1);
+  });
+});

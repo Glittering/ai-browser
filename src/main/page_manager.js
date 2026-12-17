@@ -556,6 +556,71 @@ class PageManager {
     this.mediaInline.install(session);
     this._installPermissionHandler(session);
     this._installClientHintBridge(session);
+    this._installNetworkCaptureGate(session);
+  }
+
+  // ==== 首屏抓包 gate ====================================================
+  // 唯一目的：让新 tab 的首屏子资源请求等到它的 CDP Network 域确认生效之后再
+  // 发出去，这样 responseReceived 一定到达 network_monitor（否则快请求会在
+  // Network.enable 处理之前就结束，CDP 一个事件都不发）。
+  // 只暂扣非主文档请求；主文档必须放行（renderer/文档提交是 Network.enable
+  // 能被处理的前提，扣住它会死锁）。Network 域生效、抓包关闭、tab 关闭或
+  // 300ms 超时都会放行，绝不永久挂住请求。
+
+  _armCaptureGate(wc) {
+    if (!wc || wc.isDestroyed()) return;
+    if (!this._captureGates) this._captureGates = new Map();
+    const prev = this._captureGates.get(wc.id);
+    if (prev) { this._releaseCaptureGate(wc); }
+    this._captureGates.set(wc.id, { waiters: new Set() });
+    try {
+      wc.once('destroyed', () => this._releaseCaptureGate(wc));
+    } catch (_) { /* 老版本/已销毁 */ }
+  }
+
+  _releaseCaptureGate(wcOrId) {
+    if (!this._captureGates) return;
+    const id = typeof wcOrId === 'number' ? wcOrId : (wcOrId && wcOrId.id);
+    const g = this._captureGates.get(id);
+    if (!g) return;
+    this._captureGates.delete(id);
+    for (const fn of Array.from(g.waiters)) {
+      try { fn(); } catch (_) { /* 放行失败不影响其它请求 */ }
+    }
+    g.waiters.clear();
+  }
+
+  _installNetworkCaptureGate(session) {
+    if (!session || typeof session.webRequest?.onBeforeRequest !== 'function') return false;
+    try {
+      // Electron 每种 webRequest 回调每个 session 只能挂一个监听；目前没有别的
+      // 模块用 onBeforeRequest（media_inline 用 onHeadersReceived，client-hint
+      // 用 onResponseStarted/onBeforeSendHeaders）。
+      session.webRequest.onBeforeRequest((details, callback) => {
+        try {
+          if (!details || details.resourceType === 'mainFrame') return callback({});
+          const g = this._captureGates && this._captureGates.get(details.webContentsId);
+          if (!g) return callback({});
+          let done = false;
+          const release = () => {
+            if (done) return;
+            done = true;
+            try { callback({}); } catch (_) { /* 请求已被取消 */ }
+          };
+          g.waiters.add(release);
+          const timer = setTimeout(() => {
+            g.waiters.delete(release);
+            release();
+          }, 300);
+          if (timer && typeof timer.unref === 'function') timer.unref();
+        } catch (_) {
+          try { callback({}); } catch (__) { /* 请求已被取消 */ }
+        }
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /**
@@ -5117,6 +5182,11 @@ class PageManager {
     // Network：默认在首个真实导航前就启用（不再等订阅），否则初始 HTML/API 与
     // 导航阶段发出的 POST 全部丢失 —— agent 永远拿不到它们的请求体。
     // 关闭开关：AI_BROWSER_NETWORK_CAPTURE=0 或 ui.network_configure{enabled:false}。
+    // 首屏抓包 gate：renderer 首个文档解析期发出的子资源可能早于 Network.enable
+    // 生效（实测 CSS/图片连 responseReceived 都不会有）。在抓包启用时先把该 tab 的
+    // 非主文档请求暂扣到 Network 域确认生效（或 300ms 超时），主文档不扣 —— 否则
+    // renderer 起不来、enable 永远等不到。
+    if (this.networkMonitor.tabConfig(tabId).enabled) this._armCaptureGate(view.webContents);
     this._ensureNetworkCapture(tabId, view);
     // window.open 垫片不在这里调：它返回的 Promise 要被下面的首次导航等
     // （见文件末尾 navWhenShimReady），在这里提前调会消耗掉首次注入。
@@ -5830,7 +5900,10 @@ class PageManager {
     // 按身份摘、只 detach 本进程 own 的附件；wc 还活着且有 pending attempt 时
     // entry 退休保留（绝不把 detach 当作"命令已取消"的证据）（T-ATT-29）。
     const entry = this._cdpTabs.get(tabId);
-    if (entry) this._retireCdpEntry(tabId, entry, 'tab-closed');
+    if (entry) {
+      this._releaseCaptureGate(entry.wc);
+      this._retireCdpEntry(tabId, entry, 'tab-closed');
+    }
     this._networkRequestMap.delete(tabId);
     // 释放该 tab 的抓包日志与 body 内存，避免关掉的 tab 继续占着配额。
     this.networkMonitor.clearBodyFetcher(tabId);
@@ -7360,7 +7433,7 @@ class PageManager {
   // 逐个降级，最后一档是裸 Network.enable。
   _ensureNetworkCapture(tabId, view) {
     const cfg = this.networkMonitor.tabConfig(tabId);
-    if (!cfg.enabled) return;
+    if (!cfg.enabled) { this._releaseCaptureGate(view && view.webContents); return; }
     try {
       const wc = view.webContents;
       // ER-010B §3A.4(a)：创建统一走 entry 工厂，且**必须 arm:false** ——
@@ -7374,7 +7447,7 @@ class PageManager {
       }
       const entry = this._cdpTabs.get(tabId);
       if (!entry || entry.wc !== wc) return;
-      if (entry.domains.has('Network')) return;
+      if (entry.domains.has('Network')) { this._releaseCaptureGate(wc); return; }
       const attempts = [
         {
           maxPostDataSize: MAX_POST_DATA_SIZE,
@@ -7398,9 +7471,13 @@ class PageManager {
         return { data: r.body || '', base64Encoded: !!r.base64Encoded, complete: true };
       });
       const tryEnable = (i) => {
-        if (i >= attempts.length) return;
+        if (i >= attempts.length) { this._releaseCaptureGate(wc); return; }
         Promise.resolve(wc.debugger.sendCommand('Network.enable', attempts[i]))
-          .then(() => { entry.domains.add('Network'); })
+          .then(() => {
+            entry.domains.add('Network');
+            // 抓包域确认生效：放行该 tab 在首个文档解析期被 gate 暂扣的子资源。
+            this._releaseCaptureGate(wc);
+          })
           .catch(() => tryEnable(i + 1));
       };
       tryEnable(0);

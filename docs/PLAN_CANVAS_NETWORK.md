@@ -345,6 +345,16 @@ Network.enable({
    - 记录 errorText、canceled、blockedReason，状态为 `failed`，不得伪造成 HTTP status 0 的正常响应。
 8. 可选 raw WS 推送 `network_request` / `network_finished`；MCP 路径不依赖推送，使用 `browse_network(operation:"list")` 轮询。
 
+**首屏 request 侧缺失（2026-12-17 实测补）**：新 tab 的 renderer 首个文档开始解析时，CDP 的 `Network.enable` 才刚被 renderer 主线程处理（实测总在解析开始后 2–3ms 才生效），所以首屏由 HTML 解析器发出的子资源可能：
+
+- 只有 response 侧事件（`responseReceived` / `dataReceived` / `loadingFinished`，有 requestId/url/status/headers/timing）而没有 `requestWillBeSent`；
+- 若在 `Network.enable` 生效前就已完成，连 response 侧事件都没有（实测 CSS/图片会整条消失）。
+
+对应两条规则：
+
+- `NetworkMonitor.onResponseReceived` 在没有既有记录时从响应侧冷启动记录（`request_phase:"missed"`）：`method` / `has_request_body` / `headers_source` 为 `null`（未知，不猜成 GET/无 body），`request_body_state:"unavailable"`，响应体直接标 `unavailable`（CDP 的 `NetworkResourcesData` 没登记这条请求，`getResponseBody` 必然失败，不再浪费一次注定失败的往返）；之后到达的 `dataReceived` / `loadingFinished` / redirect 正常接续。`loadingFailed` 冷启动同理，但没有 URL（`url:null`）。
+- `PageManager` 给抓包启用中的新 tab 装一个请求 gate（`session.webRequest.onBeforeRequest`，按 `webContentsId`）：主文档放行（renderer/文档提交是 `Network.enable` 能被处理的前提），非主文档请求暂扣到该 tab 的 Network 域确认生效（或 300ms 超时 / tab 销毁 / 抓包关闭）后再放行。这样首屏子资源至少一定会有 response 侧记录，不会"整条消失"。
+
 ### 2.3.3 记录模型
 
 ```ts
@@ -356,8 +366,9 @@ type NetworkRecord = {
   tab_id: number;
   frame_id?: string;
   loader_id?: string;
-  url: string;
-  method: string;
+  url: string | null;             // 冷启动的失败请求没有 URL（loadingFailed 不带 URL）
+  method: string | null;          // null = request 侧缺失（request_phase:"missed"）
+  request_phase: 'captured' | 'missed';
   resource_type: string;          // Document | XHR | Fetch | Script | ...
   started_at: string;             // wallTime 转 ISO
   started_monotonic: number;
@@ -369,7 +380,7 @@ type NetworkRecord = {
   mime_type?: string;
   encoded_data_length?: number;
   decoded_data_length?: number;
-  has_request_body: boolean;
+  has_request_body: boolean | null; // null = 不知道（request 侧缺失）
   request_body_state: 'none'|'captured'|'partial'|'evicted'|'unavailable';
   response_body_state: 'pending'|'lazy'|'captured'|'partial'|'evicted'|'unavailable';
   initiator?: object;
@@ -585,7 +596,7 @@ browse_network(operation: "list" | "get" | "clear" | "configure", ...)
 
 ## 2.7 能力边界
 
-- 只能看到已附着 tab/相关 target 且在 `Network.enable` 之后发生的请求；其他 Electron main process、其他应用、附着前请求不可见。
+- 只能看到已附着 tab/相关 target 的请求；其他 Electron main process、其他应用不可见。新 tab 首个文档解析最前面几毫秒发出的请求可能缺 request 侧（`request_phase:"missed"`，method/headers/body 未知或不可得），响应侧记录由冷启动 + 首屏 gate 保证不丢（见 2.3.2）。
 - `Network.getResponseBody` 可能因导航、CDP buffer 淘汰、下载、缓存、stream/SSE 未结束而失败；durable messages 也不是无限存储。
 - multipart 文件字节、流式上传、浏览器内部生成/禁止脚本设置的 headers、HTTP/2 pseudo-header 顺序不保证能精确复现。
 - ExtraInfo 可能缺失或乱序；此时只能返回普通 event headers，并明确 `headers_source`。

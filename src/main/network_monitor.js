@@ -71,6 +71,14 @@ export function defaultLimits() {
 // Network.enable 的 postData 内联上限；拿不到时再走 Network.getRequestPostData。
 export const MAX_POST_DATA_SIZE = envInt('AI_BROWSER_NETWORK_MAX_POST_DATA', 1024 * 1024);
 
+// 新 tab 的 renderer 在首个文档开始解析之后才能处理 Network.enable，所以首屏由
+// HTML 解析器发出的子资源可能只送达 response 侧事件（responseReceived /
+// loadingFinished）或 loadingFailed，没有 requestWillBeSent。记录从响应侧冷启动：
+// 请求侧字段如实标未知（method / has_request_body 为 null，headers_source 为 null），
+// CDP 的 NetworkResourcesData 里没有这条请求，响应体也取不到 —— 直接标 unavailable，
+// 不去发注定失败的 getResponseBody 往返。
+export const MISSED_REQUEST_REASON = 'request phase missed: Network.enable became active after this request started (first-screen request of a new tab); CDP has no request record or response body for it';
+
 function nowIso(ms) {
   try { return new Date(ms).toISOString(); } catch (e) { return new Date().toISOString(); }
 }
@@ -342,6 +350,78 @@ export class NetworkMonitor {
 
   // ==== CDP 事件入口 =====================================================
 
+  // 响应侧冷启动（见 MISSED_REQUEST_REASON）：CDP 没给 requestWillBeSent，
+  // 但 responseReceived 里有 url / type / status / headers / timing，足以建一条
+  // 可查询的记录；请求侧留 null，不猜成 GET / 无请求体。
+  _recordFromResponse(tabId, params) {
+    const resp = params.response || {};
+    const timing = resp.timing || {};
+    const requestTime = Number.isFinite(timing.requestTime) && timing.requestTime > 0 ? timing.requestTime : null;
+    const headersEnd = Number.isFinite(timing.receiveHeadersEnd) && timing.receiveHeadersEnd >= 0 ? timing.receiveHeadersEnd : 0;
+    const ts = typeof params.timestamp === 'number' ? params.timestamp : Date.now() / 1000;
+    return {
+      seq: ++seqCounter,
+      network_id: this._networkId(tabId, params.requestId, 0),
+      request_id: String(params.requestId),
+      redirect_index: 0,
+      tab_id: tabId,
+      frame_id: params.frameId != null ? String(params.frameId) : null,
+      loader_id: params.loaderId != null ? String(params.loaderId) : null,
+      url: resp.url != null ? String(resp.url) : null,
+      method: null,
+      resource_type: String(params.type || 'Other'),
+      started_at: requestTime != null ? nowIso(requestTime * 1000) : nowIso(Date.now()),
+      // responseReceived 的 timestamp 减 receiveHeadersEnd 反推请求起点。
+      started_monotonic: ts - headersEnd / 1000,
+      state: 'pending',
+      request_phase: 'missed',
+      has_request_body: null,
+      request_body_state: 'unavailable',
+      response_body_state: 'pending',
+      headers_source: null,
+      initiator: null,
+      document_url: null,
+      _headers: [],
+      _reqFetchTried: false,
+      _respFetchTried: false,
+      _reqBodyBytes: 0,
+      _respBodyBytes: 0,
+    };
+  }
+
+  // 连响应都没有（失败请求）时 loadingFailed 只给 requestId / type / errorText，
+  // URL 拿不到就留 null —— 至少"有一次 Script 请求 ERR_CONNECTION_REFUSED"不丢。
+  _recordFromFailure(tabId, params) {
+    const ts = typeof params.timestamp === 'number' ? params.timestamp : Date.now() / 1000;
+    return {
+      seq: ++seqCounter,
+      network_id: this._networkId(tabId, params.requestId, 0),
+      request_id: String(params.requestId),
+      redirect_index: 0,
+      tab_id: tabId,
+      frame_id: null,
+      loader_id: null,
+      url: null,
+      method: null,
+      resource_type: String(params.type || 'Other'),
+      started_at: nowIso(Date.now()),
+      started_monotonic: ts,
+      state: 'failed',
+      request_phase: 'missed',
+      has_request_body: null,
+      request_body_state: 'unavailable',
+      response_body_state: 'unavailable',
+      headers_source: null,
+      initiator: null,
+      document_url: null,
+      _headers: [],
+      _reqFetchTried: false,
+      _respFetchTried: false,
+      _reqBodyBytes: 0,
+      _respBodyBytes: 0,
+    };
+  }
+
   onRequestWillBeSent(tabId, params) {
     if (!this.tabConfig(tabId).enabled) return null;
     const requestId = params.requestId;
@@ -372,6 +452,7 @@ export class NetworkMonitor {
       started_at: nowIso(params.wallTime ? params.wallTime * 1000 : Date.now()),
       started_monotonic: typeof params.timestamp === 'number' ? params.timestamp : Date.now() / 1000,
       state: 'pending',
+      request_phase: 'captured',
       has_request_body: !!req.hasPostData || !!req.postData,
       request_body_state: (req.hasPostData || req.postData) ? 'pending' : 'none',
       response_body_state: 'pending',
@@ -400,6 +481,7 @@ export class NetworkMonitor {
   }
 
   _reqBodyState(rec) {
+    if (rec.has_request_body == null) return 'unavailable';
     if (!rec.has_request_body) return 'none';
     if (rec._reqEvicted) return 'evicted';
     if (rec._reqBody) return rec.request_body_state === 'evicted' ? 'evicted' : rec.request_body_state;
@@ -443,8 +525,8 @@ export class NetworkMonitor {
 
   onResponseReceived(tabId, params) {
     if (!this.tabConfig(tabId).enabled) return null;
-    const rec = this._findByRequestId(tabId, params.requestId);
-    if (!rec) return null;
+    let rec = this._findByRequestId(tabId, params.requestId);
+    if (!rec) rec = this._insert(this._recordFromResponse(tabId, params));
     this._applyResponse(rec, params.response, { type: params.type });
     return rec;
   }
@@ -494,6 +576,11 @@ export class NetworkMonitor {
     if (startMs && typeof params.timestamp === 'number') {
       rec.duration_ms = Math.max(0, Math.round(params.timestamp * 1000 - startMs));
     }
+    if (rec.request_phase === 'missed') {
+      rec.response_body_state = 'unavailable';
+      rec._respError = MISSED_REQUEST_REASON;
+      return rec;
+    }
     if (rec.response_body_state === 'pending') rec.response_body_state = 'lazy';
     if (this._shouldCaptureResponse(rec)) this._fetchResponseBody(tabId, rec);
     return rec;
@@ -509,6 +596,11 @@ export class NetworkMonitor {
 
   async _fetchResponseBody(tabId, rec) {
     if (rec._respFetching || rec._respEvicted) return;
+    if (rec.request_phase === 'missed') {
+      rec.response_body_state = 'unavailable';
+      rec._respError = MISSED_REQUEST_REASON;
+      return;
+    }
     rec._respFetching = true;
     rec._respFetchTried = true;
     const fn = this._fetchers.get(tabId);
@@ -534,8 +626,8 @@ export class NetworkMonitor {
 
   onLoadingFailed(tabId, params) {
     if (!this.tabConfig(tabId).enabled) return null;
-    const rec = this._findByRequestId(tabId, params.requestId);
-    if (!rec) return null;
+    let rec = this._findByRequestId(tabId, params.requestId);
+    if (!rec) rec = this._insert(this._recordFromFailure(tabId, params));
     rec.state = 'failed';
     rec.finished_at = nowIso(Date.now());
     rec.error = {
@@ -625,7 +717,7 @@ export class NetworkMonitor {
       if (methods && methods.indexOf(rec.method) < 0) continue;
       if (types && types.indexOf(rec.resource_type) < 0) continue;
       if (states && states.indexOf(rec.state) < 0) continue;
-      if (urlContains !== null && rec.url.indexOf(urlContains) < 0) continue;
+      if (urlContains !== null && (rec.url == null ? '' : rec.url).indexOf(urlContains) < 0) continue;
       if (statusMin !== null && !(rec.status != null && rec.status >= statusMin)) continue;
       if (statusMax !== null && !(rec.status != null && rec.status <= statusMax)) continue;
       if (startedAfter !== null && !(rec.started_at && rec.started_at >= startedAfter)) continue;
@@ -667,6 +759,7 @@ export class NetworkMonitor {
       encoded_data_length: rec.encoded_data_length,
       decoded_data_length: rec.decoded_data_length,
       from_disk_cache: rec.from_disk_cache,
+      request_phase: rec.request_phase,
       has_request_body: rec.has_request_body,
       request_body_state: this._reqBodyState(rec),
       response_body_state: rec.response_body_state,
@@ -738,6 +831,13 @@ export class NetworkMonitor {
   async _readBody(rec, which, offset, limit) {
     const isReq = which === 'request';
     if (isReq) {
+      if (rec.has_request_body == null) {
+        throw new NetworkError(
+          NETWORK_ERROR_CODES.NETWORK_BODY_UNAVAILABLE,
+          'NETWORK_BODY_UNAVAILABLE: ' + MISSED_REQUEST_REASON,
+          { network_id: rec.network_id, side: which, state: 'unavailable' }
+        );
+      }
       // pending：先补一次 getRequestPostData（可能事件还没到 / 内联缺失）。
       if (!rec._reqBody && rec.has_request_body) await this._fetchRequestBody(rec.tab_id, rec);
     } else if (!rec._respEvicted && !rec._respBody && (rec.state === 'finished' || rec.state === 'failed')) {
@@ -799,7 +899,7 @@ export class NetworkMonitor {
       const rec = this._records.get(id);
       if (!rec || rec.tab_id !== tabId) continue;
       if (rec.state !== 'finished') continue;
-      if (String(rec.url).indexOf(String(urlPattern == null ? '' : urlPattern)) < 0) continue;
+      if (String(rec.url == null ? '' : rec.url).indexOf(String(urlPattern == null ? '' : urlPattern)) < 0) continue;
       if (!best || rec.seq > best.seq) best = rec;
     }
     return best;

@@ -90,6 +90,7 @@ const NOT_PER_TAB = {
   _snapshots: '值是 {tab, ...}，_cleanupTabResources 里手写遍历清（结构不是直接 tabId）',
   _networkRequestMap: '键是 tabId、值是 Map(requestId -> {url, finished})；关页时 _cleanupTabResources 整表 delete(tabId)，表内条目有上限',
   _cdpTabs: '值是 {wc}，清理前必须 debugger.detach()（有副作用，不能放进纯函数）',
+  _captureGates: '键是 webContentsId（不是 tabId）；由 _releaseCaptureGate 在 Network 域生效/关页/wc destroyed/300ms 超时释放并删除，纯等待者集合',
 };
 
 /**
