@@ -245,7 +245,8 @@ class PageManager {
     // 无痕组的分组序号（人每点一次「+无痕」加一）。它只用于标签栏上的编号，
     // 与 agent 的 _groupSeq 分开：两者混用会让 agent 的编号突然跳几十号。
     this._privateSeq = 0;
-    this._hookedSessions = new Set();
+    // WeakSet：关掉的无痕槽位 Session 不能因为这张去重表被强引用住
+    this._hookedSessions = new WeakSet();
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
@@ -538,7 +539,7 @@ class PageManager {
    */
   installSessionHooks(session) {
     if (!session) return;
-    if (!this._hookedSessions) this._hookedSessions = new Set();
+    if (!this._hookedSessions) this._hookedSessions = new WeakSet();
     if (this._hookedSessions.has(session)) return;
     this._hookedSessions.add(session);
     // 兼容：第一个装钩子的 session 仍是 this._session（旧代码/旧测试读它）
@@ -1011,7 +1012,11 @@ class PageManager {
    */
   newPrivateTab(url) {
     const seq = (this._privateSeq += 1);
-    const profile = profileUtil.ephemeralName(seq);
+    // 无痕槽位由池分配/回收（SessionPool.acquireEphemeral）：关组清空后复用同一分区，
+    // 避免每次开关都在 Electron 里新建一个永不释放的内存 Session（见 session_pool.js）。
+    // 编号/标签仍用单调 seq（「无痕 N」不重复），profile 名可以复用。
+    const useSlots = !!(this._pool && typeof this._pool.acquireEphemeral === 'function');
+    const profile = useSlots ? this._pool.acquireEphemeral() : profileUtil.ephemeralName(seq);
     const id = 'private:' + seq;
     const g = {
       id,
@@ -1038,7 +1043,9 @@ class PageManager {
     } catch (e) {
       this._groups.delete(id);
       try {
-        const p = this._pool && this._pool.remove(profile);
+        const p = useSlots && typeof this._pool.releaseEphemeral === 'function'
+          ? this._pool.releaseEphemeral(profile)
+          : (this._pool && this._pool.remove(profile));
         if (p && typeof p.catch === 'function') p.catch(() => {});
       } catch (_) { /* 池没建起来，没什么可清 */ }
       throw e;
@@ -1421,7 +1428,10 @@ class PageManager {
         // BrowserContext 在池里，内存只涨不落。
         if (g.kind === 'private' && g.profile && this._pool) {
           try {
-            const p = this._pool.remove(g.profile);
+            // 槽位归还：清空 session 后放回池的空闲表，下一组无痕复用同一分区
+            const p = typeof this._pool.releaseEphemeral === 'function'
+              ? this._pool.releaseEphemeral(g.profile)
+              : this._pool.remove(g.profile);
             if (p && typeof p.catch === 'function') p.catch(() => {});
           } catch (_) { /* 释放失败不影响关页 */ }
         }

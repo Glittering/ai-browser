@@ -6922,3 +6922,35 @@ describe('PageManager ↔ ws_server 契约', () => {
     expect(missing).toEqual([]);
   });
 });
+
+// 2026-12-17：无痕组走 SessionPool 槽位（见 session_pool.js 顶部事故说明）。
+// 判据：新建走 acquireEphemeral；关掉最后一页走 releaseEphemeral（不是 remove）；
+// 组编号仍单调递增（「无痕 N」不重复），槽位名可以复用。
+describe('无痕组槽位接线（PM-PRIV-SLOT）', () => {
+  it('PM-PRIV-SLOT-1: 新建取槽位、关最后一页归还槽位，不调用 remove', () => {
+    const session = {};
+    const pool = {
+      acquireEphemeral: vi.fn(() => '~private-1'),
+      ensure: vi.fn(() => session),
+      partitionOf: vi.fn(() => 'incognito@p-test'),
+      profileOf: vi.fn(() => '~private-1'),
+      releaseEphemeral: vi.fn(() => Promise.resolve({ profile: '~private-1', recycled: true })),
+      remove: vi.fn(() => Promise.resolve({})),
+    };
+    pm._pool = pool;
+    const t1 = pm.newPrivateTab('https://private.example/');
+    expect(t1).toBe(1);
+    expect(pm.groupOfTab(t1)).toBe('private:1');
+    expect(pm.groupMeta('private:1').label).toBe('无痕 1');
+    expect(pool.acquireEphemeral).toHaveBeenCalledTimes(1);
+    expect(pool.ensure).toHaveBeenCalledWith('~private-1');
+    pm.closeTab(t1);
+    expect(pool.releaseEphemeral).toHaveBeenCalledWith('~private-1');
+    expect(pool.remove).not.toHaveBeenCalled();
+    // 下一组编号继续递增，但槽位名可以复用
+    const t2 = pm.newPrivateTab('https://private.example/');
+    expect(pm.groupOfTab(t2)).toBe('private:2');
+    expect(pm.groupMeta('private:2').label).toBe('无痕 2');
+    expect(pool.acquireEphemeral).toHaveBeenCalledTimes(2);
+  });
+});

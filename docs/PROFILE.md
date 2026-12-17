@@ -126,7 +126,7 @@ localStorage、IndexedDB、HTTP 缓存、Service Worker），而一个 `webConte
 | 退出后 | 消失 | 登录态还在 |
 | 注册表 `profiles.json` | 从不写入 | 记名字与创建时间 |
 | 数量上限 | 不设上限（关最后一页即回收），**不占**具名池名额 | 16（`AI_BROWSER_MAX_PROFILES`） |
-| 回收 | 关掉这组最后一页 → 组消失 + session 释放 | 手动 `ui.profile_delete` |
+| 回收 | 关掉这组最后一页 → 组消失，清空 cookie/storage/cache 后**槽位回池**（下一组复用同一分区） | 手动 `ui.profile_delete` |
 | `profile_list` | 带 `ephemeral: true` | 不带 |
 
 ### 在这个组里继续开页
@@ -141,7 +141,7 @@ localStorage、IndexedDB、HTTP 缓存、Service Worker），而一个 `webConte
 | 当前看着人的页 / agent 的页时，点 "+" | 普通开页（公共池 / 那个 agent 的组），行为与以前完全一样 |
 | 裸 WS / CLI：`ui.new_tab {"group":"private:1"}` | 直接在指定组里开一页（`group` 与 `profile` 互斥） |
 
-关掉组里其中一页不影响其它页；**关掉最后一页**才回收组与那份 session。
+关掉组里其中一页不影响其它页；**关掉最后一页**才回收组：清空 cookie/storage/cache 后把分区槽位放回池里，下一组无痕复用它（不再每次新建一个永不释放的 Electron Session；`~private-N` 名字可以复用，标签「无痕 N」编号仍单调递增）。
 
 给 agent 的建议：**要复用登录态就用具名 pool**；无痕组是"这次用完什么都不留"的场景
 （临时看一下、不想让 cookie 落盘）。它同样不是安全边界 —— 同机同用户、同 IP、同 UA。

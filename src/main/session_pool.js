@@ -50,6 +50,17 @@ class SessionPool {
     this._meta = new Map();              // name -> { created_at }
     this._pendingDelete = [];            // partition 字符串，下次启动尽力清目录
     this._deleting = new Set();          // 正在删的名字（删除要 await 清存储，期间不许再开）
+    // 无痕组槽位复用（2026-12-17）：
+    //   Electron 的 Session 按 partition 常驻到进程退出；每开一个无痕组就 new 一个
+    //   ~private-N 分区，等于每次都在网络服务里留一份新的 BrowserContext/HTTP 缓存
+    //   高水位（实测每个组约 1MB，重页面更大，16h 可堆到 585MB）。
+    //   所以无痕组改成"槽位"：关组时清空（cookie/storage/cache/auth），清干净后把
+    //   槽位放回空闲表；下一组复用同一个分区名。并发组数不限，常驻 Session 数只随
+    //   **同时打开**的无痕组增长，不随累计开关次数增长。
+    this._ephemeralSeq = 0;
+    this._ephemeralSlots = new Set();     // 池自己分配过的无痕槽位名
+    this._ephemeralFree = [];             // 已清空、可复用的槽位名（栈）
+    this._ephemeralSessions = new Map();  // 槽位名 -> Session（复用时不重新 fromPartition）
     this._base = null;
     this._load();
   }
@@ -183,6 +194,72 @@ class SessionPool {
     return out;
   }
 
+  // ---- 无痕组槽位（见构造函数注释） -------------------------------------
+
+  /**
+   * 取一个干净的无痕槽位（同步）。有已清空的空闲槽位就复用，否则开一个新槽位。
+   * 返回的是 profile 名（`~private-N`）；调用方随后 newTab 时会经 ensure 命中它。
+   */
+  acquireEphemeral() {
+    while (this._ephemeralFree.length > 0) {
+      const name = this._ephemeralFree.pop();
+      if (this._sessions.has(name) || this._deleting.has(name)) continue;
+      let session = this._ephemeralSessions.get(name);
+      if (!session) {
+        session = this._fromPartition(this.partitionOf(name));
+        this._ephemeralSessions.set(name, session);
+      }
+      this._sessions.set(name, session);
+      this._bySession.set(session, name);
+      return name;
+    }
+    const name = profileUtil.ephemeralName(++this._ephemeralSeq);
+    this._ephemeralSlots.add(name);
+    try {
+      const session = this.ensure(name);
+      this._ephemeralSessions.set(name, session);
+      return name;
+    } catch (e) {
+      this._ephemeralSlots.delete(name);
+      throw e;
+    }
+  }
+
+  /**
+   * 归还一个无痕槽位：先摘名字，再清空该 Session；**清干净才**放回空闲表。
+   * 清理失败（storage/cache 没清掉）的槽位作废不复用 —— 宁可少一个槽位，
+   * 也不能把上一个无痕组的残留身份交给下一组。
+   */
+  async releaseEphemeral(name) {
+    const id = profileUtil.normalizeName(name);
+    if (!profileUtil.isEphemeral(id)) {
+      throw new profileUtil.ProfileError('not_ephemeral', `not an ephemeral profile: ${id}`);
+    }
+    if (this._deleting.has(id)) {
+      return { profile: id, busy: true, cookies: 0, storages: 0, cache: false };
+    }
+    const session = this._sessions.get(id);
+    if (!session) return { profile: id, cookies: 0, storages: 0, cache: false };
+    this._deleting.add(id);
+    this._sessions.delete(id);
+    this._meta.delete(id);
+    try { this._bySession.delete(session); } catch (_) { /* WeakMap.delete 不该抛 */ }
+    try {
+      const cleared = await this._clearSession(session);
+      const clean = cleared.storages === 1 && cleared.cache === true;
+      const tracked = this._ephemeralSlots.has(id);
+      if (clean && tracked && !this._ephemeralFree.includes(id)) {
+        this._ephemeralSessions.set(id, session);
+        this._ephemeralFree.push(id);
+      } else if (!clean) {
+        this._ephemeralSessions.delete(id);
+      }
+      return { profile: id, ...cleared, ...(tracked ? { recycled: clean } : {}) };
+    } finally {
+      this._deleting.delete(id);
+    }
+  }
+
   // ---- 删除 ------------------------------------------------------------
 
   /**
@@ -213,6 +290,10 @@ class SessionPool {
     }
     if (opts.inUse) {
       throw new profileUtil.ProfileError('profile_in_use', `profile "${id}" still has open tabs`);
+    }
+    if (profileUtil.isEphemeral(id)) {
+      // 临时池走槽位归还（清干净后放回空闲表，下一组复用同一分区）
+      return this.releaseEphemeral(id);
     }
 
     // 顺序很重要：先摘名字、再清存储。反过来的话，清理 await 期间并发

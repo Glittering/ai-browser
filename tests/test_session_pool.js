@@ -328,3 +328,110 @@ describe('注册表里的名字即使这次没开页也要出现在 list（退�
     expect(row.session, 'list 时懒建 session，退出固化才拿得到它').toBeTruthy();
   });
 });
+
+// 2026-12-17：无痕组改成槽位复用。
+// 事故：每开一个无痕组就新建 ~private-N 分区 → Electron 为每个分区常驻一个内存
+// Session（直到进程退出），关组后 clearCache 也还不回网络服务的分配高水位；
+// 实测 28 次开关（每次加载 5MB 可缓存资源）网络服务 7.6→34MB，16h 运行实例 585MB。
+// 判据：连续开关只创建一个 partition；清理未完成/清理失败都不复用槽位。
+describe('临时池槽位复用（无痕组不再累积 Session）', () => {
+  function makeSlotPool(sessionFactory) {
+    const created = [];
+    const byPartition = new Map();
+    const pool = new SessionPool({
+      fromPartition: (p) => {
+        created.push(p);
+        if (!byPartition.has(p)) byPartition.set(p, (sessionFactory || fakeSession)(p));
+        return byPartition.get(p);
+      },
+      basePartition: BASE,
+      limit: 3,
+      now: () => 1700000000000,
+    });
+    return { pool, created };
+  }
+
+  it('连续开关 30 次无痕组只创建一个 Session（复用同一槽位）', async () => {
+    const { pool, created } = makeSlotPool();
+    const names = new Set();
+    for (let i = 0; i < 30; i += 1) {
+      const name = pool.acquireEphemeral();
+      names.add(name);
+      expect(pool.ensure(name)).toBeTruthy();
+      expect(pool.ephemeralCount()).toBe(1);
+      await pool.releaseEphemeral(name);
+      expect(pool.ephemeralCount()).toBe(0);
+    }
+    expect(names.size).toBe(1);
+    expect(created.length).toBe(1);
+  });
+
+  it('并发两个无痕组拿不同槽位；归还后清空 cookie/storage/cache 才复用', async () => {
+    const { pool, created } = makeSlotPool();
+    const a = pool.acquireEphemeral();
+    const b = pool.acquireEphemeral();
+    expect(a).not.toBe(b);
+    expect(created.length).toBe(2);
+    const sa = pool.ensure(a);
+    sa.__state.cookies = [{ name: 'secret' }];
+    const cleared = await pool.releaseEphemeral(a);
+    expect(cleared.cookies).toBe(1);
+    expect(cleared.storages).toBe(1);
+    expect(cleared.cache).toBe(true);
+    expect(cleared.recycled).toBe(true);
+    expect(sa.__state.storageCleared).toBe(1);
+    expect(sa.__state.cacheCleared).toBe(1);
+    expect(sa.__state.cookies).toEqual([]);
+    const c = pool.acquireEphemeral();
+    expect(c).toBe(a);                      // 复用刚归还的槽位
+    expect(pool.profileOf(sa)).toBe(a);
+    expect(created.length).toBe(2);         // 没有再建分区
+  });
+
+  it('清理未完成时新组不会拿到这个槽位（拿到新槽位，清完后再复用）', async () => {
+    let releaseGate;
+    const gate = new Promise((r) => { releaseGate = r; });
+    const { pool, created } = makeSlotPool((p) => {
+      const s = fakeSession(p);
+      s.clearStorageData = async () => { await gate; s.__state.storageCleared += 1; s.__state.cookies = []; };
+      return s;
+    });
+    const a = pool.acquireEphemeral();
+    const sa = pool.ensure(a);
+    const releasing = pool.releaseEphemeral(a);
+    const b = pool.acquireEphemeral();      // 归还还在清空
+    expect(b).not.toBe(a);
+    expect(created.length).toBe(2);
+    releaseGate();
+    await releasing;
+    const c = pool.acquireEphemeral();
+    expect(c).toBe(a);
+    expect(created.length).toBe(2);
+    expect(sa.__state.storageCleared).toBe(1);
+  });
+
+  it('清理失败（cache 没清掉）不回收槽位，下一组拿新槽位', async () => {
+    const { pool, created } = makeSlotPool((p) => {
+      const s = fakeSession(p);
+      s.clearCache = async () => { throw new Error('cache clear failed'); };
+      return s;
+    });
+    const a = pool.acquireEphemeral();
+    const r = await pool.releaseEphemeral(a);
+    expect(r.recycled).toBe(false);
+    expect(r.cache).toBe(false);
+    const b = pool.acquireEphemeral();
+    expect(b).not.toBe(a);
+    expect(created.length).toBe(2);
+  });
+
+  it('显式 remove 临时池也会归还槽位（不泄漏 Session）', async () => {
+    const { pool, created } = makeSlotPool();
+    const a = pool.acquireEphemeral();
+    await pool.remove(a);
+    expect(pool.has(a)).toBe(false);
+    const b = pool.acquireEphemeral();
+    expect(b).toBe(a);
+    expect(created.length).toBe(1);
+  });
+});
