@@ -135,7 +135,14 @@
   });
   var go = document.getElementById('go');
   go.value = failedUrl;
+  // 输入法组合态里的回车是确认候选词，不是跳转（判据同 shared/ime_guard.cjs）。
+  var imeComposing = false;
+  var imeEndedAt = 0;
+  go.addEventListener('compositionstart', function () { imeComposing = true; imeEndedAt = 0; });
+  go.addEventListener('compositionend', function () { imeComposing = false; imeEndedAt = Date.now(); });
   go.addEventListener('keydown', function (e) {
+    if (e.isComposing || e.keyCode === 229 || imeComposing ||
+        (imeEndedAt && Date.now() - imeEndedAt <= 50)) return;
     if (e.key === 'Enter') {
       var u = toUrl(go.value);
       if (u) location.href = u;

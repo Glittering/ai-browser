@@ -8,6 +8,12 @@ const { contextBridge, ipcRenderer } = require("electron");
 const { extractTree, extractPageContext } = require("./extractor.cjs");
 const { executeAction } = require("./actions.cjs");
 const { startTracking, flushTracking } = require("./watcher.cjs");
+const imeGuard = require("../shared/ime_guard.cjs");
+
+// 站点页面自己写的 Enter/Escape 处理器大多不检查 isComposing：中文输入法按回车
+// 确认候选词时，会被它们当成"发送/提交/关闭"。在捕获阶段把组合态的这两个键吞掉，
+// 不改默认动作（输入法上屏/取消照常完成），页面其余键盘行为完全不变。
+try { imeGuard.installPageImeGuard(window); } catch (e) { /* 不影响桥本身 */ }
 
 // ER-013 故障注入闸门（三重 env 门，见 shared/test_faults.cjs 顶部）。
 //

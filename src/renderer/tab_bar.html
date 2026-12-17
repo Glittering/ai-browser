@@ -266,7 +266,9 @@
 // require 会抛错——以前这会让整个 <script> 中断，连布局和滚动监听都不生效
 // （UI 完全死掉）。现在降级成空操作：交互没了，但标签栏仍然看得见、滚得动。
 let ipcRenderer = null;
+let ImeGuard = null;
 try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 非 Electron 环境 */ }
+try { ImeGuard = require('../shared/ime_guard.cjs'); } catch (e) { /* 非 Electron 环境 */ }
 function send(ch, payload) { try { ipcRenderer.send(ch, payload); } catch (e) {} }
 function invoke(ch, payload) {
   return ipcRenderer ? ipcRenderer.invoke(ch, payload) : Promise.reject(new Error('no ipc'));
@@ -764,12 +766,20 @@ if (ipcRenderer) {
   });
 }
 
+// 输入法组合态：回车是确认候选词，不是导航；Esc 是取消候选，不是退出编辑。
+const addrIme = ImeGuard ? ImeGuard.createImeGuard() : {
+  start() {}, end() {}, isComposing(e) { return !!(e && (e.isComposing || e.keyCode === 229)); },
+};
+addrEl.addEventListener('compositionstart', () => addrIme.start());
+addrEl.addEventListener('compositionend', () => addrIme.end());
+
 addrEl.addEventListener('input', () => { addrDirty = true; });
 addrEl.addEventListener('blur', () => {
   addrDirty = false;
   if (latestNavState) addrEl.value = latestNavState.url || '';
 });
 addrEl.addEventListener('keydown', (e) => {
+  if (addrIme.isComposing(e)) return;
   if (e.key === 'Escape') {
     e.preventDefault();
     leaveAddressEdit();
@@ -788,6 +798,17 @@ addrEl.addEventListener('keydown', (e) => {
 // 聚焦时全选；只有后续真实 input 事件才建立编辑草稿。
 addrEl.addEventListener('focus', () => {
   addrDirty = false;
+  addrEl.select();
+});
+// 点击未聚焦的地址栏 = 全选地址。必须在 mousedown 里 preventDefault：
+// 聚焦回调里的 select() 会被同一次 mousedown 的默认动作（放置光标）覆盖，
+// 表现就是"有时全选、有时只选到点击位置"。
+// 已聚焦时直接放行原生行为：全选状态下再点某处会取消选中、光标落在点击处。
+addrEl.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  if (document.activeElement === addrEl) return;
+  e.preventDefault();
+  addrEl.focus();
   addrEl.select();
 });
 

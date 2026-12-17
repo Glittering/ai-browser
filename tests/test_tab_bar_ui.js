@@ -20,7 +20,10 @@ import { JSDOM } from 'jsdom';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
+const nodeRequire = createRequire(import.meta.url);
+const ImeGuard = nodeRequire('../src/shared/ime_guard.cjs');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'tab_bar.html'), 'utf8');
 // 标签栏把分组折叠的判据放在外部脚本里（<script src>）。jsdom 默认不取外部资源，
@@ -50,7 +53,7 @@ function makeHarness(tabs) {
       // 标签栏在 Electron 里用 require('electron') 拿 ipcRenderer；
       // jsdom 没有 require，这里注入一个，避免脚本走"非 Electron 降级"分支
       // （降级分支本身是另一个用例，见 TB-5）。
-      window.require = () => ({ ipcRenderer });
+      window.require = (id) => (id === 'electron' ? { ipcRenderer } : ImeGuard);
       window.eval(LAYOUT_JS);
     },
   });
@@ -693,5 +696,69 @@ describe('组容器内部移动鼠标不应触发收起', () => {
     }));
 
     expect(sent.filter(([ch]) => ch === 'group:panel-hide')).toEqual([]);
+  });
+});
+
+describe('地址栏：输入法组合态与点击全选（2026-12-17）', () => {
+  let h;
+  beforeEach(() => {
+    h = makeHarness(mkTabs(3));
+    h.handlers['nav:state']({}, { tab: 1, url: 'https://example.com/', canBack: false, canForward: false, loading: false, status: '' });
+  });
+
+  const keydown = (window, el, init) => {
+    const ev = new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    el.dispatchEvent(ev);
+    return ev;
+  };
+
+  it('TB-27: 组合态里的回车/Esc 归输入法（不导航、不退出编辑）；提交后的回车才导航', async () => {
+    const { doc, sent, window } = h;
+    const addr = doc.getElementById('addr');
+    addr.focus();
+    addr.value = 'nihao';
+    addr.dispatchEvent(new window.Event('input', { bubbles: true }));
+    addr.dispatchEvent(new window.CompositionEvent('compositionstart', { bubbles: true }));
+
+    keydown(window, addr, { key: 'Enter', isComposing: true });
+    expect(sent.filter((x) => x[0] === 'nav:go'), '确认候选词的回车不该导航').toEqual([]);
+    expect(doc.activeElement).toBe(addr);
+
+    keydown(window, addr, { key: 'Escape', isComposing: true });
+    expect(doc.activeElement, '取消候选词的 Esc 不该退出地址编辑').toBe(addr);
+
+    addr.dispatchEvent(new window.CompositionEvent('compositionend', { bubbles: true }));
+    addr.value = '你好';
+    await new Promise((r) => setTimeout(r, 60));   // 越过"同一次按键"的 50ms 兜底窗
+    keydown(window, addr, { key: 'Enter' });
+    expect(sent).toContainEqual(['nav:go', '你好']);
+  });
+
+  it('TB-27b: keyCode 229（compositionend 已到但 isComposing=false 的时序）同样不触发导航', () => {
+    const { doc, sent, window } = h;
+    const addr = doc.getElementById('addr');
+    addr.focus();
+    addr.value = 'hello';
+    const ev = new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+    Object.defineProperty(ev, 'keyCode', { value: 229 });
+    addr.dispatchEvent(ev);
+    expect(sent.filter((x) => x[0] === 'nav:go')).toEqual([]);
+  });
+
+  it('TB-28: 未聚焦时点击地址栏阻止默认并全选；已聚焦时放行原生行为（取消全选/光标落点）', () => {
+    const { doc, window } = h;
+    const addr = doc.getElementById('addr');
+    expect(doc.activeElement).not.toBe(addr);
+
+    const first = new window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    addr.dispatchEvent(first);
+    expect(first.defaultPrevented, '未聚焦点击必须拦下默认的光标放置').toBe(true);
+    expect(doc.activeElement).toBe(addr);
+    expect(addr.selectionStart).toBe(0);
+    expect(addr.selectionEnd).toBe(addr.value.length);
+
+    const second = new window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    addr.dispatchEvent(second);
+    expect(second.defaultPrevented, '已聚焦时交给浏览器原生处理').toBe(false);
   });
 });

@@ -9,7 +9,10 @@ import { JSDOM } from 'jsdom';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
+const nodeRequire = createRequire(import.meta.url);
+const ImeGuard = nodeRequire('../src/shared/ime_guard.cjs');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'group_panel.html'), 'utf8');
 
@@ -29,7 +32,7 @@ function makeHarness() {
     // data: URL 时会去碰 localStorage 然后抛 SecurityError。
     url: 'http://localhost/group_panel.html',
     beforeParse(window) {
-      window.require = () => ({ ipcRenderer });
+      window.require = (id) => (id === 'electron' ? { ipcRenderer } : ImeGuard);
       // jsdom 没有 rAF（真实 Chromium 一定有）。渲染层用它把"量几何"推到下一帧，
       // 这里补一个等价的，别为测试环境往产品代码里塞兜底逻辑。
       window.requestAnimationFrame = (fn) => window.setTimeout(() => fn(Date.now()), 0);
@@ -263,5 +266,37 @@ describe('GP-UI 「+」在同一组开页', () => {
       h.window.__render(payload(mode, items()));
       expect(h.doc.querySelector('.new'), mode).toBe(null);
     }
+  });
+});
+describe('GP-UI 组名编辑：输入法组合态（2026-12-17）', () => {
+  const keydown = (h, el, init) => {
+    const ev = new h.window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    el.dispatchEvent(ev);
+    return ev;
+  };
+
+  it('GPN-18: 组合态里的 Enter/Esc 不提交不改名；compositionend 之后按 Enter 才提交', async () => {
+    const h = makeHarness();
+    h.window.__render({ ...payload('list', items()), group: 'private:1' });
+    h.doc.getElementById('title').click();
+    const input = h.doc.getElementById('title-editor');
+    input.value = 'nihao';
+    input.dispatchEvent(new h.window.CompositionEvent('compositionstart', { bubbles: true }));
+
+    keydown(h, input, { key: 'Enter', isComposing: true });
+    expect(h.invoked, '确认候选词的回车不该保存组名').toEqual([]);
+    expect(h.doc.getElementById('title-editor')).toBe(input);
+
+    keydown(h, input, { key: 'Escape', isComposing: true });
+    expect(h.doc.getElementById('title-editor'), '取消候选词的 Esc 不该取消改名').toBe(input);
+    expect(h.sent.filter(([ch]) => ch === 'gp:leave'), '取消候选词的 Esc 不该收起面板').toEqual([]);
+
+    input.dispatchEvent(new h.window.CompositionEvent('compositionend', { bubbles: true }));
+    input.value = '你好';
+    await new Promise((r) => setTimeout(r, 60));   // 越过"同一次按键"的 50ms 兜底窗
+    keydown(h, input, { key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.invoked).toEqual([['gp:rename-group', { group: 'private:1', label: '你好' }]]);
+    expect(h.doc.getElementById('title').textContent).toBe('你好');
   });
 });

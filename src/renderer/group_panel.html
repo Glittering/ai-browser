@@ -151,7 +151,9 @@
 // 而不是整个脚本中断（库里的 error_page.html 就栽在这条上：require 一抛，
 // 三个按钮的事件全没绑上）。
 let ipcRenderer = null;
+let ImeGuard = null;
 try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 非 Electron 环境 */ }
+try { ImeGuard = require('../shared/ime_guard.cjs'); } catch (e) { /* 非 Electron 环境 */ }
 function send(ch, payload) { try { ipcRenderer.send(ch, payload); } catch (e) {} }
 
 const bodyEl = document.getElementById('body');
@@ -336,9 +338,12 @@ window.__thumb = function (id, dataUrl) {
 
 // 组名在列表与缩略图两种模式共用同一标题入口：点击后原位编辑。
 // Enter 保存，Esc 取消，失焦保存；空名称由主进程拒绝并通过标签栏提示。
+let renameIme = null;
+
 async function finishRename(editor, commit) {
   if (editor.dataset.finished === '1') return;
   editor.dataset.finished = '1';
+  if (renameIme) { renameIme = null; }
   const next = String(editor.value || '').trim();
   if (editor.parentNode) editor.replaceWith(titleEl);
   if (!commit || !next || next === current.label || !current.group) return;
@@ -363,7 +368,15 @@ function beginRename() {
   editor.value = String(current.label || '');
   editor.setAttribute('aria-label', '修改标签组名称');
   titleEl.replaceWith(editor);
+  const ime = ImeGuard ? ImeGuard.createImeGuard() : {
+    start() {}, end() {}, isComposing(e) { return !!(e && (e.isComposing || e.keyCode === 229)); },
+  };
+  renameIme = ime;
+  editor.addEventListener('compositionstart', function () { ime.start(); });
+  editor.addEventListener('compositionend', function () { ime.end(); });
   editor.addEventListener('keydown', function (e) {
+    // 组合态里的 Enter/Esc 归输入法（确认/取消候选词），不保存也不取消编辑。
+    if (ime.isComposing(e)) return;
     if (e.key === 'Enter') { e.preventDefault(); finishRename(editor, true); }
     else if (e.key === 'Escape') { e.preventDefault(); finishRename(editor, false); }
   });
@@ -401,7 +414,9 @@ bodyEl.addEventListener('click', function (e) {
 document.addEventListener('mouseleave', function () { send('gp:leave'); });
 document.addEventListener('mouseenter', function () { send('gp:enter'); });
 document.addEventListener('keydown', function (e) {
-  if (e.key === 'Escape') send('gp:leave');
+  if (e.key !== 'Escape') return;
+  if (renameIme && renameIme.isComposing(e)) return;   // 取消候选词，不是关面板
+  send('gp:leave');
 });
 </script>
 </body>

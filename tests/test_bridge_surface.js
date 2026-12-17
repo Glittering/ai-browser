@@ -45,6 +45,7 @@ function loadBridge(opts = {}) {
     './extractor.cjs': { extractTree: () => ({ id: 'root', children: [] }), extractPageContext: () => ({}) },
     './actions.cjs': { executeAction: () => ({}) },
     './watcher.cjs': { startTracking: () => {} },
+    '../shared/ime_guard.cjs': { installPageImeGuard: () => null },
     '../shared/browser_identity.cjs': identityUtil,
   };
   const sandbox = {
@@ -142,6 +143,7 @@ describe('ER-008 桥采集边界与 read_observation DTO', () => {
       './extractor.cjs': { extractTree, extractPageContext },
       './actions.cjs': { executeAction: () => ({}) },
       './watcher.cjs': { startTracking: () => {} },
+      '../shared/ime_guard.cjs': { installPageImeGuard: () => null },
       '../shared/browser_identity.cjs': identityUtil,
     };
     const sandbox = {
