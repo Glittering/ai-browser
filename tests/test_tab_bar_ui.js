@@ -135,18 +135,24 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(addr.value).toBe('https://typed-by-user.example/');
   });
 
-  it('TB-29: 视频全屏时头部可隐藏/唤出（class 驱动上下滑动）', () => {
+  it('TB-29: 视频全屏时头部可隐藏/唤出（class 驱动上下滑动；原生全屏用 --fs-inset 给系统带留位）', () => {
     const { doc, handlers } = h;
     const root = doc.documentElement;
     expect(typeof handlers['chrome:fullscreen']).toBe('function');
-    handlers['chrome:fullscreen']({}, { active: true, shown: false });
+    handlers['chrome:fullscreen']({}, { active: true, shown: false, inset: 0 });
     expect(root.classList.contains('is-fullscreen')).toBe(true);
     expect(root.classList.contains('chrome-shown')).toBe(false);
-    handlers['chrome:fullscreen']({}, { active: true, shown: true });
+    expect(root.style.getPropertyValue('--fs-inset')).toBe('0px');
+    handlers['chrome:fullscreen']({}, { active: true, shown: true, inset: 33 });
     expect(root.classList.contains('chrome-shown')).toBe(true);
-    handlers['chrome:fullscreen']({}, { active: false, shown: false });
+    expect(root.style.getPropertyValue('--fs-inset')).toBe('33px');
+    handlers['chrome:fullscreen']({}, { active: false, shown: false, inset: 0 });
     expect(root.classList.contains('is-fullscreen')).toBe(false);
     expect(root.classList.contains('chrome-shown')).toBe(false);
+    expect(root.style.getPropertyValue('--fs-inset')).toBe('0px');
+    // 原生全屏预留的 inset 只撑高视图并下移内容，头部视图本身固定贴顶、不靠 JS 改 y。
+    expect(HTML).toMatch(/html\.is-fullscreen\s+#canopy\s*\{[^}]*height:\s*calc\(86px \+ var\(--fs-inset/);
+    expect(HTML).toMatch(/html\.is-fullscreen\s+#canopy\s*\{[^}]*padding-top:\s*var\(--fs-inset/);
     // 叉号在鼠标移入整个标签时就显示，不用精准移到图标上
     expect(HTML).toMatch(/\.tab:hover\s+\.tab-close\s*\{[^}]*opacity:\s*1/);
     expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);

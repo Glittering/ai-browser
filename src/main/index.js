@@ -397,28 +397,26 @@ function fsBarInset() {
   return windowFullscreen && IS_MAC ? MAC_FS_TITLEBAR_H : 0;
 }
 
-/** 全屏浮层头部贴顶位置：系统标题栏带在时让到它下面（fsTop=33），系统收起后回到 0。 */
-function setFsHeaderTop(top) {
-  if (fsTop === top) return;
-  fsTop = top;
-  if (!fsHeaderShown || !isAlive(tabBarView)) return;
-  let b;
-  try { b = innerContentBounds(); } catch { return; }
-  try {
-    tabBarView.setBounds({
-      x: 0, y: top, width: b.width,
-      height: Math.min(Math.max(0, b.height - top), TAB_BAR_HEIGHT),
-    });
-  } catch (_) {}
+/**
+ * 全屏浮层头部视图几何：视图贴内容区顶部，高度 = 头部 86 + inset。
+ * 原生全屏里 inset 那 33px 由渲染层 padding-top 留空、视图背景填满：
+ * 系统标题栏带出现时正好盖在这段留空上，头部位置始终不动（不跟系统带出现/收起跳动）。
+ */
+function fsHeaderBounds(b) {
+  return {
+    x: 0, y: 0, width: b.width,
+    height: Math.min(b.height, TAB_BAR_HEIGHT + fsBarInset()),
+  };
+}
+
+function fsChromeState() {
+  return { active: isChromeFullscreen(), shown: fsHeaderShown, inset: fsBarInset() };
 }
 
 function sendChromeFullscreenState() {
   if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
   try {
-    tabBarView.webContents.send('chrome:fullscreen', {
-      active: isChromeFullscreen(),
-      shown: fsHeaderShown,
-    });
+    tabBarView.webContents.send('chrome:fullscreen', fsChromeState());
   } catch (_) { /* 标签栏正在重建 */ }
 }
 
@@ -434,17 +432,9 @@ function showFsHeader() {
   let b;
   try { b = innerContentBounds(); } catch { return; }
   const view = ensureTabBarAlive(false);
-  // 唤出时鼠标在屏幕顶（系统标题栏带里），先让到带下面；离开顶部带后再顶回 0。
-  const top = fsBarInset();
-  fsTop = top;
   if (isAlive(view)) {
     try { view.setVisible(true); } catch (_) {}
-    try {
-      view.setBounds({
-        x: 0, y: top, width: b.width,
-        height: Math.min(Math.max(0, b.height - top), TAB_BAR_HEIGHT),
-      });
-    } catch (_) {}
+    try { view.setBounds(fsHeaderBounds(b)); } catch (_) {}
     try { raise(mainWindow, view); } catch (_) {}
   }
   sendChromeFullscreenState();
@@ -486,15 +476,10 @@ function fsPollTick() {
     // 就应滑下头部，等光标再落到 top+4 才出就慢了。
     if (inX && y >= -above && y <= top + HTML_FS_HOT_ZONE) showFsHeader();
   } else if (windowFullscreen && IS_MAC) {
-    // 实测系统标题栏带在光标位于屏幕顶部 ~100px 内时保持展开（内容区坐标约 top+34）。
-    // 光标在带内：头部留在带下面；越过该区：系统会把带收起，头部同时顶回 fsTop=0
-    // （否则系统带消失后头部会悬在下面、顶部漏 33px）；光标回带内再让回 top。
-    if (y <= top + 34) {
-      if (fsTop !== top) setFsHeaderTop(top);
-    } else if (fsTop !== 0) {
-      setFsHeaderTop(0);
-    }
-    if (!inX || y > fsTop + TAB_BAR_HEIGHT) hideFsHeader();
+    // 原生全屏：头部视图固定占内容区顶部（含给系统标题栏带的 inset 留空），完全跟随系统带
+    // 会跳（系统带要光标降到屏幕顶 ~100px 以下才收），这里完全不追随——只有光标真正离开
+    // 头部视图区域才收起，鼠标从顶部滑到标签/搜索框一路留在头部上，不跳也不消失。
+    if (!inX || y > TAB_BAR_HEIGHT + top) hideFsHeader();
   } else if (!inX || y > TAB_BAR_HEIGHT) {
     hideFsHeader();
   }
@@ -511,20 +496,14 @@ function enterFsOverlay() {
   if (!mainWindow || mainWindow.isDestroyed() || !pageManager) return;
   fsHeaderShown = false;
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
-  fsTop = fsBarInset();
   try { if (groupPanel) groupPanel.hide(); } catch (_) {}
   if (sidebarOpen) { try { setSidebarOpen(false); } catch (_) {} }
   let b;
   try { b = innerContentBounds(); } catch { return; }
-  // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画（原生全屏让出系统标题栏带）。
+  // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画（原生全屏预留系统标题栏带的高度）。
   if (isAlive(tabBarView)) {
     try { tabBarView.setVisible(true); } catch (_) {}
-    try {
-      tabBarView.setBounds({
-        x: 0, y: fsTop, width: b.width,
-        height: Math.min(Math.max(0, b.height - fsTop), TAB_BAR_HEIGHT),
-      });
-    } catch (_) {}
+    try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
   }
   pageManager._htmlFullscreen = true;
   try { pageManager._layoutAllViews(b); } catch (_) {}
@@ -544,7 +523,6 @@ function enterFsOverlay() {
 /** 退出全屏浮层布局（所有全屏来源都已结束时才调用）。 */
 function leaveFsOverlay() {
   fsHeaderShown = false;
-  fsTop = 0;
   stopFsPoll();
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
   if (pageManager) pageManager._htmlFullscreen = false;
@@ -1180,7 +1158,6 @@ let tabBarMenuHeight = 0;
 let htmlFsTabId = null;       // 页面自己进入 HTML 全屏（视频等）的 tab
 let windowFullscreen = false; // 窗口在系统原生全屏 Space 里（macOS 绿钮 / F11）
 let fsHeaderShown = false;    // 全屏浮层头部当前是否滑下来
-let fsTop = 0;                // 全屏浮层头部当前贴的内容区 y：0 或给系统标题栏带让出的 33
 let fsPoll = null;
 let fsHideTimer = null;
 let bookmarkStore = null;
@@ -1947,10 +1924,7 @@ function createWindow() {
     } catch (_) {}
   });
   ipcMain.handle('sidebar:get-state', () => ({ open: sidebarOpen }));
-  ipcMain.handle('chrome:fullscreen-state', () => ({
-    active: isChromeFullscreen(),
-    shown: fsHeaderShown,
-  }));
+  ipcMain.handle('chrome:fullscreen-state', () => fsChromeState());
 
   // 收藏夹
   ipcMain.handle('bookmarks:list', () => bookmarksPayload());
