@@ -1149,12 +1149,12 @@ if (gotLock) {
 // Windows/Linux 走 BrowserWindow 的 icon 选项（见 createWindow）。
 //
 // ⚠️ 这里必须用 build/icon-dock.png，不能用 build/icon.png。
-//    macOS 26/27 给 bundle 里的 icns 套了一层统一图标网格（内容缩到约 86.7%），
-//    而 dock.setIcon 的裸图**不套**这层网格 —— 直接塞满出血的 icon.png，Dock
-//    里就会比旁边所有图标大一圈。而打包版走的是 Info.plist 的 icns，正好是
-//    缩过的 86.7%。于是"从 /Applications 启动"和"npm start"画出来两个尺寸，
-//    用户看到的就是图标一会大一会小。icon-dock.png 由 render_icon.cjs 预先按
-//    86.7% 缩好，两条路径才落到同一个尺寸（契约见 tests/test_icon_geometry.js）。
+//    macOS 应用图标网格：1024 画布内 824×824 主体居中、四边 100px（80.5%）。
+//    bundle 的 icns 源图自带这层留白，系统不再补；而 dock.setIcon 的裸图系统
+//    完全不处理 —— 直接塞满出血的 icon.png，Dock 里就会比旁边所有图标大一圈。
+//    所以 icns 与 icon-dock.png 由 render_icon.cjs 从同一张 80.5% 网格画布生成，
+//    "从 /Applications 启动"和"npm start"落到同一个尺寸（契约见
+//    tests/test_icon_geometry.js）。icon.png 满出血图只给 Windows/Linux 用。
 function appIconPath(kind = 'window') {
   const base = path.join(__dirname, '..', '..', 'build');
   const pick = (f) => {
@@ -1178,8 +1178,8 @@ function measureIcon(file) {
   try {
     const img = nativeImage.createFromPath(file);
     if (img.isEmpty()) return null;
-    // 不缩放：缩放会让边缘抗锯齿多出一两像素，量出来的占比偏高（实测 256px 时
-    // 86.7% → 87.5%）。这里要的是"这张图本身"的数字，1024² 全扫一遍也就几毫秒。
+    // 不缩放：缩放会让边缘抗锯齿多出一两像素，量出来的占比偏高。这里要的是
+    // "这张图本身"的数字，1024² 全扫一遍也就几毫秒。
     const { width, height } = img.getSize();
     const bmp = img.toBitmap();            // BGRA，alpha 在第 4 字节
     let minX = width, minY = height, maxX = -1, maxY = -1;
@@ -2697,7 +2697,7 @@ app.whenReady().then(() => {
   } catch (_) { /* 仅影响"关于"面板，不影响启动 */ }
   createWindow();
   // 图标这条链的"实际状态"挂到 pageManager 上，由 ui.server_info 报出去 ——
-  // "图标大小不对"否则只能靠肉眼比；有了 content_ratio 就能判定（期望 ≈0.867）。
+  // "图标大小不对"否则只能靠肉眼比；有了 content_ratio 就能判定（期望 ≈0.805）。
   if (pageManager) pageManager.appIcon = appIconState;
 
   // === 自检钩子：AI_BROWSER_SELFTEST=crash ===

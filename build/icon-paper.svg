@@ -1,38 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <!--
-    BFace · 双面 图标母版（纸版, build/icon-paper.svg）
-    纸色圆角方块 + 墨色模块化 B（竖胶囊 + 上下两瓣，留缝）；与橙色母版同一套
-    受光层次（顶亮底暗 + 左上柔光 + 内沿高光/暗边 + 字标柔投影），只是配色换成纸/墨。
+    BFace · 图标母版（纸版，build/icon-paper.svg）
+    与橙色母版同一套几何与受光层次：纸色圆角底板 + 墨色模块化 B。
+    底板：宣纸白到暖灰的饱和柔和渐变 + 极轻左上柔光；字标：墨色渐变 + 柔和下方投影。
   -->
   <defs>
-    <linearGradient id="plate" x1="480" y1="64" x2="480" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FDFBF7"/>
-      <stop offset="0.42" stop-color="#F7F3EB"/>
-      <stop offset="1" stop-color="#E9E2D5"/>
+    <clipPath id="body"><path d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/></clipPath>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FEFCF8"/>
+      <stop offset="0.4" stop-color="#F8F4EC"/>
+      <stop offset="0.75" stop-color="#EFE9DE"/>
+      <stop offset="1" stop-color="#E6DFD2"/>
     </linearGradient>
-    <radialGradient id="sheen" cx="0.26" cy="0.14" r="0.9">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.75"/>
-      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.15"/>
+    <radialGradient id="sheen" cx="0.32" cy="0.10" r="0.85">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.8"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.18"/>
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="rim" x1="480" y1="64" x2="480" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#5A4B36" stop-opacity="0.22"/>
+    <linearGradient id="glyph" x1="0" y1="204" x2="0" y2="820" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#34343A"/>
+      <stop offset="0.55" stop-color="#25252A"/>
+      <stop offset="1" stop-color="#17171A"/>
     </linearGradient>
-    <linearGradient id="glyph" x1="480" y1="240" x2="480" y2="785" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2B2B2F"/>
-      <stop offset="1" stop-color="#141416"/>
-    </linearGradient>
-    <filter id="lift" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#4A3A22" flood-opacity="0.28"/>
+    <filter id="lift" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#4A3A22" flood-opacity="0.22"/>
     </filter>
   </defs>
-  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#plate)"/>
-  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#sheen)"/>
-  <rect x="72" y="72" width="880" height="880" rx="216" fill="none" stroke="url(#rim)" stroke-width="10"/>
+  <g clip-path="url(#body)">
+    <path fill="url(#plate)" d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/>
+    <path fill="url(#sheen)" d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/>
+  </g>
   <g filter="url(#lift)">
-    <g transform="translate(171 154.5) scale(11)">
+    <g transform="translate(122.286 103.429) scale(12.5714)">
       <path fill="url(#glyph)" d="M15 8H19A5 5 0 0 1 24 13V51A5 5 0 0 1 19 56H15A5 5 0 0 1 10 51V13A5 5 0 0 1 15 8ZM34 8H38A11 11 0 0 1 38 30H34A5 5 0 0 1 29 25V13A5 5 0 0 1 34 8ZM34 35H41A11 11 0 0 1 41 57H34A5 5 0 0 1 29 52V40A5 5 0 0 1 34 35Z"/>
     </g>
   </g>

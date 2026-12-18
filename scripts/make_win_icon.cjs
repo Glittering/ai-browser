@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// scripts/make_win_icon.cjs — build/icon-dock.png（1024 母版）→ build/icon.ico（多尺寸）。
+// scripts/make_win_icon.cjs — build/icon.png（1024 满出血母版）→ build/icon.ico（多尺寸）。
+//
+// 不用 icon-dock.png：那张按 macOS 网格缩到 80.5%（四周留 100px），Windows 上会显得小。
 //
 // 为什么需要它：Windows 的 exe / Setup.exe 图标只吃 .ico，而本项目只提交了 macOS 的
 // icon.icns。缺 .ico 时 build_win / build_installer 会**静默**用 Electron 默认图标
@@ -19,7 +21,7 @@ const path = require('node:path');
 const { nativeImage, app } = require('electron');
 
 const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'build', 'icon-dock.png');
+const SRC = path.join(ROOT, 'build', 'icon.png');
 const OUT = path.join(ROOT, 'build', 'icon.ico');
 const SIZES = [16, 24, 32, 48, 64, 128, 256];
 

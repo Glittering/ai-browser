@@ -7,16 +7,17 @@
 //
 // 根因不是一个坏文件，而是**两条渲染路径的几何不一致**：
 //
-//   · 打包版：Info.plist → icon.icns → macOS 按统一图标网格缩放 → 内容占 ~86.7%
-//   · 源码版：app.dock.setIcon(build/icon.png) → 裸 NSImage，不经过网格 → 占 100%
+//   · 打包版：Info.plist → icon.icns（源图自带 1024 画布 / 824 主体网格）
+//   · 源码版：app.dock.setIcon(build/icon-dock.png) → 裸 NSImage，系统不补网格
 //
-// 于是同一个应用，从"应用程序"启动和从 `npm start` 启动，Dock 里是两个尺寸。
-// 这类缺陷靠肉眼比是判不出来的（旁边没有参照物、每次都只看一个），必须量。
+// 如果两张图一张满出血、一张缩过，同一个应用从"应用程序"启动和从 `npm start`
+// 启动在 Dock 里就是两个尺寸。这类缺陷靠肉眼比是判不出来的（旁边没有参照物、
+// 每次都只看一个），必须量。
 //
 // 检查项：
-//   1. icon.png 满出血（=1.0）—— 它是 icns 与 Windows/Linux 窗口图标的源
-//   2. icon-dock.png 内容占比 ≈ 系统图标网格（0.867 ± 0.015）
-//   3. icon.icns 十档齐全，且每一档都满出血（小尺寸不能因为留白显得更小）
+//   1. icon.png 满出血（=1.0）—— 仅作 Windows/Linux 窗口图标源
+//   2. icon-dock.png 内容占比 ≈ macOS 图标网格（824/1024 = 80.5% ± 1.5%）
+//   3. icon.icns 十档齐全，且每一档都落在同一网格上（与系统应用 icns 一致）
 //   4. 给定 .app 时：Info.plist 指的 icns 真的在、Resources 里只有一份 icns
 //
 // 用法：
@@ -33,11 +34,11 @@ const { contentBox } = require('./icon_geometry.cjs');
 const ROOT = path.resolve(__dirname, '..');
 const BUILD = path.join(ROOT, 'build');
 
-// macOS 图标网格的内容占比。2026-10-29 在 macOS 27 上量的：
-// 本应用 bundle 图标 86.7%、Safari 86.7%、Finder 86.7%（同一口径、256px 渲染）。
-// 容差 1.5 个百分点 —— 足够吸收不同 macOS 版本的网格微调，但拦得住"满出血"
-// 与"缩过头"这两类真实错误（分别是 100% 和 <75%）。
-const GRID_CONTENT = 0.867;
+// macOS 图标网格的内容占比：Apple HIG 1024 画布内 824×824 主体、四边 100px。
+// 2026-12-19 在 macOS 27.3 实测系统应用 icns 源图：WeChat 80.1%、DeepSeek Harness
+// 80.5%、Safari/Keynote 83.6%（含边缘光晕）—— 网格基准取 824/1024。
+// 容差 1.5 个百分点 —— 吸收抗锯齿/光晕与系统微调，但拦得住"满出血"(100%)。
+const GRID_CONTENT = 824 / 1024;
 const GRID_TOL = 0.015;
 
 const ICNS_SLOTS = [
@@ -45,6 +46,12 @@ const ICNS_SLOTS = [
   'icon_128x128.png', 'icon_128x128@2x.png', 'icon_256x256.png', 'icon_256x256@2x.png',
   'icon_512x512.png', 'icon_512x512@2x.png',
 ];
+// 每档的像素边长：小尺寸下 1px 取整就是 6%~3% 的比例误差，容差要按像素放宽。
+const ICNS_SLOT_SIZE = {
+  'icon_16x16.png': 16, 'icon_16x16@2x.png': 32, 'icon_32x32.png': 32, 'icon_32x32@2x.png': 64,
+  'icon_128x128.png': 128, 'icon_128x128@2x.png': 256, 'icon_256x256.png': 256, 'icon_256x256@2x.png': 512,
+  'icon_512x512.png': 512, 'icon_512x512@2x.png': 1024,
+};
 
 let failed = 0;
 const rows = [];
@@ -102,10 +109,16 @@ function checkBuildFiles() {
   for (const n of ICNS_SLOTS) {
     const p = path.join(out, n);
     if (!fs.existsSync(p)) continue;
-    const ratio = ratioOf(p);
-    if (ratio < 0.99) bad.push(`${n}=${(ratio * 100).toFixed(0)}%`);
+    // 缩放后的低透明抗锯齿光晕不算主体，阈值取 32 再量。
+    const ratio = contentBox(fs.readFileSync(p), { alphaThreshold: 32 }).ratio;
+    const tol = GRID_TOL + 1 / ICNS_SLOT_SIZE[n];
+    if (Math.abs(ratio - GRID_CONTENT) > tol) bad.push(`${n}=${(ratio * 100).toFixed(1)}%`);
   }
-  report('icns 每一档都满出血', bad.length === 0, bad.length ? `留白：${bad.join(', ')}` : '10/10 满出血');
+  report(
+    'icns 每一档都落在图标网格上',
+    bad.length === 0,
+    bad.length ? `偏离网格：${bad.join(', ')}` : `10/10 ≈${(GRID_CONTENT * 100).toFixed(1)}%`
+  );
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 

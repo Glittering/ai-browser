@@ -4,12 +4,12 @@
 //
 // 2026-10-29 用户报"电脑里 icon 一会大一会小"。根因是两条渲染路径的几何不一致：
 //
-//   bundle 的 icns（打包版）      → macOS 图标网格 → 内容占 ~86.7%
-//   dock.setIcon 的裸 PNG（源码）  → 不套网格     → 内容占 100%
+//   bundle 的 icns（打包版）      → macOS 图标网格 → 内容占 80.5%（824/1024）
+//   dock.setIcon 的裸 PNG（源码）  → 系统不补网格，也必须是 80.5%
 //
 // 这个差异**没有任何编译期或运行期报错**，肉眼也只在两种启动方式之间来回切才会
-// 察觉。所以把它钉成数字：icon-dock.png 的内容占比必须落在系统网格上；同时用
-// icon.png（满出血）做阳性对照，证明这条判据不是恒绿。
+// 察觉。所以把它钉成数字：icon-dock.png 的内容占比必须落在系统网格（824/1024）
+// 上；同时用 icon.png（满出血，仅作 Windows/Linux 窗口图标源）做阳性对照。
 //
 // 解码器 parse 失败不静默降级 —— 量不出来的数字比错的数字更危险。
 import { describe, it, expect } from 'vitest';
@@ -100,13 +100,13 @@ describe('图标几何：build/ 里的真实产物（ICON-04..05）', () => {
   const pngPath = path.join(ROOT, 'build', 'icon.png');
   const dockPath = path.join(ROOT, 'build', 'icon-dock.png');
 
-  it('ICON-04 icon.png 是满出血母版（icns 与窗口图标的源）', () => {
+  it('ICON-04 icon.png 是满出血母版（Windows/Linux 窗口图标源）', () => {
     expect(fs.existsSync(pngPath), '先跑 npm run icons 生成 build/icon.png').toBe(true);
     const ratio = contentBox(fs.readFileSync(pngPath)).ratio;
     expect(ratio).toBeGreaterThan(0.99);
   });
 
-  it('ICON-05 icon-dock.png 落在 macOS 图标网格上（这正是不再"一会大一会小"的判据）', () => {
+  it('ICON-05 icon-dock.png 落在 macOS 图标网格（824/1024）上（这正是不再"一会大一会小"的判据）', () => {
     expect(fs.existsSync(dockPath), '先跑 npm run icons 生成 build/icon-dock.png').toBe(true);
     const ratio = contentBox(fs.readFileSync(dockPath)).ratio;
     // 只有这一条还不够 —— 见 ICON-05b 的阳性对照

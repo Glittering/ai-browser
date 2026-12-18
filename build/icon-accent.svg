@@ -1,42 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <!--
-    BFace · 双面 图标母版（橙版 / app 图标, build/icon-accent.svg）
-    橙色圆角方块 + 纸白模块化 B（竖胶囊 + 上下两瓣，留缝），与 build/icon.svg 同稿。
-    2026-12-19 补质感（用户反馈「像一张平的橙色卡片」）：极简两色不变，但给
-    底板加顶亮底暗的受光渐变 + 左上柔光 + 内沿高光/暗边，给 B 加纸白渐变与
-    落在底板上的柔投影 —— 像一块有厚度、B 浮在表面的面板，而不是纯色贴图。
-    所有效果都限制在圆角底板内，alpha 轮廓保持满出血（尺寸契约不变）。
-    viewBox 裁到图形本体（64..960），让图标满出血，符合系统图标网格的尺寸契约。
+    BFace · 图标母版（橙版 / app 图标，build/icon-accent.svg）
+    1024 满出血画布（render_icon.cjs 再缩进 Apple 1024 网格：824×824 主体、四边 100px）。
+    主体：连续曲率 squircle（半径 25.78% 边长，smoothing 0.6）。
+    质感对标 WorkBuddy / Tabbit / DeepSeek Harness：
+      · 底板：暖橙自上而下的饱和渐变（顶亮琥珀橙 → 底深朱橙），叠一层极轻左上柔光；
+        不做白色描边/厚边框 —— 同行图标边缘都没有 rim，亮暗来自底色本身
+      · 字标：纸白渐变（纯白 → 暖纸白），只落一层柔和的下方投影（偏暖深橙）
   -->
   <defs>
-    <linearGradient id="plate" x1="480" y1="64" x2="480" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFA070"/>
-      <stop offset="0.42" stop-color="#FF7E4A"/>
-      <stop offset="1" stop-color="#E95A29"/>
+    <clipPath id="body"><path d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/></clipPath>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9651"/>
+      <stop offset="0.4" stop-color="#FF7E47"/>
+      <stop offset="0.75" stop-color="#FB6B36"/>
+      <stop offset="1" stop-color="#F15426"/>
     </linearGradient>
-    <radialGradient id="sheen" cx="0.26" cy="0.14" r="0.9">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.05"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    <radialGradient id="sheen" cx="0.32" cy="0.10" r="0.85">
+      <stop offset="0" stop-color="#FFF3E6" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#FFF3E6" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#FFF3E6" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="rim" x1="480" y1="64" x2="480" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.10"/>
-      <stop offset="1" stop-color="#8A2B08" stop-opacity="0.32"/>
-    </linearGradient>
-    <linearGradient id="glyph" x1="480" y1="240" x2="480" y2="785" gradientUnits="userSpaceOnUse">
+    <linearGradient id="glyph" x1="0" y1="204" x2="0" y2="820" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#F3EADF"/>
+      <stop offset="0.55" stop-color="#FDFBF7"/>
+      <stop offset="1" stop-color="#F4EBE0"/>
     </linearGradient>
-    <filter id="lift" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="16" stdDeviation="14" flood-color="#8F2E0C" flood-opacity="0.42"/>
+    <filter id="lift" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#8C2C09" flood-opacity="0.22"/>
     </filter>
   </defs>
-  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#plate)"/>
-  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#sheen)"/>
-  <rect x="72" y="72" width="880" height="880" rx="216" fill="none" stroke="url(#rim)" stroke-width="10"/>
+  <g clip-path="url(#body)">
+    <path fill="url(#plate)" d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/>
+    <path fill="url(#sheen)" d="M 601.62 0 c 147.85 0 221.77 0 278.24 28.77 a 263.99 263.99 0 0 1 115.37 115.37 c 28.77 56.47 28.77 130.39 28.77 278.24 L 1024 601.62 c 0 147.85 0 221.77 -28.77 278.24 a 263.99 263.99 0 0 1 -115.37 115.37 c -56.47 28.77 -130.39 28.77 -278.24 28.77 L 422.38 1024 c -147.85 0 -221.77 0 -278.24 -28.77 a 263.99 263.99 0 0 1 -115.37 -115.37 c -28.77 -56.47 -28.77 -130.39 -28.77 -278.24 L 0 422.38 c 0 -147.85 0 -221.77 28.77 -278.24 a 263.99 263.99 0 0 1 115.37 -115.37 c 56.47 -28.77 130.39 -28.77 278.24 -28.77 Z"/>
+  </g>
   <g filter="url(#lift)">
-    <g transform="translate(171 154.5) scale(11)">
+    <g transform="translate(122.286 103.429) scale(12.5714)">
       <path fill="url(#glyph)" d="M15 8H19A5 5 0 0 1 24 13V51A5 5 0 0 1 19 56H15A5 5 0 0 1 10 51V13A5 5 0 0 1 15 8ZM34 8H38A11 11 0 0 1 38 30H34A5 5 0 0 1 29 25V13A5 5 0 0 1 34 8ZM34 35H41A11 11 0 0 1 41 57H34A5 5 0 0 1 29 52V40A5 5 0 0 1 34 35Z"/>
     </g>
   </g>

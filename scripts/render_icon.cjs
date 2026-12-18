@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // scripts/render_icon.cjs — 从 build/icon.svg 一键重建整条图标链：
-//   SVG → 2048×2048 PNG（icon@2x.png）→ 1024 PNG（icon.png）
-//       → icon.iconset/（10 个尺寸）→ icon.icns（packager 的输入）
-//       → icon-dock.png（源码启动时 app.dock.setIcon 用，见下面 DOCK_CONTENT）
+//   SVG → 满出血 1024 PNG（icon@2x.png / icon.png，Windows·Linux 窗口图标）
+//       → macOS 网格画布（1024 画布内 824×824 主体、四边留 100px）
+//           → icon-dock.png（源码启动 app.dock.setIcon）
+//           → icon.iconset/（10 个尺寸）→ icon.icns（packager 的输入）
 //
 // # 为什么不用 qlmanage / rsvg-convert / ImageMagick
 //   qlmanage 在受限沙箱里直接 "sandbox initialization failed: Operation not permitted"；
@@ -36,22 +37,18 @@ const DOCK_PNG = path.join(ROOT, 'build', 'icon-dock.png'); // 1024×1024，Dock
 // --png-only：只产出测试需要的两张 PNG，不重建 iconset / icns / dock 图。
 const PNG_ONLY = process.argv.includes('--png-only');
 
-// ==== Dock 专用图的缩放比（2026-10-29 实测，别随手改）=======================
+// ==== macOS 图标网格（Apple HIG：1024 画布 / 824×824 主体 / 四边 100px）====
 //
-// macOS 26/27 会给 bundle 里的 icns 套一层统一图标网格：内容先缩到约 86.7%、
-// 再套 squircle。而 `app.dock.setIcon()` 拿到的是裸 NSImage，系统**不**套这层
-// 网格 —— 图铺满整格。于是同一个图形出现了两个尺寸：
+// 系统应用（Safari / WeChat / DeepSeek Harness）的 icns 源图都是 1024 画布里
+// 824×824 主体居中（实测 80.5%）。而 `app.dock.setIcon()` 拿到的是裸 NSImage，
+// 系统**不**替它套网格 —— 直接塞满出血图，Dock 里就比旁边所有图标大一圈；
+// 打包版的 icns 若也是满出血，同样会偏大或与系统网格重复缩放。
 //
-//   打包版（Info.plist 的 icns）  内容占 86.7%
-//   源码启动（dock.setIcon 裸图）  内容占 100.0%
-//
-// 用户看到的就是"图标一会大一会小"（从 /Applications 启动 vs npm start）。
-// 86.7% 不是猜的：Safari、Finder 以及我们自己的 bundle 图标，按同一口径量出来
-// 都是 86~87%（scripts/check_icon.cjs 量、tests/test_icon_geometry.js 钉住）。
-//
-// 所以 Dock 用的这张图**预先**按 86.7% 缩好，让两条路径落到同一个尺寸。
-// 满出血的 icon.png 仍然是窗口图标（Windows/Linux）与 icns 的源 —— 那里不该缩。
-const DOCK_CONTENT = 0.867;
+// 所以 icns 与 icon-dock.png 都从**同一张网格画布**（主体缩到 824/1024 = 80.47%
+// 居中、透明）生成，两条启动路径落到同一个尺寸，也与系统图标齐平
+// （scripts/check_icon.cjs 量、tests/test_icon_geometry.js 钉住）。
+// 满出血的 icon.png / icon@2x.png 只留给 Windows/Linux 窗口图标（那里不该缩）。
+const GRID_CONTENT = 824 / 1024;
 
 // icns 要求的全部尺寸（源图是 2048²，一律从它缩）
 const SIZES = [
@@ -147,12 +144,45 @@ app.whenReady().then(async () => {
       return;
     }
 
-    // 2) icns 只有 macOS 打包读；Windows 读 build/icon.ico，Linux 直接读 png。
+    // 2) macOS 网格画布：1024 透明画布里居中放 824×824 图形（四边 100px，Apple 网格）。
+    //    icns 与 icon-dock.png 共用这一张，主体占比 80.47%，与系统应用一致。
+    const stage = path.join(ROOT, 'build', '.grid_stage.html');
+    fs.writeFileSync(stage, [
+      '<!doctype html><meta charset="utf-8">',
+      '<style>html,body{margin:0;background:transparent;overflow:hidden}',
+      `#c{width:${SIZE}px;height:${SIZE}px;display:flex;align-items:center;justify-content:center}`,
+      `#c img{width:${(SIZE * GRID_CONTENT).toFixed(2)}px;height:${(SIZE * GRID_CONTENT).toFixed(2)}px;display:block}</style>`,
+      `<div id="c"><img src="icon.svg" alt=""></div>`,
+    ].join('\n'));
+    let gridPng = null;
+    try {
+      const gridWin = new BrowserWindow({
+        width: SIZE, height: SIZE, show: false, transparent: true,
+        backgroundColor: '#00000000', useContentSize: true,
+        webPreferences: { offscreen: true },
+      });
+      await gridWin.loadFile(stage);
+      await new Promise((r) => setTimeout(r, 300));
+      const shot = await gridWin.webContents.capturePage();
+      if (shot.isEmpty()) throw new Error('grid capture returned an empty image');
+      const gw = shot.getSize().width;
+      const gh = shot.getSize().height;
+      if (gw !== gh) throw new Error(`grid capture 返回 ${gw}x${gh}，不是正方形`);
+      gridPng = resizedPng(nativeImage.createFromBuffer(shot.toPNG()), SIZE);
+      gridWin.destroy();
+    } finally {
+      fs.rmSync(stage, { force: true });
+    }
+    const grid = nativeImage.createFromBuffer(gridPng);
+    fs.writeFileSync(DOCK_PNG, gridPng);
+    console.log(`[icon] dock 图: ${path.relative(ROOT, DOCK_PNG)}（内容占 ${(GRID_CONTENT * 100).toFixed(1)}%，与系统图标同尺寸）`);
+
+    // 3) icns 只有 macOS 打包读；Windows 读 build/icon.ico，Linux 直接读 png。
     if (process.platform === 'darwin') {
       fs.rmSync(ICONSET, { recursive: true, force: true });
       fs.mkdirSync(ICONSET, { recursive: true });
       for (const [size, name] of SIZES) {
-        fs.writeFileSync(path.join(ICONSET, name), resizedPng(master, size));
+        fs.writeFileSync(path.join(ICONSET, name), resizedPng(grid, size));
       }
       fs.rmSync(ICNS, { force: true });
       run('iconutil', ['-c', 'icns', ICONSET, '-o', ICNS]);
@@ -161,34 +191,6 @@ app.whenReady().then(async () => {
     } else {
       console.log(`[icon] 跳过 icns（${process.platform} 打包不读它；Windows 用 build/icon.ico）`);
     }
-
-    // 4) Dock 专用图：同一个图形按系统图标网格缩到 DOCK_CONTENT，透明居中
-    const stage = path.join(ROOT, 'build', '.dock_stage.html');
-    fs.writeFileSync(stage, [
-      '<!doctype html><meta charset="utf-8">',
-      '<style>html,body{margin:0;background:transparent;overflow:hidden}',
-      `#c{width:${SIZE}px;height:${SIZE}px;display:flex;align-items:center;justify-content:center}`,
-      `#c img{width:${(SIZE * DOCK_CONTENT).toFixed(2)}px;height:${(SIZE * DOCK_CONTENT).toFixed(2)}px;display:block}</style>`,
-      `<div id="c"><img src="icon.svg" alt=""></div>`,
-    ].join('\n'));
-    let dockPng = null;
-    try {
-      const dockWin = new BrowserWindow({
-        width: SIZE, height: SIZE, show: false, transparent: true,
-        backgroundColor: '#00000000', useContentSize: true,
-        webPreferences: { offscreen: true },
-      });
-      await dockWin.loadFile(stage);
-      await new Promise((r) => setTimeout(r, 300));
-      const shot = await dockWin.webContents.capturePage();
-      if (shot.isEmpty()) throw new Error('dock capture returned an empty image');
-      dockPng = shot.toPNG();
-      dockWin.destroy();
-    } finally {
-      fs.rmSync(stage, { force: true });
-    }
-    fs.writeFileSync(DOCK_PNG, resizedPng(nativeImage.createFromBuffer(dockPng), SIZE));
-    console.log(`[icon] dock 图: ${path.relative(ROOT, DOCK_PNG)}（内容占 ${(DOCK_CONTENT * 100).toFixed(1)}%，与系统图标同尺寸）`);
 
     console.log('[icon] done.');
     app.exit(0);
