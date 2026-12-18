@@ -1625,14 +1625,13 @@ class PageManager {
     };
   }
 
-  /** 窗口内容区（已扣掉外阴影边距；测试桩没有 __frameInset 时边距为 0）。 */
+  /** 窗口内容区（视图坐标系，与窗口内容区完全重合）。 */
   _windowContentBox() {
     const raw = this.window.getContentBounds();
-    const m = typeof this.window.__frameInset === 'function' ? (Number(this.window.__frameInset()) || 0) : 0;
     return {
       x: 0, y: 0,
-      width: Math.max(0, raw.width - m * 2),
-      height: Math.max(0, raw.height - m * 2),
+      width: Math.max(0, raw.width),
+      height: Math.max(0, raw.height),
     };
   }
 

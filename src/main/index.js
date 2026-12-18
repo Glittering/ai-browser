@@ -757,26 +757,16 @@ function pageBgColor() {
   return nativeTheme.shouldUseDarkColors ? '#0F0F13' : '#FAF8F4';
 }
 
-// macOS 系统自己画窗口圆角、阴影与失焦反馈，不需要也不该在窗口外圈再套人工描边。
-const IS_MAC = process.platform === 'darwin';
-
-// 窗口底色 = 描边色时：无边框窗口拿不到 DWM 的焦点阴影变化，用 1px 外圈描边明暗补上焦点反馈
-// （仅 Windows/Linux）。macOS 外圈不做描边，底色直接跟页面背景，避免深色界面外缘出现一圈亮线。
-function windowBackdropColor(focused) {
-  if (IS_MAC) return pageBgColor();
-  if (nativeTheme.shouldUseDarkColors) return focused ? '#4A4A54' : '#28282F';
-  return focused ? '#BDB8B0' : '#E2DDD6';
-}
-
-let lastWindowFocused = true;
-
-function applyWindowBorder(focused) {
+// 窗口底色永远跟页面背景：窗口边界/焦点/圆角由各平台系统原生绘制，应用不再画外圈描边。
+// （曾经给无边框窗口留 1px 内缩、用随焦点变化的窗口底色当描边；macOS 深色界面上那是一圈
+// 突兀的亮线，Win11 自带圆角/边框因此显得重复，Linux 各合成器表现也不一致 —— 全平台删掉。）
+function applyWindowBackdrop() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  try { mainWindow.setBackgroundColor(windowBackdropColor(focused)); } catch (_) {}
+  try { mainWindow.setBackgroundColor(pageBgColor()); } catch (_) {}
 }
 
 function pushThemeState() {
-  applyWindowBorder(lastWindowFocused);
+  applyWindowBackdrop();
   if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
   try { tabBarView.webContents.send('theme:state', themeStatePayload()); } catch (_) { /* 标签栏正在重建 */ }
 }
@@ -1011,60 +1001,41 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 const PORT = config.wsPort;
 const TAB_BAR_HEIGHT = config.tabBarHeight;
-// 不透明无边框窗口：去掉原生标题栏，圆角/外阴影直接用系统（Win10 方角 + 系统外框阴影，
-// Win11 由 roundedCorners 额外拿到系统圆角；macOS 由系统画圆角与阴影）。
-// 不再使用透明窗口和自绘圆角/阴影：省掉整窗 alpha 合成、整窗阴影层与页面圆角裁剪，
-// GPU/内存回到旧简单版水平。
-// Windows/Linux 无边框窗口 DWM 阴影不随焦点变化，也不画窗口描边；那里留 1px 不透明
-// 外圈（窗口底色，随焦点/主题变色）当可见描边，防止浅色界面和白背景融在一起，
-// 同样零额外合成开销。macOS 系统已提供清晰窗口边界与焦点反馈，外圈保持 0，
-// 否则深色界面四周会多出一圈亮线。
-const FRAME_INSET = IS_MAC ? 0 : 1;
-const WINDOW_RADIUS = 0;
+// 不透明无边框窗口：去掉原生标题栏，圆角/外阴影/窗口边界全部交给系统绘制
+// （Win10 方角 + 系统外框阴影，Win11 由 roundedCorners 拿到系统圆角，macOS 系统圆角与阴影，
+// Linux 交给 WM/合成器）。不再使用透明窗口、自绘圆角/阴影，也不在窗口外圈留人工描边：
+// 省掉整窗 alpha 合成、整窗阴影层与页面圆角裁剪，内容区永远铺满窗口（无 1px 内缩）。
 let contentRoot = null;
 
-function frameInset() {
-  if (!mainWindow || mainWindow.isDestroyed()) return 0;
-  try { if (mainWindow.isMaximized() || mainWindow.isFullScreen()) return 0; } catch (_) {}
-  return FRAME_INSET;
-}
-
-/** 子视图坐标系下的内容区（已扣掉窗口外阴影边距）。 */
+/** 子视图坐标系下的内容区。 */
 function innerContentBounds() {
   let raw;
   try { raw = mainWindow.getContentBounds(); } catch { return { x: 0, y: 0, width: 1280, height: 800 }; }
-  const m = frameInset();
-  return {
-    x: 0, y: 0,
-    width: Math.max(0, raw.width - m * 2),
-    height: Math.max(0, raw.height - m * 2),
-  };
+  return { x: 0, y: 0, width: Math.max(0, raw.width), height: Math.max(0, raw.height) };
 }
 
 /** 屏幕坐标系下的内容区（用于光标位置判定、标签屏幕坐标）。 */
 function innerScreenBounds() {
   let raw;
   try { raw = mainWindow.getContentBounds(); } catch { return { x: 0, y: 0, width: 1280, height: 800 }; }
-  const m = frameInset();
   return {
-    x: raw.x + m, y: raw.y + m,
-    width: Math.max(0, raw.width - m * 2),
-    height: Math.max(0, raw.height - m * 2),
+    x: raw.x, y: raw.y,
+    width: Math.max(0, raw.width),
+    height: Math.max(0, raw.height),
   };
 }
 
-/** 内容根容器缩进 frameInset()（1px 外圈露出窗口底色作描边；最大化/全屏时为 0）。 */
+/** 内容根容器铺满内容区（子视图坐标与窗口内容区一致）。 */
 function applyFrameLayout() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   let raw;
   try { raw = mainWindow.getContentBounds(); } catch { return; }
-  const m = frameInset();
   if (contentRoot) {
     try {
       contentRoot.setBounds({
-        x: m, y: m,
-        width: Math.max(0, raw.width - m * 2),
-        height: Math.max(0, raw.height - m * 2),
+        x: 0, y: 0,
+        width: Math.max(0, raw.width),
+        height: Math.max(0, raw.height),
       });
     } catch (_) {}
   }
@@ -1270,8 +1241,8 @@ function applyAppIcon() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1280 + FRAME_INSET * 2,
-    height: 800 + FRAME_INSET * 2,
+    width: 1280,
+    height: 800,
     // 见文件头 APP_DISPLAY_NAME：不显式给 title 会显示成 npm 包名。
     // 真实显示值由 updateWindowTitle() 按当前标签页覆盖。
     title: APP_DISPLAY_NAME,
@@ -1282,12 +1253,13 @@ function createWindow() {
     // （产品承诺人可随时介入），但被 agent 拉起时不该把用户正在做的事打断。
     show: false,
     // 不透明无边框窗口：去掉原生标题栏，保留系统外框阴影与缩放/贴靠；
-    // Win10 为方角，Win11 由 roundedCorners 自动拿到系统圆角（均为系统原生绘制，零合成开销）。
+    // 圆角/窗口边界/焦点反馈全部由系统画（Win10 方角，Win11 与 macOS 系统圆角），
+    // 应用不自绘圆角/阴影/描边（零额外合成开销）。
     frame: false,
     roundedCorners: true,
     transparent: false,
     hasShadow: true,
-    backgroundColor: windowBackdropColor(true),
+    backgroundColor: pageBgColor(),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
@@ -1295,7 +1267,6 @@ function createWindow() {
     },
   });
 
-  mainWindow.__frameInset = frameInset;
   // 窗口标题统一由 updateWindowTitle() 控制（当前标签页标题 + 产品名）。
   mainWindow.webContents.on('page-title-updated', (e) => { e.preventDefault(); });
 
@@ -2078,10 +2049,8 @@ function createWindow() {
   mainWindow.on('show', repaintActive);
   mainWindow.on('restore', repaintActive);
   mainWindow.on('focus', repaintActive);
-  // 窗口焦点态同步给标签栏与 1px 描边：失焦时 chrome 收敛、描边变浅，当前选中窗口更直观。
+  // 窗口焦点态同步给标签栏：失焦时 chrome 收敛，当前选中窗口更直观。
   const pushWindowFocus = (focused) => {
-    lastWindowFocused = focused;
-    applyWindowBorder(focused);
     if (isAlive(tabBarView) && frameAlive(tabBarView)) {
       try { tabBarView.webContents.send('window:focus', focused); } catch (_) { /* 标签栏正在重建 */ }
     }

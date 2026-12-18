@@ -229,15 +229,14 @@ export function createGroupPanel(deps) {
     await Promise.all([worker(), worker()]);
   }
 
-  /** 内容区（屏幕坐标系，已扣掉窗口外阴影边距；测试桩无 __frameInset 时边距为 0）。 */
+  /** 内容区（屏幕坐标系，与窗口内容区完全重合）。 */
   function contentBoundsOf(win) {
     const raw = win.getContentBounds();
-    const m = typeof win.__frameInset === 'function' ? (Number(win.__frameInset()) || 0) : 0;
     return {
-      x: (raw.x || 0) + m,
-      y: (raw.y || 0) + m,
-      width: Math.max(0, raw.width - m * 2),
-      height: Math.max(0, raw.height - m * 2),
+      x: raw.x || 0,
+      y: raw.y || 0,
+      width: Math.max(0, raw.width),
+      height: Math.max(0, raw.height),
     };
   }
 

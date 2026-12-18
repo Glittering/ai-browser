@@ -32,7 +32,7 @@ export function createView(options) {
   return new WebContentsView(options);
 }
 
-/** win -> 承载所有界面视图的内容根（用于给窗口留出外阴影边距）。 */
+/** win -> 承载所有界面视图的内容根（子视图坐标系统一挂在它下面）。 */
 const contentRoots = new WeakMap();
 
 /** 注册窗口的内容根容器；未注册的窗口沿用 win.contentView（测试桩也是这条路）。 */
