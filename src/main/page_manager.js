@@ -6341,7 +6341,8 @@ class PageManager {
 
   /**
    * 原生全屏（独立 Space / 系统全屏，不是 maximize() 铺满当前桌面）。
-   * `ui.window {fullscreen}`；绿钮等界面入口走 index.js 的 IPC，最终也是 setFullScreen。
+   * `ui.window {fullscreen}`；macOS 绿钮由原生标题栏（hiddenInset）直接触发系统全屏，
+   * index.js 监听 enter/leave-full-screen 同步头部浮层，不经过自绘按钮 IPC。
    * macOS 动画约半秒：等 isFullScreen 翻到目标值再补一点落定时间，回执才是真的。
    */
   async setWindowFullScreen(fullscreen) {

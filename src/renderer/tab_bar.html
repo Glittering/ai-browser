@@ -41,7 +41,7 @@
     display: flex; align-items: center; gap: 10px;
     height: 42px; padding: 0 14px 0 20px; flex: none;
   }
-  /* 无边框窗口的窗口键：mac 用左侧三色点，Windows 用右侧 caption 三键 */
+  /* 窗口控制：macOS 用系统原生三色交通灯；Linux 无边框用左侧自绘 traffic；Windows 用右侧 caption 三键 */
   .traffic { display: flex; align-items: center; gap: 8px; padding: 0 4px; flex: none; }
   .traffic i {
     display: block; width: 12px; height: 12px; border-radius: 999px; cursor: pointer;
@@ -60,6 +60,10 @@
   .caption button:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
   .caption button.close:hover { background: #E5484D; color: #fff; }
   .caption svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+  /* macOS 用窗口原生三色交通灯（hiddenInset），自绘 traffic 只留给 Linux 无边框窗；
+     tabs-row 左侧留 90px 让开系统按钮（三键占 ~18..76px），标签位置与旧自绘版一致。 */
+  html[data-platform="mac"] .traffic { display: none; }
+  html[data-platform="mac"] #tabs-row { padding-left: 90px; }
   html[data-platform="win"] .traffic { display: none; }
   html[data-platform="win"] .caption { display: flex; }
   /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。 */
@@ -405,7 +409,7 @@
     <div class="traffic" aria-hidden="true">
       <i id="traffic-close" title="关闭"></i>
       <i id="traffic-min" title="最小化"></i>
-      <i id="traffic-max" title="进入全屏（⌥ 点按缩放）"></i>
+      <i id="traffic-max" title="最大化"></i>
     </div>
     <div id="tabs"></div>
     <div id="new-tab" title="新建标签页" aria-label="新建标签页">
@@ -508,10 +512,12 @@ function invoke(ch, payload) {
 }
 
 let isWinPlatform = false;
+let isMacPlatform = false;
 try {
   isWinPlatform = typeof process !== 'undefined' && process.platform === 'win32';
+  isMacPlatform = typeof process !== 'undefined' && process.platform === 'darwin';
 } catch (e) { /* 非 Electron 环境 */ }
-document.documentElement.dataset.platform = isWinPlatform ? 'win' : 'mac';
+document.documentElement.dataset.platform = isWinPlatform ? 'win' : (isMacPlatform ? 'mac' : 'linux');
 
 const $ = (id) => document.getElementById(id);
 const keyHintEl = $('keyHint');
@@ -1266,11 +1272,6 @@ function applyChromeFullscreen(st) {
   document.documentElement.classList.toggle('is-fullscreen', fs);
   document.documentElement.classList.toggle('chrome-shown', shown);
   if (fs && !shown) leaveAddressEdit();
-  const maxBtn = $('traffic-max');
-  if (maxBtn) {
-    // 只有窗口原生全屏时绿钮才是"退出全屏"；视频 HTML 全屏下它仍管窗口全屏。
-    maxBtn.title = st && st.window ? '退出全屏（⌥ 点按缩放）' : '进入全屏（⌥ 点按缩放）';
-  }
 }
 if (ipcRenderer) {
   ipcRenderer.on('chrome:fullscreen', (_e, st) => applyChromeFullscreen(st));
@@ -1345,7 +1346,8 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// 无边框窗口三键（Windows caption / macOS traffic lights）
+// 窗口控制三键：Windows 用右侧 caption；Linux 无边框用左侧自绘 traffic。
+// macOS 用系统原生交通灯（BrowserWindow titleBarStyle:'hiddenInset'），没有自绘按钮。
 function bindWindowControl(id, channel) {
   const el = $(id);
   if (el) el.addEventListener('click', () => send(channel));
@@ -1354,16 +1356,8 @@ bindWindowControl('win-min', 'window:minimize');
 bindWindowControl('win-max', 'window:toggle-maximize');
 bindWindowControl('win-close', 'window:close');
 bindWindowControl('traffic-min', 'window:minimize');
+bindWindowControl('traffic-max', 'window:toggle-maximize');
 bindWindowControl('traffic-close', 'window:close');
-// macOS 绿钮：点按 = 系统原生全屏（独立 Space，与其它 Mac 应用一致）；
-// ⌥ 点按 = 缩放/最大化（系统绿钮的标准第二动作）。
-const trafficMaxEl = $('traffic-max');
-if (trafficMaxEl) {
-  trafficMaxEl.addEventListener('click', (e) => {
-    if (e.altKey) send('window:toggle-maximize');
-    else send('window:toggle-fullscreen');
-  });
-}
 
 // 主进程的临时提示（例如无痕组创建失败）。3.5 秒后自动消失。
 // 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。
