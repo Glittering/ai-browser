@@ -6,31 +6,34 @@
     Dock 实测：bundle 图标会被系统按自己的图标形状重绘（WorkBuddy/WeChat/盾牌
     渲染后主体宽 90.36px、圆角 R=23.5px ≈ 26% 主体宽）；dock.setIcon 裸图不走这层，
     所以 icon-dock.png 用同一形状预补偿（主体占 0.811、半径 25%+平滑0.6）才与它们同轮廓。
-    质感对标 WorkBuddy / Tabbit / DeepSeek Harness：
-      · 底板：暖橙自上而下的饱和渐变（顶亮琥珀橙 → 底深朱橙），叠一层极轻左上柔光；
-        不做白色描边/厚边框 —— 同行图标边缘都没有 rim，亮暗来自底色本身
-      · 字标：纸白渐变（纯白 → 暖纸白），只落一层柔和的下方投影（偏暖深橙）
+    质感（2026-12-19 方案 A · 白 B 精修，对标 Tabbit 后选定）：
+      · 底板：更深更饱和的暖橙纵向渐变（#F78643 → #D44E1E），压深顶部亮度，
+        把白字的明度反差从 2.6:1 抬到 ~3.1:1，同时保持品牌橙
+      · 字标：真正的纸白受光渐变（#FFFFFF → #F7E9D8 → #E8D2B8），底部暖纸色变暗
+      · 投影：dy26/blur20/#5E1904 48%，缩到 Dock 90px 后仍可见（此前 dy9/blur10/22% 不可见）
+    保留的备选方案 B：build/icon-espresso.svg（橙底墨 B，明度对比 6:1 同 Tabbit，未默认启用）。
   -->
   <defs>
     <clipPath id="body"><path d="M 611.12 0 c 144.52 0 216.78 0 271.98 28.13 a 258.05 258.05 0 0 1 112.77 112.77 c 28.13 55.2 28.13 127.46 28.13 271.98 L 1024 611.12 c 0 144.52 0 216.78 -28.13 271.98 a 258.05 258.05 0 0 1 -112.77 112.77 c -55.2 28.13 -127.46 28.13 -271.98 28.13 L 412.88 1024 c -144.52 0 -216.78 0 -271.98 -28.13 a 258.05 258.05 0 0 1 -112.77 -112.77 c -28.13 -55.2 -28.13 -127.46 -28.13 -271.98 L 0 412.88 c 0 -144.52 0 -216.78 28.13 -271.98 a 258.05 258.05 0 0 1 112.77 -112.77 c 55.2 -28.13 127.46 -28.13 271.98 -28.13 Z"/></clipPath>
     <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FF9450"/>
-      <stop offset="0.4" stop-color="#FF7E47"/>
-      <stop offset="0.75" stop-color="#FB6A35"/>
-      <stop offset="1" stop-color="#F15425"/>
+      <stop offset="0" stop-color="#F78643"/>
+      <stop offset="0.45" stop-color="#EF6F34"/>
+      <stop offset="0.8" stop-color="#E55E2A"/>
+      <stop offset="1" stop-color="#D44E1E"/>
     </linearGradient>
     <radialGradient id="sheen" cx="0.32" cy="0.10" r="0.85">
-      <stop offset="0" stop-color="#FFF0DE" stop-opacity="0.14"/>
-      <stop offset="0.45" stop-color="#FFF0DE" stop-opacity="0.03"/>
-      <stop offset="1" stop-color="#FFF3E6" stop-opacity="0"/>
+      <stop offset="0" stop-color="#FFEBD6" stop-opacity="0.13"/>
+      <stop offset="0.45" stop-color="#FFEBD6" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#FFEBD6" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="glyph" x1="0" y1="204" x2="0" y2="820" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.55" stop-color="#FDFBF7"/>
-      <stop offset="1" stop-color="#F4EBE0"/>
+      <stop offset="0.35" stop-color="#FFFBF5"/>
+      <stop offset="0.75" stop-color="#F7E9D8"/>
+      <stop offset="1" stop-color="#E8D2B8"/>
     </linearGradient>
     <filter id="lift" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#8C2C09" flood-opacity="0.22"/>
+      <feDropShadow dx="0" dy="26" stdDeviation="20" flood-color="#5E1904" flood-opacity="0.48"/>
     </filter>
   </defs>
   <g clip-path="url(#body)">

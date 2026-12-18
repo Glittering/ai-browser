@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!--
+    BFace · 图标母版（备选方案 B：橙底墨 B，build/icon-espresso.svg）
+    ⚠️ 未默认启用：2026-12-19 用户选方案 A（白 B 精修），本文件只作备选保留。
+    启用方法：用它覆盖 build/icon.svg 后跑 `npm run icons` 并重建 icon.ico。
+    1024 满出血画布（render_icon.cjs 再缩进 Apple 1024 网格：824×824 主体、四边 100px）。
+    主体：macOS 26+ 新样式 squircle：半径 25.2% 边长 + 0.6 平滑（1024 满出血母版）。
+    Dock 实测：bundle 图标会被系统按自己的图标形状重绘（WorkBuddy/WeChat/盾牌
+    渲染后主体宽 90.36px、圆角 R=23.5px ≈ 26% 主体宽）；dock.setIcon 裸图不走这层，
+    所以 icon-dock.png 用同一形状预补偿（主体占 0.811、半径 25%+平滑0.6）才与它们同轮廓。
+    质感（方案 B · 橙底墨 B，对标 Tabbit 的明度反差路线）：
+      · 底板：饱和暖橙纵向渐变（#F98A47 → #DE5423）
+      · 字标：深咖→近黑渐变（#4A2416 → #280F07 → #150601），明度对比 ≈6:1 同 Tabbit
+      · 投影：dy18/blur16/#511603 50%，深色图形在橙底上形成明显悬浮落影

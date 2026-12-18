@@ -2,28 +2,28 @@
   <!--
     BFace · 图标母版（纸版，build/icon-paper.svg）
     与橙色母版同一套几何与受光层次：纸色圆角底板 + 墨色模块化 B。
-    底板：宣纸白到暖灰的饱和柔和渐变 + 极轻左上柔光；字标：墨色渐变 + 柔和下方投影。
+    质感（随方案 A 同步加强，纸版专属配色）：纸底渐变压深、墨色字标加纸面投影（dy26/blur20/42%）。
   -->
   <defs>
     <clipPath id="body"><path d="M 611.12 0 c 144.52 0 216.78 0 271.98 28.13 a 258.05 258.05 0 0 1 112.77 112.77 c 28.13 55.2 28.13 127.46 28.13 271.98 L 1024 611.12 c 0 144.52 0 216.78 -28.13 271.98 a 258.05 258.05 0 0 1 -112.77 112.77 c -55.2 28.13 -127.46 28.13 -271.98 28.13 L 412.88 1024 c -144.52 0 -216.78 0 -271.98 -28.13 a 258.05 258.05 0 0 1 -112.77 -112.77 c -28.13 -55.2 -28.13 -127.46 -28.13 -271.98 L 0 412.88 c 0 -144.52 0 -216.78 28.13 -271.98 a 258.05 258.05 0 0 1 112.77 -112.77 c 55.2 -28.13 127.46 -28.13 271.98 -28.13 Z"/></clipPath>
     <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FEFCF8"/>
-      <stop offset="0.4" stop-color="#F8F4EC"/>
-      <stop offset="0.75" stop-color="#EFE9DE"/>
-      <stop offset="1" stop-color="#E6DFD2"/>
+      <stop offset="0" stop-color="#FCF8F1"/>
+      <stop offset="0.45" stop-color="#F5EFE4"/>
+      <stop offset="0.8" stop-color="#EBE3D4"/>
+      <stop offset="1" stop-color="#DFD5C2"/>
     </linearGradient>
     <radialGradient id="sheen" cx="0.32" cy="0.10" r="0.85">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.8"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.7"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.16"/>
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="glyph" x1="0" y1="204" x2="0" y2="820" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#34343A"/>
-      <stop offset="0.55" stop-color="#25252A"/>
-      <stop offset="1" stop-color="#17171A"/>
+      <stop offset="0" stop-color="#3C3C43"/>
+      <stop offset="0.5" stop-color="#25252A"/>
+      <stop offset="1" stop-color="#131316"/>
     </linearGradient>
     <filter id="lift" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#4A3A22" flood-opacity="0.22"/>
+      <feDropShadow dx="0" dy="26" stdDeviation="20" flood-color="#3A2A16" flood-opacity="0.42"/>
     </filter>
   </defs>
   <g clip-path="url(#body)">
