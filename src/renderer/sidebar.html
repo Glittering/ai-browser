@@ -369,6 +369,8 @@ if (ipcRenderer) {
     if (open) { loadTabs(); loadBookmarks(); }
   });
   ipcRenderer.on('sidebar:refresh', () => loadTabs());
+  // 全屏时鼠标贴屏幕左缘唤出的侧栏直接落在「标签页」分段（切页用）
+  ipcRenderer.on('sidebar:open-tabs', () => setSideTab('tabs'));
   ipcRenderer.on('bookmarks:state', (_e, st) => {
     if (st && typeof st === 'object') {
       bookmarksState = st;

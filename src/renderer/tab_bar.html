@@ -366,6 +366,9 @@
   .ai-opt:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
   .ai-opt.is-on { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); font-weight: 600; }
   .actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  /* 全屏专属：收起顶部两行头部（macOS 原生全屏）。收起后头部视图隐藏，恢复靠右上角独立圆钮 */
+  .chrome-hide { display: none; }
+  html.fs-native .chrome-hide { display: inline-flex; }
   /* ---- 更多菜单（browser-art 浮层语气）---- */
   #menu-backdrop { display: none; position: absolute; inset: 0; z-index: 40; }
   body.menu-open #menu-backdrop { display: block; }
@@ -473,6 +476,9 @@
       </button>
       <button class="iconbtn" id="moreBtn" title="更多" aria-label="更多" aria-expanded="false" aria-haspopup="menu">
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button class="iconbtn chrome-hide" id="hideChrome" title="隐藏顶部工具栏" aria-label="隐藏顶部工具栏">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 9.5 8 5l4.5 4.5"/><path d="M3.5 12.5h9"/></svg>
       </button>
     </div>
   </div>
@@ -1350,6 +1356,10 @@ document.addEventListener('keydown', (e) => {
     setMenuOpen(false);
   }
 });
+
+// 全屏收起顶部头部（按钮只在全屏 .fs-native 下显示；恢复由主进程的右上角圆钮负责）。
+const hideChromeEl = $('hideChrome');
+if (hideChromeEl) hideChromeEl.addEventListener('click', () => { leaveAddressEdit(); send('chrome:hide'); });
 
 // 窗口控制三键：Windows 用右侧 caption；Linux 无边框用左侧自绘 traffic。
 // macOS 用系统原生交通灯（BrowserWindow titleBarStyle:'hiddenInset'），没有自绘按钮。

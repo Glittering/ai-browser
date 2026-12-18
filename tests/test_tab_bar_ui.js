@@ -172,6 +172,30 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(HTML).not.toContain('window:toggle-fullscreen');
   });
 
+  it('TB-41: 原生全屏头部可收起（按钮只在全屏显示）→ 右上角独立圆钮恢复；全屏左缘唤侧栏切到标签页', () => {
+    const { doc, sent } = h;
+    // 头部工具条的"隐藏顶部工具栏"按钮：窗态隐藏（.chrome-hide 默认 display:none），原生全屏才显示
+    expect(HTML).toMatch(/\.chrome-hide\s*\{[^}]*display:\s*none/);
+    expect(HTML).toMatch(/html\.fs-native\s+\.chrome-hide\s*\{[^}]*display:\s*inline-flex/);
+    const hideBtn = doc.getElementById('hideChrome');
+    expect(hideBtn).toBeTruthy();
+    hideBtn.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['chrome:hide', undefined]);
+    // 恢复圆钮是独立小页面：只有点击才发 chrome:restore，没有悬停自动唤出
+    const handleHtml = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'fs_handle.html'), 'utf8');
+    expect(handleHtml).toContain('id="showChrome"');
+    expect(handleHtml).toContain("ipcRenderer.send('chrome:restore')");
+    expect(handleHtml).not.toMatch(/mouseenter|mouseover|pointerenter/);
+    // 主进程确实把收起后的恢复圆钮放在右上角（避开系统标题栏带顶部）
+    const mainSrc = fs.readFileSync(path.join(ROOT, 'src', 'main', 'index.js'), 'utf8');
+    expect(mainSrc).toContain('fs_handle.html');
+    expect(mainSrc).toContain("ipcMain.on('chrome:restore'");
+    expect(mainSrc).toContain('Math.max(0, b.width - FS_HANDLE_SIZE - FS_HANDLE_RIGHT)');
+    // 全屏光标贴左缘唤出的侧栏直接切到「标签页」分段
+    const sideHtml = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'sidebar.html'), 'utf8');
+    expect(sideHtml).toMatch(/sidebar:open-tabs'[^)]*\)\s*=>\s*setSideTab\('tabs'\)/);
+  });
+
   it('TB-30: 标签最右侧有加载圈/音频标记；点音频标记静音，不触发切标签', async () => {
     const { window, doc, state, sent } = h;
     state.tabs = mkTabs(5).map((t, i) => {

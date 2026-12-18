@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>显示顶部工具栏</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  #showChrome {
+    width: 36px; height: 36px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; cursor: pointer;
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--solid-strong) 88%, transparent);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .22);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    -webkit-app-region: no-drag;
+    transition: background .15s ease, color .15s ease, border-color .15s ease, transform .15s ease;
+  }
+  #showChrome:hover {
+    background: var(--solid-strong);
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--tint) 45%, var(--line));
+  }
+  #showChrome:active { transform: scale(.94); }
+  #showChrome:focus-visible { outline: 2px solid color-mix(in srgb, var(--tint) 60%, transparent); outline-offset: 2px; }
+  #showChrome svg {
+    display: block; width: 16px; height: 16px; fill: none; stroke: currentColor;
+    stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+  }
+</style>
+</head>
+<body>
+<button id="showChrome" type="button" title="显示顶部工具栏" aria-label="显示顶部工具栏">
+  <svg viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M3.2 2.6h9.6"/>
+    <path d="M3.2 6.4 8 11.2l4.8-4.8"/>
+  </svg>
+</button>
+<script>
+let ipcRenderer = null;
+try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 非 Electron 预览 */ }
+const btn = document.getElementById('showChrome');
+if (btn) btn.addEventListener('click', () => {
+  try { if (ipcRenderer) ipcRenderer.send('chrome:restore'); } catch (e) {}
+});
+</script>
+</body>
+</html>
