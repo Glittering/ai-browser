@@ -300,3 +300,55 @@ describe('GP-UI 组名编辑：输入法组合态（2026-12-17）', () => {
     expect(h.doc.getElementById('title').textContent).toBe('你好');
   });
 });
+
+// 2026-12-19：侧栏预览（竖向预览栏 / 单页悬浮预览）。
+describe('GP-UI 侧栏竖向预览与单页悬浮预览', () => {
+  const railPayload = (extra = {}) => ({ ...payload('rail', items()), group: 'user:1', ...extra });
+
+  it('GPN-19: rail 模式渲染竖排预览卡，点卡片切页、点 × 关闭这一页', () => {
+    const h = makeHarness();
+    h.window.__render(railPayload({ can_add: true }));
+    expect(h.doc.body.dataset.mode).toBe('rail');
+    const cards = h.doc.querySelectorAll('.rail-card');
+    expect(cards.length).toBe(3);          // 两页 + 新建一页
+    const card = h.doc.querySelector('.rail-card[data-id="3"]');
+    expect(card.querySelector('.cap').textContent).toBe('商品编辑 B');
+    card.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toContainEqual(['gp:activate', 3]);
+
+    h.sent.length = 0;
+    const close = h.doc.querySelector('.rail-card[data-id="2"] .cell-close');
+    expect(close).toBeTruthy();
+    close.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:close-tab', 2]]);
+
+    h.sent.length = 0;
+    h.doc.querySelector('.rail-card.new').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(h.sent).toEqual([['gp:new-tab', 'user:1']]);
+  });
+
+  it('GPN-20: rail 模式缩略图后到时补进对应卡片', () => {
+    const h = makeHarness();
+    h.window.__render(railPayload());
+    expect(h.doc.querySelector('.rail-card[data-id="2"] .ph').textContent).toContain('加载中');
+    h.window.__thumb(2, 'data:image/jpeg;base64,RAIL');
+    const img = h.doc.querySelector('.rail-card[data-id="2"] img');
+    expect(img.src).toContain('RAIL');
+    expect(h.doc.querySelector('.rail-card[data-id="2"] .ph')).toBe(null);
+  });
+
+  it('GPN-21: tab 模式只显示一张预览卡（带域名），无关闭按钮；换图正常', () => {
+    const h = makeHarness();
+    h.window.__render({
+      seq: 9, mode: 'tab', group: null, can_add: false,
+      items: [{ id: 7, title: '示例页', url: 'https://www.example.com/a/b', active: false }],
+    });
+    expect(h.doc.body.dataset.mode).toBe('tab');
+    const cards = h.doc.querySelectorAll('.rail-card');
+    expect(cards.length).toBe(1);
+    expect(cards[0].querySelector('.url').textContent).toBe('example.com');
+    expect(cards[0].querySelector('.cell-close')).toBe(null);
+    h.window.__thumb(7, 'data:image/jpeg;base64,TAB');
+    expect(h.doc.querySelector('.rail-card[data-id="7"] img').src).toContain('TAB');
+  });
+});

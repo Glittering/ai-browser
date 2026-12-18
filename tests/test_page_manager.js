@@ -2006,6 +2006,32 @@ describe('无痕组（private）', () => {
   });
 });
 
+// 人手动新建的标签组（侧栏「新建标签组」）：建组即开一页，可整组关闭、可组内续开。
+describe('人新建的标签组（user）', () => {
+  it('PM-USER-1: 建组返回新标签页，kind=user、有名字和颜色，组内还能继续开页', () => {
+    const first = pm.createUserGroup('https://example.com');
+    const gid = pm.groupOfTab(first);
+    expect(gid).toMatch(/^user:/);
+    const meta = pm.groupMeta(gid);
+    expect(meta.kind).toBe('user');
+    expect(meta.label).toMatch(/标签组/);
+    expect(meta.color).toBeTruthy();
+    expect(meta.capped).toBe(false);
+    const second = pm.newTabInGroup(gid, 'https://example.com/2');
+    expect(pm.groupOfTab(second)).toBe(gid);
+    expect(pm.tabsInGroup(gid).length).toBe(2);
+  });
+
+  it('PM-USER-2: 关闭组里唯一的页后组消失；之后新建的组不复用旧编号', () => {
+    const a = pm.createUserGroup('https://example.com');
+    const gid = pm.groupOfTab(a);
+    pm.closeTab(a);
+    expect(pm._groups.has(gid), '组里没页了就自动清理').toBe(false);
+    const b = pm.createUserGroup('https://example.com');
+    expect(pm.groupOfTab(b)).not.toBe(gid);
+  });
+});
+
 // 2026-12-05：组 pill 左侧那个 ×（用户要求"像 macOS 关窗口那样整组关掉"）。
 // 关键不是"能关"，而是**一次关干净**：边遍历 Map 边 closeTab 会跳过元素，
 // 一组 8 页只会关掉一半 —— 那比没有这个按钮更糟（人以为关完了，其实还剩几页）。

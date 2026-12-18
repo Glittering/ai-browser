@@ -82,6 +82,19 @@ describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
     const many = GP.panelSize({ mode: 'grid', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, count: 40, est: 300 });
     expect(many).toEqual(two);
   });
+
+  it('GP-9b 侧栏预览：rail/tab 用侧栏预览宽，y 跟随传入的 anchorTop（并夹在窗口里）', () => {
+    const rail = GP.panelSize({ mode: 'rail', anchorLeft: 280, anchorTop: 94, windowWidth: 1280, windowHeight: 800 });
+    expect(rail.width).toBe(GP.SIDEBAR_W);
+    expect(rail.y).toBe(94);
+    expect(rail.max_h).toBe(800 - 94 - GP.EDGE);
+    const tab = GP.panelSize({ mode: 'tab', anchorLeft: 280, anchorTop: 20, windowWidth: 1280, windowHeight: 800 });
+    expect(tab.width).toBe(GP.SIDEBAR_W);
+    expect(tab.y).toBe(20);
+    const low = GP.panelSize({ mode: 'tab', anchorLeft: 280, anchorTop: 790, windowWidth: 1280, windowHeight: 800 });
+    expect(low.y).toBeLessThanOrEqual(800 - GP.MIN_H - GP.EDGE);
+    expect(low.max_h).toBeGreaterThanOrEqual(GP.MIN_H);
+  });
 });
 
 describe('fitHeight：高度只由"量到的内容高"决定', () => {
@@ -182,5 +195,28 @@ describe('GP 开关决策：鼠标来回来去移动时到底该干什么', () =
   it('GP-14 人的标签 / 缺组：不理会（没有可展开的东西）', () => {
     expect(GP.resolveAction({}, { group: 'human', mode: 'list' })).toBe('ignore');
     expect(GP.resolveAction({}, { group: null, mode: 'list' })).toBe('ignore');
+  });
+
+  it('GP-15 侧栏预览栏：同组再点 = 收起；换组 = 打开；悬停列表不覆盖预览栏', () => {
+    expect(GP.resolveAction({}, { group: 'user:1', mode: 'rail' })).toBe('show');
+    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:1', mode: 'rail' })).toBe('hide');
+    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:2', mode: 'rail' })).toBe('show');
+    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:1', mode: 'list' })).toBe('ignore');
+  });
+
+  it('GP-16 单页悬浮预览：同页重复忽略，换页替换；与组预览互不串', () => {
+    expect(GP.resolveAction({}, { mode: 'tab', tab: 2 })).toBe('show');
+    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 2 })).toBe('ignore');
+    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 3 })).toBe('show');
+    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { mode: 'tab', tab: 2 })).toBe('show');
+    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { group: 'user:1', mode: 'rail' })).toBe('show');
+    expect(GP.resolveAction({}, { mode: 'tab', tab: null })).toBe('ignore');
+  });
+
+  it('GP-17 条目字段兜底与 active 归一', () => {
+    expect(GP.itemOfTab({ id: 9, url: 'https://example.com/', active: 1 })).toEqual({
+      id: 9, title: 'https://example.com/', url: 'https://example.com/', active: false,
+    });
+    expect(GP.itemOfTab({ id: 1, title: 'T', active: true }).active).toBe(true);
   });
 });

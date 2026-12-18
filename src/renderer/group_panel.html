@@ -113,7 +113,8 @@
     color: var(--ink-2); font: inherit; font-size: 17px; line-height: 1; cursor: pointer; opacity: 0;
     transition: opacity .12s ease, background .12s ease, color .12s ease;
   }
-  .cell:hover .cell-close, .cell-close:focus-visible { opacity: 1; }
+  .cell:hover .cell-close, .cell-close:focus-visible,
+  .rail-card:hover .cell-close { opacity: 1; }
   .cell-close svg { display: block; width: 10px; height: 10px; flex: none; }
   .cell-close path {
     fill: none; stroke: currentColor; stroke-width: 1.6;
@@ -129,6 +130,48 @@
   .cell:hover .cap { color: var(--ink); }
   .cell.active .cap { color: var(--ink); font-weight: 500; }
   .empty { color: var(--ink-3); text-align: center; padding: 18px 0; }
+
+  /* ---- 竖向预览栏（侧栏点击标签组）/ 单页悬浮预览（悬停标签）---- */
+  #rail { display: flex; flex-direction: column; gap: 10px; }
+  .rail-card { min-width: 0; cursor: pointer; }
+  .rail-card .thumb {
+    width: 100%; aspect-ratio: 16 / 10; position: relative; overflow: hidden;
+    border-radius: 9px; background: var(--card); border: 1px solid var(--line);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .rail-card:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); }
+  .rail-card.active .thumb { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+  .rail-card .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .rail-card .thumb .ph {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--ink-3); font-size: 11px;
+  }
+  .rail-card .thumb .live {
+    position: absolute; top: 6px; left: 6px; font-size: 9px; color: var(--ink-2);
+    background: var(--solid-strong); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px;
+  }
+  .rail-card .meta { padding: 6px 2px 0; min-width: 0; }
+  .rail-card .cap {
+    height: auto; line-height: 18px; padding: 0; font-size: 12.5px; color: var(--ink-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .rail-card:hover .cap, .rail-card.active .cap { color: var(--ink); }
+  .rail-card.active .cap { font-weight: 500; }
+  .rail-card .url {
+    margin-top: 1px; font-size: 11px; color: var(--ink-3);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .rail-card.new .thumb {
+    display: flex; align-items: center; justify-content: center;
+    border-style: dashed; background: transparent; color: var(--ink-3);
+    font-size: 24px; font-weight: 300;
+  }
+  .rail-card.new:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); color: var(--ink); }
+  .rail-card.new .meta { text-align: center; }
+  .rail-card.new .cap { color: var(--ink-3); }
+  .rail-card.new:hover .cap { color: var(--ink); }
+  /* 单页悬浮预览：不需要标题栏，整块就是一张预览卡 */
+  body[data-mode="tab"] #head { display: none; }
 </style>
 </head>
 <body>
@@ -183,6 +226,26 @@ const thumbStore = new Map();
  * **高度**，量错了也不会让格子变形。
  */
 let measureSeq = 0;
+/**
+ * 滚动区**自然内容高度**（不是被 flex:1 撑到面板高的 clientHeight）。
+ * 面板高度由内容反推：如果拿 scrollHeight（至少等于 clientHeight），面板一旦从
+ * 上一形态继承了较大的估算高度就再也缩不回去（单页预览会拖着一整块空白）。
+ * 这里按所有子元素的真实底边量，滚过的距离加回去，得到与容器高度无关的内容高。
+ */
+function naturalContentHeight(body) {
+  const cs = getComputedStyle(body);
+  const padTop = parseFloat(cs.paddingTop) || 0;
+  const padBottom = parseFloat(cs.paddingBottom) || 0;
+  const br = body.getBoundingClientRect();
+  const st = body.scrollTop || 0;
+  let bottom = 0;
+  for (const ch of body.children) {
+    const r = ch.getBoundingClientRect();
+    if (r.bottom > bottom) bottom = r.bottom;
+  }
+  if (!body.children.length) return Math.ceil(padTop + padBottom);
+  return Math.ceil(Math.max(0, bottom - br.top + st) + padBottom);
+}
 function measure(seq) {
   if (!ipcRenderer) return;                 // 当普通网页打开（测试/预览）时没有 IPC
   const head = document.getElementById('head');
@@ -194,7 +257,7 @@ function measure(seq) {
   send('gp:measure', {
     seq: seq,
     head_h: head.offsetHeight + border,
-    content_h: head.offsetHeight + body.scrollHeight + border,
+    content_h: head.offsetHeight + naturalContentHeight(body) + border,
   });
 }
 
@@ -204,11 +267,16 @@ function scheduleMeasure(seq) {
 
 /** "可滚动"由渲染层自己判断：溢出了才说，免得让人以为少了几页。 */
 function syncHint() {
-  const base = (current && current.mode === 'grid')
+  const m = current && current.mode;
+  const base = m === 'grid'
     ? '点缩略图切换 · 点名称改名'
-    : '点页面切换 · 点名称改名';
+    : m === 'rail'
+      ? '点击预览切换 · 点名称改名'
+      : m === 'tab'
+        ? ''
+        : '点页面切换 · 点名称改名';
   const over = bodyEl.scrollHeight > bodyEl.clientHeight + 1;
-  hintEl.textContent = base + (over ? ' · 可滚动' : '');
+  hintEl.textContent = base ? base + (over ? ' · 可滚动' : '') : '';
 }
 
 // 窗口尺寸变了 → 列数/行高可能变了 → 重新量一次（主进程据此重定高度）。
@@ -224,6 +292,7 @@ window.addEventListener('resize', function () {
 window.__render = function (p) {
   if (!p) return;
   current = p;
+  document.body.dataset.mode = p.mode || 'list';
   dotEl.style.background = p.color || '#8f8f96';
   titleEl.textContent = p.label || '';
   titleEl.title = p.label ? '点击修改组名：' + p.label : '';
@@ -279,6 +348,46 @@ window.__render = function (p) {
       grid.appendChild(cell);
     }
     bodyEl.appendChild(grid);
+  } else if (p.mode === 'rail' || p.mode === 'tab') {
+    const rail = document.createElement('div');
+    rail.id = 'rail';
+    for (const it of items) {
+      const card = document.createElement('div');
+      card.className = 'rail-card' + (it.active ? ' active' : '');
+      card.dataset.id = it.id;
+      card.dataset.act = 'switch';
+      card.title = it.title + (it.url ? '\n' + it.url : '');
+      const saved = thumbStore.get(String(it.id));
+      const url = it.thumb || (saved ? saved.url : null);
+      const done = it.thumb_done || !!saved;
+      const ph = url ? '' : (done ? '暂无预览' : '加载中…');
+      let host = '';
+      if (p.mode === 'tab' && it.url) {
+        try { host = new URL(it.url).hostname.replace(/^www\./i, ''); } catch (_) { host = ''; }
+      }
+      card.innerHTML =
+        '<div class="thumb">' +
+        (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
+        (it.active ? '<span class="live">当前</span>' : '') +
+        (p.mode === 'rail' && p.group
+          ? '<button class="cell-close" type="button" data-close="' + it.id + '" title="关闭这一页" aria-label="关闭这一页">' +
+            '<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg></button>'
+          : '') +
+        '</div>' +
+        '<div class="meta"><div class="cap">' + esc(it.title) + '</div>' +
+        (host ? '<div class="url">' + esc(host) + '</div>' : '') +
+        '</div>';
+      rail.appendChild(card);
+    }
+    if (p.can_add && p.group && p.mode === 'rail') {
+      const card = document.createElement('div');
+      card.className = 'rail-card new';
+      card.dataset.act = 'new';
+      card.title = '在这一组、这份身份里新建一页';
+      card.innerHTML = '<div class="thumb">＋</div><div class="meta"><div class="cap">新建一页</div></div>';
+      rail.appendChild(card);
+    }
+    bodyEl.appendChild(rail);
   } else {
     for (const it of items) {
       const row = document.createElement('div');
@@ -309,7 +418,7 @@ window.__render = function (p) {
 /** 缩略图是后到的（每张 10–1200ms 不等）。按 tab id 补进去，整份重画没必要。 */
 window.__thumb = function (id, dataUrl) {
   thumbStore.set(String(id), { url: dataUrl || null });
-  const cell = bodyEl.querySelector('.cell[data-id="' + id + '"]');
+  const cell = bodyEl.querySelector('.cell[data-id="' + id + '"], .rail-card[data-id="' + id + '"]');
   if (!cell) return;
   const box = cell.querySelector('.thumb');
   if (!box) return;

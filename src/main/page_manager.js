@@ -252,6 +252,8 @@ class PageManager {
     // 无痕组的分组序号（人每点一次「+无痕」加一）。它只用于标签栏上的编号，
     // 与 agent 的 _groupSeq 分开：两者混用会让 agent 的编号突然跳几十号。
     this._privateSeq = 0;
+    // 人手动新建的标签组序号（'user:N'）。同样与 agent / 无痕编号分开。
+    this._userGroupSeq = 0;
     // WeakSet：关掉的无痕槽位 Session 不能因为这张去重表被强引用住
     this._hookedSessions = new WeakSet();
     this._clientHintAdded = 0;
@@ -1080,6 +1082,38 @@ class PageManager {
       this._sessionGroup.set(sid, gid);
     }
     return g;
+  }
+
+  /**
+   * 人手动新建的标签组（侧栏「新建标签组」）：建组并开一页，组里没页就不该存在。
+   *
+   * id 用 `user:N`：不是 agent（不参与 agent 上限/收养），不是 private（走公共身份），
+   * 也与 human 默认组区分开 —— 可以被整组关闭，组空了自动消失。
+   */
+  createUserGroup(url = null) {
+    const seq = (this._userGroupSeq += 1);
+    const id = 'user:' + seq;
+    const g = {
+      id,
+      kind: 'user',
+      scope: '',
+      profile: null,
+      seq,
+      label: '标签组 ' + seq,
+      color: tabGroup.colorFor(seq - 1),
+      limit: null,
+      capped: false,
+      sessions: new Set(),
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+    };
+    this._groups.set(id, g);
+    try {
+      return this.newTab(url, { group: id });
+    } catch (e) {
+      this._groups.delete(id);
+      throw e;
+    }
   }
 
   /**

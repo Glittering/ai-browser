@@ -32,7 +32,7 @@ import addressInput from '../shared/address_input.cjs';
 const { normalizeUrlInput } = addressInput;
 // 卡片布局的唯一公式（顶栏 / 固定侧栏 / 页面卡片的矩形都在这里算）。
 import panelLayout from '../shared/panel_layout.cjs';
-const { computePanels, SIDEBAR_LEAVE_X } = panelLayout;
+const { computePanels, SIDEBAR_LEAVE_X, PANEL_GAP } = panelLayout;
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
 // .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
@@ -596,7 +596,20 @@ function uiPollTick() {
     }
   } else {
     sidebarEdgeDwell = 0;
-    if (x > SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80) {
+    // 悬浮侧栏里点开标签组预览后，光标会右移到侧栏外的预览栏里：预览栏开着时
+    // 它在面板矩形内同样算"还在侧栏上"，否则刚点开就因离开 292px 线被收掉。
+    let keepForRail = false;
+    if (sidebarPeek && groupPanel) {
+      try {
+        const st = groupPanel.state();
+        const pb = st && st.mode === 'rail' ? st.bounds : null;
+        if (pb && pb.width > 0 && pb.height > 0 &&
+            x >= pb.x && x < pb.x + pb.width && y >= pb.y && y < pb.y + pb.height) {
+          keepForRail = true;
+        }
+      } catch (_) { /* 面板正在销毁 */ }
+    }
+    if (!keepForRail && (x > SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80)) {
       try { setSidebarState({ peek: false }); } catch (_) {}
     }
   }
@@ -805,6 +818,7 @@ function ensureSidebarView() {
   view.webContents.on('did-finish-load', () => {
     if (!isAlive(view)) return;
     try { view.webContents.send('sidebar:state', sidebarViewState()); } catch {}
+    try { view.webContents.send('sidebar:panel-state', panelStateSnapshot()); } catch {}
     // 边沿唤出的悬浮侧栏直接落在「标签页」分段：新视图加载完时补发一次选段指令
     try { if (sidebarPeek) view.webContents.send('sidebar:open-tabs'); } catch {}
     try { view.webContents.send('sidebar:refresh'); } catch {}
@@ -1924,6 +1938,18 @@ function createWindow() {
       startUrl: START_URL,
       notify: (msg) => notifyTabBar('无法新建标签页：', msg),
     }, opts);
+    try { if (groupPanel) groupPanel.hide(); } catch (_) {}
+    refreshTabBar();
+  });
+  // 侧栏「新建标签组」：建一个 user 组并开一页。与「新建标签」并列的人侧入口。
+  ipcMain.on('group:new', () => {
+    if (!pageManager) return;
+    try {
+      pageManager.createUserGroup(START_URL);
+      try { if (groupPanel) groupPanel.hide(); } catch (_) {}
+    } catch (e) {
+      notifyTabBar('无法新建标签组：', String((e && e.message) || e));
+    }
     refreshTabBar();
   });
   ipcMain.on('tab:close', (_e, tabId) => {
@@ -1983,9 +2009,44 @@ function createWindow() {
   // 标签栏只说"哪一组、什么形态、贴在哪"，开不开由 groupPanel 自己按
   // resolveAction 判（悬停同组不重置形态、点击同一形态是收起）。判据在
   // shared/group_panel.cjs 里，单测钉住 —— 别在这里再写一份。
-  ipcMain.on('group:panel', (_e, req) => {
+  ipcMain.on('group:panel', (event, req) => {
     if (!groupPanel) return;
-    groupPanel.show(req || {});
+    const r = req || {};
+    // 侧栏点击标签组：面板贴在侧栏卡片右侧、顶边与侧栏卡片对齐。
+    // 坐标由主进程按 sidebarView 的真实矩形换算，渲染层不需要知道侧栏在窗口哪。
+    if (isAlive(sidebarView) && event.sender === sidebarView.webContents) {
+      let sb;
+      try { sb = sidebarView.getBounds(); } catch { return; }
+      groupPanel.show({
+        ...r,
+        anchorLeft: sb.x + sb.width + PANEL_GAP,
+        anchorTop: sb.y,
+      });
+      return;
+    }
+    groupPanel.show(r);
+  });
+  // 侧栏标签悬停预览（单页）：挂在悬停行旁边；tab 为空表示收起。
+  ipcMain.on('sidebar:tab-preview', (event, req) => {
+    if (!groupPanel || !isAlive(sidebarView)) return;
+    if (event && event.sender && event.sender !== sidebarView.webContents) return;
+    const r = req || {};
+    if (r.tab === null || r.tab === undefined) {
+      try {
+        const st = groupPanel.state();
+        if (st && st.mode === 'tab') groupPanel.hide();
+      } catch (_) {}
+      return;
+    }
+    let sb;
+    try { sb = sidebarView.getBounds(); } catch { return; }
+    const rowTop = Math.max(0, Number(r.anchorTop) || 0);
+    groupPanel.show({
+      mode: 'tab',
+      tab: Number(r.tab),
+      anchorLeft: sb.x + sb.width + PANEL_GAP,
+      anchorTop: Math.max(0, sb.y + rowTop - 6),
+    });
   });
   // 组名属于主进程元数据：标签栏、悬停列表和缩略图宫格都从这里读取同一个值。
   ipcMain.handle('gp:rename-group', (_e, req) => {
@@ -2817,14 +2878,29 @@ function refreshTabBar() {
  * 把浮层的真实状态推给标签栏（哪个组的 pill 该亮）。
  * 面板关掉时也要推 —— 否则会出现"面板没了、pill 还亮着"。
  */
+/** 推给渲染层的面板状态瘦身：只留开关/形态/预览页（几何/统计只给调试口）。 */
+function panelStateSnapshot() {
+  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list', tab: null };
+  return {
+    open: s.open || null,
+    mode: s.mode || 'list',
+    tab: s.tab === undefined ? null : s.tab,
+  };
+}
+
 function pushPanelState() {
-  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
-  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list' };
-  try {
-    tabBarView.webContents.executeJavaScript(
-      'window.__panelState && window.__panelState(' + JSON.stringify(s) + ')'
-    ).catch(() => {});
-  } catch (_) { /* 视图正在销毁 */ }
+  const slim = panelStateSnapshot();
+  if (isAlive(tabBarView) && frameAlive(tabBarView)) {
+    try {
+      tabBarView.webContents.executeJavaScript(
+        'window.__panelState && window.__panelState(' + JSON.stringify(slim) + ')'
+      ).catch(() => {});
+    } catch (_) { /* 视图正在销毁 */ }
+  }
+  // 侧栏同样要知道哪个组正开着预览栏（高亮）以及是否该压住单页悬浮预览。
+  if (isAlive(sidebarView) && frameAlive(sidebarView)) {
+    try { sidebarView.webContents.send('sidebar:panel-state', slim); } catch (_) {}
+  }
 }
 
 // === 地址栏 / 前进 / 后退 / 刷新 / 停止 ===

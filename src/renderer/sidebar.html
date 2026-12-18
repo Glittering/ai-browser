@@ -21,7 +21,7 @@
     position: absolute; inset: 0;
     width: 100%; height: 100%;
     padding: 14px 10px 14px;
-    display: flex; flex-direction: column; gap: 14px;
+    display: flex; flex-direction: column; gap: 10px;
     background: color-mix(in srgb, var(--tint) 5%, var(--solid-strong));
     border: 1px solid var(--line);
     border-radius: var(--radius);
@@ -48,7 +48,7 @@
   .side-close:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
   .side-close svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
   .side-seg {
-    flex: none; display: flex; gap: 2px; padding: 0 4px 10px;
+    flex: none; display: flex; gap: 2px; padding: 0 4px 8px;
     border-bottom: 1px solid var(--line);
   }
   .side-seg button {
@@ -60,6 +60,27 @@
   .side-seg button.is-on {
     color: var(--ink); font-weight: 600;
     background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+  /* 标签页分段的两个动作：新建标签 / 新建标签组 */
+  .side-actions { flex: none; display: flex; gap: 6px; padding: 0 2px; }
+  .side-actions[hidden] { display: none; }
+  .side-action {
+    flex: 1 1 0; min-width: 0; height: 30px; padding: 0 6px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: color-mix(in srgb, var(--ink) 2%, transparent);
+    color: var(--ink-2); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer;
+    transition: background .15s ease, color .15s ease, border-color .15s ease;
+  }
+  .side-action:hover {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    border-color: color-mix(in srgb, var(--ink) 18%, var(--line));
+    color: var(--ink);
+  }
+  .side-action:active { background: color-mix(in srgb, var(--ink) 9%, transparent); }
+  .side-action svg {
+    width: 13px; height: 13px; flex: none; display: block;
+    fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
   }
   .side-list {
     list-style: none; margin: 0; padding: 0; min-height: 0;
@@ -88,30 +109,52 @@
     display: flex; flex-direction: column; gap: 2px;
     margin: 6px 0 2px; padding: 4px; border-radius: 12px;
     background: color-mix(in srgb, var(--ink) 4%, transparent);
+    transition: background .18s ease;
   }
+  .side-gbox.is-previewing { background: color-mix(in srgb, var(--tint) 9%, transparent); }
   .side-ghead {
-    display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 6px;
-    font-size: 11.5px; letter-spacing: .04em; color: var(--ink-2);
+    display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 4px 0 2px;
+    border-radius: 8px; color: var(--ink-2); cursor: pointer;
+    transition: background .15s ease, color .15s ease;
   }
+  .side-ghead:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+  .side-gbox.is-previewing .side-ghead { color: var(--ink); }
+  .side-collapse {
+    flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; color: var(--ink-3); cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .side-collapse:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+  .side-collapse svg {
+    width: 10px; height: 10px; display: block; fill: none; stroke: currentColor;
+    stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+    transition: transform .18s ease;
+  }
+  .side-gbox.is-collapsed .side-collapse svg { transform: rotate(-90deg); }
   .side-ghead .g-mark {
-    flex: 0 0 auto; width: 14px; height: 14px; border-radius: 4px; background: transparent;
+    flex: 0 0 auto; width: 16px; height: 16px; border-radius: 4px; background: transparent;
     border: 1px solid color-mix(in srgb, var(--g, #FF7A45) 55%, var(--line));
     display: inline-flex; align-items: center; justify-content: center;
-    font-family: var(--font-mono); font-weight: 600; line-height: 1; font-size: 8px;
+    font-family: var(--font-mono); font-weight: 600; line-height: 1; font-size: 8.5px;
     color: color-mix(in srgb, var(--g, #FF7A45) 72%, var(--ink));
   }
   html[data-platform="win"] .side-ghead .g-mark { border-radius: 3px; }
   .side-ghead .g-label {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 11.5px; color: var(--ink-2); max-width: none;
+    font-size: 12px; font-weight: 600; letter-spacing: .01em; color: var(--ink-2); max-width: none;
   }
+  .side-gbox.is-previewing .g-label { color: var(--ink); }
   .side-ghead .side-count { flex: none; font-size: 11px; color: var(--ink-3); letter-spacing: 0; }
+  /* 收起时组内标签隐藏（头部仍可展开 / 点开右侧预览） */
+  .side-gbox.is-collapsed > .side-item { display: none; }
   .side-item {
-    display: flex; align-items: center; gap: 10px;
-    height: 34px; padding: 0 8px; border-radius: 10px;
+    display: flex; align-items: center; gap: 9px;
+    height: 34px; padding: 0 6px 0 8px; border-radius: 10px;
     color: var(--ink-2); font-size: 13px; white-space: nowrap;
     cursor: pointer; transition: background .18s ease, color .18s ease;
   }
+  .side-gbox .side-item { margin-left: 8px; height: 32px; }
   .side-item:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
   .side-item.is-active {
     background: color-mix(in srgb, var(--tint) 13%, transparent);
@@ -130,13 +173,14 @@
   html[data-platform="win"] .fav { border-radius: 3px; }
   .side-item .tab-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .side-x {
-    flex: 0 0 auto; width: 22px; height: 22px; padding: 0; margin-right: -4px;
+    flex: 0 0 auto; width: 22px; height: 22px; padding: 0;
     display: inline-flex; align-items: center; justify-content: center;
     border: 0; border-radius: 6px; background: transparent; color: var(--ink-3);
     cursor: pointer; opacity: 0;
     transition: opacity .12s ease, background .12s ease, color .12s ease;
   }
-  .side-item:hover .side-x, .side-item:focus-within .side-x { opacity: 1; }
+  .side-item:hover .side-x, .side-item:focus-within .side-x,
+  .side-ghead:hover .side-x, .side-ghead:focus-within .side-x { opacity: 1; }
   .side-x:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); color: var(--ink); }
   .side-x svg { width: 8px; height: 8px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
   .side-empty { padding: 4px 10px 6px; font-size: 12px; line-height: 1.6; color: var(--ink-3); white-space: normal; }
@@ -153,6 +197,14 @@
   <div class="side-seg" id="sideSeg" role="tablist" aria-label="侧栏内容">
     <button type="button" data-side="bookmarks" class="is-on" role="tab" aria-selected="true">书签</button>
     <button type="button" data-side="tabs" role="tab" aria-selected="false">标签页</button>
+  </div>
+  <div class="side-actions" id="sideActions" hidden>
+    <button type="button" class="side-action" id="sideNewTab" title="新建标签页" aria-label="新建标签页">
+      <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg><span>新建标签</span>
+    </button>
+    <button type="button" class="side-action" id="sideNewGroup" title="新建标签组" aria-label="新建标签组">
+      <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2 4.3c0-.7.56-1.3 1.25-1.3h2.1l1.2 1.4h4.2c.69 0 1.25.6 1.25 1.3v4.1c0 .72-.56 1.3-1.25 1.3h-7.5c-.69 0-1.25-.58-1.25-1.3V4.3Z"/><path d="M7 6.1v3M5.5 7.6h3"/></svg><span>新建标签组</span>
+    </button>
   </div>
   <ul class="side-list" id="sideBookmarks"></ul>
   <div class="side-list" id="sideTabs" hidden></div>
@@ -172,6 +224,7 @@ function invoke(ch, payload) {
 
 const sideEl = document.getElementById('sidebar');
 const segEl = document.getElementById('sideSeg');
+const actionsEl = document.getElementById('sideActions');
 const tabsEl = document.getElementById('sideTabs');
 const bookmarksEl = document.getElementById('sideBookmarks');
 
@@ -185,12 +238,53 @@ function setSideTab(t) {
   });
   bookmarksEl.hidden = sideTab !== 'bookmarks';
   tabsEl.hidden = sideTab !== 'tabs';
+  actionsEl.hidden = sideTab !== 'tabs';
 }
 segEl.addEventListener('click', (e) => {
   const b = e.target.closest ? e.target.closest('button[data-side]') : null;
   if (b) setSideTab(b.dataset.side);
 });
 setSideTab('bookmarks');
+
+// ---- 标签组收起/展开：侧栏自己的展示偏好，只影响侧栏内联显示 ----
+const COLLAPSE_KEY = 'bf:sidebar:collapsed';
+function loadCollapsed() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '[]');
+    return new Set(Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : []);
+  } catch (_) { return new Set(); }
+}
+const collapsedGroups = loadCollapsed();
+function saveCollapsed() {
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsedGroups])); } catch (_) {}
+}
+
+// ---- 右侧预览浮层（主进程管）：面板状态只读一份，侧栏按它高亮/避让 ----
+let panelState = { open: null, mode: 'list', tab: null };
+function applyPanelHighlight() {
+  if (!tabsEl) return;
+  tabsEl.querySelectorAll('.side-gbox').forEach((box) => {
+    box.classList.toggle('is-previewing',
+      panelState.mode === 'rail' && !!panelState.open && box.dataset.group === panelState.open);
+  });
+}
+
+// 单页悬停预览：离开当前标签行立即收起；同一行里挪动不重复请求。
+const HOVER_PREVIEW_MS = 150;
+let previewTimer = null;
+let pendingPreviewId = null;
+let shownPreviewId = null;
+function clearPreviewTimer() {
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
+  pendingPreviewId = null;
+}
+function hideTabPreview() {
+  clearPreviewTimer();
+  if (shownPreviewId !== null) {
+    shownPreviewId = null;
+    send('sidebar:tab-preview', { tab: null });
+  }
+}
 
 const FAV_PALETTES = [
   ['#FF9A62', '#FF5E3A'], ['#6AA6FF', '#1F6FEB'], ['#4CD08F', '#0F8A57'],
@@ -236,12 +330,72 @@ function createFavEl(item) {
   return el;
 }
 
+const CLOSE_SVG = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 2.2 7.8 7.8 M7.8 2.2 2.2 7.8"/></svg>';
+
+function makeTabEl(t, inGroup) {
+  const li = document.createElement('div');
+  li.className = 'side-item' + (inGroup ? ' in-group' : '') + (t.active ? ' is-active' : '');
+  li.dataset.id = String(t.id);
+  // 不设 title：悬停已有右侧预览卡，原生 tooltip 会盖在行上变成第二份提示。
+  li.appendChild(createFavEl(t));
+  const title = document.createElement('span');
+  title.className = 'tab-title';
+  title.textContent = t.title || t.url || '新标签页';
+  li.appendChild(title);
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.className = 'side-x';
+  x.dataset.id = String(t.id);
+  x.title = '关闭标签页';
+  x.setAttribute('aria-label', '关闭标签页');
+  x.innerHTML = CLOSE_SVG;
+  li.appendChild(x);
+  return li;
+}
+
+function makeGroupHead(gid, meta, members, label) {
+  const head = document.createElement('div');
+  head.className = 'side-ghead';
+  const collapsed = collapsedGroups.has(gid);
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'side-collapse';
+  toggle.title = collapsed ? '展开标签组' : '收起标签组';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  toggle.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.4 3.9 5 6.5l2.6-2.6"/></svg>';
+  const mark = document.createElement('span');
+  mark.className = 'g-mark';
+  mark.textContent = String(members.length);
+  const name = document.createElement('span');
+  name.className = 'g-label';
+  name.textContent = label;
+  const count = document.createElement('span');
+  count.className = 'side-count';
+  count.textContent = members.length + ' 页';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'side-x';
+  close.dataset.group = gid;
+  close.title = '关闭标签组';
+  close.setAttribute('aria-label', '关闭标签组');
+  close.innerHTML = CLOSE_SVG;
+  head.appendChild(toggle);
+  head.appendChild(mark);
+  head.appendChild(name);
+  head.appendChild(count);
+  head.appendChild(close);
+  return head;
+}
+
 let loadSeq = 0;
+let lastTabsScroll = 0;
 async function loadTabs() {
   const seq = ++loadSeq;
   let tabs = [];
   try { tabs = await invoke('tab:list'); } catch (_) { tabs = []; }
   if (seq !== loadSeq || !Array.isArray(tabs)) return;
+  const prevScroll = tabsEl.scrollTop || lastTabsScroll;
   tabsEl.textContent = '';
   if (!tabs.length) {
     const empty = document.createElement('div');
@@ -250,52 +404,34 @@ async function loadTabs() {
     tabsEl.appendChild(empty);
     return;
   }
-  const appendTab = (parent, t) => {
-    const li = document.createElement('div');
-    li.className = 'side-item' + (t.active ? ' is-active' : '');
-    li.dataset.id = String(t.id);
-    li.title = t.title || t.url || '';
-    li.appendChild(createFavEl(t));
-    const title = document.createElement('span');
-    title.className = 'tab-title';
-    title.textContent = (t.title || t.url || '新标签页').slice(0, 28);
-    li.appendChild(title);
-    parent.appendChild(li);
-  };
-  const seenGroups = new Set();
+  const liveGroups = new Set();
+  const appendHuman = (t) => tabsEl.appendChild(makeTabEl(t, false));
   for (const t of tabs) {
     const gid = t.group || 'human';
     if (gid === 'human') {
-      appendTab(tabsEl, t);
+      appendHuman(t);
       continue;
     }
-    if (seenGroups.has(gid)) continue;
-    seenGroups.add(gid);
+    if (liveGroups.has(gid)) continue;
+    liveGroups.add(gid);
     const members = tabs.filter((x) => (x.group || 'human') === gid);
     const box = document.createElement('div');
-    box.className = 'side-gbox';
+    box.className = 'side-gbox' + (collapsedGroups.has(gid) ? ' is-collapsed' : '') +
+      (panelState.mode === 'rail' && panelState.open === gid ? ' is-previewing' : '');
+    box.dataset.group = gid;
     box.style.setProperty('--g', t.group_color || '#7c6cf0');
-    const head = document.createElement('div');
-    head.className = 'side-ghead';
-    const mark = document.createElement('span');
-    mark.className = 'g-mark';
-    const num = document.createElement('span');
-    num.className = 'g-num';
-    num.textContent = String(members.length);
-    mark.appendChild(num);
-    const label = document.createElement('span');
-    label.className = 'g-label';
-    label.textContent = t.group_label || gid;
-    const count = document.createElement('span');
-    count.className = 'side-count';
-    count.textContent = members.length + ' 页';
-    head.appendChild(mark);
-    head.appendChild(label);
-    head.appendChild(count);
-    box.appendChild(head);
-    for (const m of members) appendTab(box, m);
+    box.appendChild(makeGroupHead(gid, null, members, t.group_label || gid));
+    for (const m of members) box.appendChild(makeTabEl(m, true));
     tabsEl.appendChild(box);
   }
+  // 已经消失的组不必再记折叠状态
+  let pruned = false;
+  for (const id of [...collapsedGroups]) {
+    if (!liveGroups.has(id)) { collapsedGroups.delete(id); pruned = true; }
+  }
+  if (pruned) saveCollapsed();
+  lastTabsScroll = prevScroll;
+  tabsEl.scrollTop = prevScroll;
 }
 
 let bookmarksState = { bookmarks: [], activeUrl: '', bookmarked: false };
@@ -321,11 +457,12 @@ function renderBookmarks() {
     title.textContent = String(b.title || b.url).slice(0, 40);
     li.appendChild(title);
     const x = document.createElement('button');
+    x.type = 'button';
     x.className = 'side-x';
     x.dataset.url = b.url;
     x.title = '移除收藏';
     x.setAttribute('aria-label', '移除收藏');
-    x.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 2.2 7.8 7.8 M7.8 2.2 2.2 7.8"/></svg>';
+    x.innerHTML = CLOSE_SVG;
     li.appendChild(x);
     bookmarksEl.appendChild(li);
   }
@@ -341,12 +478,101 @@ async function loadBookmarks() {
 }
 
 document.getElementById('sideClose').addEventListener('click', () => send('sidebar:close'));
-tabsEl.addEventListener('click', (e) => {
-  const item = e.target.closest ? e.target.closest('.side-item') : null;
-  if (!item || !item.dataset.id) return;
-  send('tab:activate', parseInt(item.dataset.id, 10));
-  setTimeout(loadTabs, 140);
+document.getElementById('sideNewTab').addEventListener('click', () => {
+  hideTabPreview();
+  send('tab:new');
 });
+document.getElementById('sideNewGroup').addEventListener('click', () => {
+  hideTabPreview();
+  send('group:new');
+});
+
+tabsEl.addEventListener('click', (e) => {
+  const target = e.target;
+  const closest = (sel) => (target && target.closest ? target.closest(sel) : null);
+  const xBtn = closest('.side-x');
+  if (xBtn) {
+    e.stopPropagation();
+    hideTabPreview();
+    if (xBtn.dataset.group) send('group:close', xBtn.dataset.group);
+    else if (xBtn.dataset.id) send('tab:close', parseInt(xBtn.dataset.id, 10));
+    return;
+  }
+  const collapseBtn = closest('.side-collapse');
+  if (collapseBtn) {
+    e.stopPropagation();
+    hideTabPreview();
+    const box = closest('.side-gbox');
+    const gid = box && box.dataset.group;
+    if (!gid) return;
+    const collapsed = !box.classList.contains('is-collapsed');
+    box.classList.toggle('is-collapsed', collapsed);
+    if (collapsed) collapsedGroups.add(gid); else collapsedGroups.delete(gid);
+    saveCollapsed();
+    collapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    collapseBtn.title = collapsed ? '展开标签组' : '收起标签组';
+    return;
+  }
+  const ghead = closest('.side-ghead');
+  if (ghead) {
+    const box = closest('.side-gbox');
+    const gid = box && box.dataset.group;
+    if (!gid) return;
+    hideTabPreview();
+    // 点击组头：右侧出竖向预览栏；再点一次由主进程判成收起（resolveAction）
+    send('group:panel', { group: gid, mode: 'rail' });
+    return;
+  }
+  const item = closest('.side-item');
+  if (item && item.dataset.id) {
+    hideTabPreview();
+    lastTabsScroll = tabsEl.scrollTop;
+    send('tab:activate', parseInt(item.dataset.id, 10));
+    setTimeout(loadTabs, 140);
+  }
+});
+
+tabsEl.addEventListener('mouseover', (e) => {
+  const target = e.target;
+  if (!target || !target.closest) return;
+  if (target.closest('.side-x') || target.closest('.side-collapse')) {
+    hideTabPreview();
+    return;
+  }
+  const item = target.closest('.side-item');
+  if (!item || !item.dataset.id) return;
+  const id = parseInt(item.dataset.id, 10);
+  if (!Number.isInteger(id)) return;
+  if (pendingPreviewId === id || shownPreviewId === id) return;
+  if (panelState.mode === 'rail') { clearPreviewTimer(); return; }
+  if (shownPreviewId !== null) {
+    shownPreviewId = null;
+    send('sidebar:tab-preview', { tab: null });
+  }
+  clearPreviewTimer();
+  pendingPreviewId = id;
+  const r = item.getBoundingClientRect();
+  const top = Math.round(r.top);
+  previewTimer = setTimeout(() => {
+    previewTimer = null;
+    if (pendingPreviewId !== id) return;
+    pendingPreviewId = null;
+    if (panelState.mode === 'rail') return;
+    shownPreviewId = id;
+    send('sidebar:tab-preview', { tab: id, anchorTop: top });
+  }, HOVER_PREVIEW_MS);
+});
+
+tabsEl.addEventListener('mouseout', (e) => {
+  const item = e.target && e.target.closest ? e.target.closest('.side-item') : null;
+  if (!item) return;
+  const to = e.relatedTarget;
+  if (to && item.contains && item.contains(to)) return;
+  hideTabPreview();
+});
+tabsEl.addEventListener('mouseleave', hideTabPreview);
+tabsEl.addEventListener('scroll', hideTabPreview, { passive: true });
+
 bookmarksEl.addEventListener('click', (e) => {
   const x = e.target.closest ? e.target.closest('.side-x') : null;
   if (x) {
@@ -365,10 +591,20 @@ if (ipcRenderer) {
     const open = !!(st && st.open);
     sideEl.classList.toggle('is-open', open);
     if (open) { loadTabs(); loadBookmarks(); }
+    else hideTabPreview();
   });
   ipcRenderer.on('sidebar:refresh', () => loadTabs());
   // 全屏时鼠标贴屏幕左缘唤出的侧栏直接落在「标签页」分段（切页用）
   ipcRenderer.on('sidebar:open-tabs', () => setSideTab('tabs'));
+  ipcRenderer.on('sidebar:panel-state', (_e, s) => {
+    panelState = {
+      open: s && s.open ? s.open : null,
+      mode: s && s.mode ? s.mode : 'list',
+      tab: s && s.tab != null ? s.tab : null,
+    };
+    if (panelState.mode === 'rail') hideTabPreview();
+    applyPanelHighlight();
+  });
   ipcRenderer.on('bookmarks:state', (_e, st) => {
     if (st && typeof st === 'object') {
       bookmarksState = st;

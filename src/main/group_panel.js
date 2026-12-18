@@ -44,7 +44,9 @@ export function createGroupPanel(deps) {
   let visible = false;
   let group = null;
   let mode = 'list';
+  let tabId = null;        // mode='tab' 时正在预览的那一页
   let anchorLeft = 0;
+  let anchorTop = null;    // null → 用默认 TOP（标签栏浮层）；侧栏预览传侧栏顶 / 悬停行位置
   let sig = '';
   let hideTimer = null;
   let thumbToken = 0;
@@ -69,13 +71,20 @@ export function createGroupPanel(deps) {
   let thumbKey = '';
 
   /**
-   * 这一组能不能再加一页（只有无痕组有「+」）。判据是 pageManager 的 kind ——
-   * 不从 group id 的前缀反推（那会造出第二个真相源）。
+   * 这一组能不能再加一页（无痕组 / 人自己新建的标签组有「+」）。判据是 pageManager 的
+   * kind —— 不从 group id 的前缀反推（那会造出第二个真相源）。
    */
   function canAddIn(groupId) {
     const pm = getPageManager();
     if (!pm || typeof pm.groupMeta !== 'function') return false;
-    try { return (pm.groupMeta(groupId) || {}).kind === 'private'; } catch (_) { return false; }
+    try {
+      const kind = (pm.groupMeta(groupId) || {}).kind;
+      return kind === 'private' || kind === 'user';
+    } catch (_) { return false; }
+  }
+
+  function wantsThumbs(m) {
+    return m === 'grid' || m === 'rail' || m === 'tab';
   }
 
   function windowUsable() {
@@ -139,16 +148,19 @@ export function createGroupPanel(deps) {
   function payload(items) {
     const pm = getPageManager();
     const tabs = (pm && pm.listTabs()) || [];
-    const meta = groupPanel.groupMeta(tabs, group);
-    // 能不能在这一组里再加一页：只给无痕组开。agent 的组归它自己管（人的页跑进去
-    // 会打乱它的页数与清理），人的组本来就能随便开。
+    const single = mode === 'rail' || mode === 'tab';
+    const meta = mode === 'tab'
+      ? { label: (items[0] && items[0].title) || '', color: null, limit: null }
+      : groupPanel.groupMeta(tabs, group);
+    // 能不能在这一组里再加一页：无痕组 / 人新建的标签组有「+」。agent 的组归它自己管
+    // （人的页跑进去会打乱它的页数与清理）。
     return {
       // 布局参数一个都不下发：列数、格子尺寸、行高全由 CSS 决定；"可滚动"
       // 提示由渲染层按自己的溢出情况写。这里只给数据（哪几页、什么标题、哪张图）。
       seq: ++pushSeq,
       mode,
       group,
-      can_add: canAddIn(group),
+      can_add: mode !== 'tab' && canAddIn(group),
       label: meta.label,
       color: meta.color,
       limit: meta.limit,
@@ -170,8 +182,11 @@ export function createGroupPanel(deps) {
 
   function signatureOf(items) {
     const pm = getPageManager();
-    const label = pm && typeof pm.groupMeta === 'function' ? (pm.groupMeta(group) || {}).label || '' : '';
-    return group + '|' + mode + '|' + label + '|' + items.map((i) => i.id + ':' + (i.active ? 1 : 0) + ':' + i.title).join(',');
+    const label = mode === 'tab'
+      ? (items[0] && items[0].title) || ''
+      : (pm && typeof pm.groupMeta === 'function' ? (pm.groupMeta(group) || {}).label || '' : '');
+    return group + '|' + mode + '|' + (mode === 'tab' ? tabId : '') + '|' + label + '|' +
+      items.map((i) => i.id + ':' + (i.active ? 1 : 0) + ':' + i.title).join(',');
   }
 
   function execRender(data) {
@@ -288,7 +303,7 @@ export function createGroupPanel(deps) {
     const content = contentBoundsOf(win);
     const fit = groupPanel.fitHeight({
       content_h: m.content_h,
-      max_h: content.height - groupPanel.TOP - groupPanel.EDGE,
+      max_h: content.height - (Number(bounds.y) || 0) - groupPanel.EDGE,
     });
     lastMeasure = m;
     lastFit = fit;
@@ -302,35 +317,52 @@ export function createGroupPanel(deps) {
   /** 打开（或按 resolveAction 的结论收起/忽略）。返回最终是否可见。 */
   function show(req) {
     const r = req || {};
+    const reqMode = groupPanel.normalizeMode(r.mode);
     const action = groupPanel.resolveAction(
-      { visible, group, mode },
-      { group: r.group, mode: r.mode }
+      { visible, group, mode, tab: tabId },
+      { group: r.group, mode: reqMode, tab: r.tab }
     );
     if (action === 'ignore') return visible;
     if (action === 'hide') { hide(); return false; }
+    const prevKey = visible ? mode + '|' + (mode === 'tab' ? tabId : group) : '';
 
     const win = windowUsable();
     const pm = getPageManager();
     if (!win || !pm) return false;
 
     const tabs = pm.listTabs();
-    const items = groupPanel.itemsForGroup(tabs, r.group);
-    if (!items.length) { hide(); return false; }
+    let items;
+    if (reqMode === 'tab') {
+      const tid = Number(r.tab);
+      const target = tabs.find((t) => t.id === tid);
+      if (!target) { hide(); return false; }
+      items = [groupPanel.itemOfTab(target)];
+    } else {
+      items = groupPanel.itemsForGroup(tabs, r.group);
+      if (!items.length) { hide(); return false; }
+    }
 
-    group = r.group;
-    mode = r.mode === 'grid' ? 'grid' : 'list';
+    group = reqMode === 'tab' ? null : r.group;
+    tabId = reqMode === 'tab' ? Number(r.tab) : null;
+    mode = reqMode;
     if (typeof r.anchorLeft === 'number') anchorLeft = r.anchorLeft;
+    anchorTop = Number.isFinite(Number(r.anchorTop)) ? Number(r.anchorTop) : null;
 
     const v = ensureView();
     if (!v) return false;
 
     const bounds = contentBoundsOf(win);
+    const nextKey = mode + '|' + (mode === 'tab' ? tabId : group);
+    // 换形态/换对象时不沿用上一块面板的高度估算：单页预览接在竖向预览栏后面
+    // 会先画出一整屏空白再缩回去；用默认估算起步，下一帧由渲染层测量纠正。
+    const est = prevKey === nextKey && lastFit ? lastFit.height : undefined;
     place(groupPanel.panelSize({
       mode,
       anchorLeft,
+      anchorTop: anchorTop === null ? undefined : anchorTop,
       windowWidth: bounds.width,
       windowHeight: bounds.height,
-      est: lastFit && lastFit.height,
+      est,
     }));
     setShown(true);
     visible = true;
@@ -341,9 +373,9 @@ export function createGroupPanel(deps) {
     if (key !== thumbKey) {
       thumbKey = key;
       thumbToken++;
-      if (mode === 'grid') loadThumbs(items, thumbToken);
+      if (wantsThumbs(mode)) loadThumbs(items, thumbToken);
     }
-    onState({ open: group, mode });
+    onState({ open: group, mode, tab: tabId });
     return true;
   }
 
@@ -356,8 +388,12 @@ export function createGroupPanel(deps) {
     thumbKey = '';
     const was = visible;
     visible = false;
+    group = null;
+    tabId = null;
+    mode = 'list';
+    anchorTop = null;
     setShown(false);
-    if (was && silent !== true) onState({ open: null, mode: 'list' });
+    if (was && silent !== true) onState({ open: null, mode: 'list', tab: null });
   }
 
   function cancelHide() {
@@ -400,6 +436,10 @@ export function createGroupPanel(deps) {
 
   function scheduleHide() {
     if (!visible) return;
+    // 侧栏预览栏是点击开关的：鼠标离开不清，由再次点击 / 切换页面 / 关闭侧栏 / Esc 收。
+    if (mode === 'rail') return;
+    // 单页悬浮预览只在悬停那一行时存在：离开即收。
+    if (mode === 'tab') { hide(); return; }
     cancelHide();
     hideTimer = setTimeout(() => {
       hideTimer = null;
@@ -420,8 +460,16 @@ export function createGroupPanel(deps) {
     const win = windowUsable();
     const pm = getPageManager();
     if (!win || !pm) { hide(); return; }
-    const items = groupPanel.itemsForGroup(pm.listTabs(), group);
-    if (!items.length) { hide(); return; }
+    const tabs = pm.listTabs();
+    let items;
+    if (mode === 'tab') {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target) { hide(); return; }
+      items = [groupPanel.itemOfTab(target)];
+    } else {
+      items = groupPanel.itemsForGroup(tabs, group);
+      if (!items.length) { hide(); return; }
+    }
     // 每轮都重摆一次：位置/宽度可能因为窗口变化而不同（宽度是策略，不是布局），
     // 顺手 raise 一下（有页面被 setActive 提上来时会盖住面板）。高度仍用上次
     // 拟合结果，渲染层测量后会自己纠正。
@@ -429,6 +477,7 @@ export function createGroupPanel(deps) {
     place(groupPanel.panelSize({
       mode,
       anchorLeft,
+      anchorTop: anchorTop === null ? undefined : anchorTop,
       windowWidth: bounds.width,
       windowHeight: bounds.height,
       est: lastFit && lastFit.height,
@@ -438,7 +487,7 @@ export function createGroupPanel(deps) {
       sig = next;
       push(items);
       const key = mode + '|' + items.map((i) => i.id).join(',');
-      if (mode === 'grid' && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
+      if (wantsThumbs(mode) && key !== thumbKey) { thumbKey = key; thumbToken++; loadThumbs(items, thumbToken); }
     }
   }
 
@@ -574,7 +623,8 @@ export function createGroupPanel(deps) {
       let bounds = null;
       try { bounds = view && view.getBounds ? view.getBounds() : null; } catch { bounds = null; }
       return {
-        open: visible ? group : null, mode: visible ? mode : 'list', bounds,
+        open: visible ? group : null, mode: visible ? mode : 'list',
+        tab: visible && mode === 'tab' ? tabId : null, bounds,
         native_border_radius: nativeBorderRadiusApplied ? PANEL_BORDER_RADIUS : null,
         measured: lastMeasure, fit: lastFit, scrolls: lastScrolls,
         thumbs: { ...thumbStats },

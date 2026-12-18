@@ -1,4 +1,4 @@
-// shared/group_panel.cjs — 标签组浮层（竖列表 / 缩略图宫格）的纯判据。
+// shared/group_panel.cjs — 预览浮层（竖列表 / 缩略图宫格 / 侧栏竖向预览 / 单页悬浮预览）的纯判据。
 //
 // 为什么这段要单独成文件、而且不碰 electron：
 // 它决定"浮层贴在哪、多宽多高、被窗口边缘裁到时怎么夹、什么时候该开什么时候该关"。
@@ -6,9 +6,9 @@
 // 也不会在别人改布局时提醒你它坏了。所以几何与开关决策全部提成纯函数，
 // 由 tests/test_group_panel.js 钉死；主进程只负责按结论 setBounds。
 //
-// 坐标口径：面板视图的 bounds 与标签栏视图同坐标系（相对窗口内容区左上角），
-// 因为标签栏视图就贴在 (0,0)。anchorLeft 是 pill 的 getBoundingClientRect().left，
-// 也就是同一套坐标，不需要任何换算。
+// 坐标口径：面板视图的 bounds 与标签栏 / 侧栏视图同坐标系（相对窗口内容区左上角）。
+// anchorLeft 是触发元素左沿（标签栏 pill 的 left，或侧栏卡片右沿 + gap），
+// anchorTop 是面板顶边（标签栏浮层固定 TOP；侧栏预览跟侧栏顶对齐 / 跟悬停行对齐）。
 'use strict';
 
 const HUMAN = 'human';
@@ -21,6 +21,7 @@ const TOP = 40;
 const EDGE = 8;            // 与窗口左右边缘的最小留白
 const PREF_W = 484;        // 宫格的**首选**宽度（两列 226 + 间距/内边距/边框/滚动条槽）
 const LIST_W = 320;        // 竖列表的首选宽度
+const SIDEBAR_W = 300;     // 侧栏右侧竖向预览栏 / 单页悬浮预览的首选宽度
 const MIN_W = 160;
 const MIN_H = 120;
 // 抓缩略图时的像素宽度：只决定"图多清晰"，不参与任何布局。
@@ -42,6 +43,17 @@ const THUMB_CAPTURE_W = 460;
 // 这里剩下的常量**只影响第一帧的估算高度**：估错了也只错一帧，下一帧就被测量值
 // 纠正 —— 错误的常量不再能变成布局 bug。这是"让错的值无害"，而不是"要求值必须对"。
 
+/** 一页标签 → 浮层条目（字段缺失时的兜底统一在这里，别在调用方各写一份）。 */
+function itemOfTab(t) {
+  const src = t || {};
+  return {
+    id: src.id,
+    title: String(src.title || src.url || 'New Tab'),
+    url: String(src.url || ''),
+    active: src.active === true,
+  };
+}
+
 /** 这一组里的页面，按标签栏顺序。groupId 省略时按人的标签页处理。 */
 function itemsForGroup(tabs, groupId) {
   const want = groupId || HUMAN;
@@ -49,12 +61,7 @@ function itemsForGroup(tabs, groupId) {
   const out = [];
   for (const t of list) {
     if ((t.group || HUMAN) !== want) continue;
-    out.push({
-      id: t.id,
-      title: String(t.title || t.url || 'New Tab'),
-      url: String(t.url || ''),
-      active: t.active === true,
-    });
+    out.push(itemOfTab(t));
   }
   return out;
 }
@@ -83,22 +90,31 @@ function groupMeta(tabs, groupId) {
  * `height` 只是**估算**：最终高度等渲染层把量到的内容高度报回来再定（fitHeight）。
  * 因此 est 传错也只会让第一帧高一点/矮一点，不会造成裁剪或错乱。
  */
+function normalizeMode(mode) {
+  return mode === 'grid' || mode === 'rail' || mode === 'tab' ? mode : 'list';
+}
+
 function panelSize(opts) {
   const o = opts || {};
   const windowWidth = Math.max(200, Number(o.windowWidth) || 1200);
   const windowHeight = Math.max(200, Number(o.windowHeight) || 800);
   const anchorLeft = Number(o.anchorLeft) || 0;
+  const mode = normalizeMode(o.mode);
+  const rawTop = Number(o.anchorTop);
+  const top = Number.isFinite(rawTop) && rawTop >= 0
+    ? Math.min(Math.round(rawTop), Math.max(0, windowHeight - MIN_H - EDGE))
+    : TOP;
 
   const usableW = Math.max(MIN_W, windowWidth - EDGE * 2);
-  const want = o.mode === 'list' ? LIST_W : PREF_W;
+  const want = mode === 'list' ? LIST_W : (mode === 'rail' || mode === 'tab') ? SIDEBAR_W : PREF_W;
   const width = Math.min(want, usableW);
 
-  const maxH = Math.max(MIN_H, windowHeight - TOP - EDGE);
+  const maxH = Math.max(MIN_H, windowHeight - top - EDGE);
   const est = Number(o.est);
   const height = Math.min(maxH, Number.isFinite(est) && est > 0 ? est : 200);
 
   const x = Math.max(EDGE, Math.min(Math.round(anchorLeft), windowWidth - width - EDGE));
-  return { x, y: TOP, width, height, max_h: maxH };
+  return { x, y: top, width, height, max_h: maxH };
 }
 
 /**
@@ -141,14 +157,23 @@ function fitHeight(o) {
 function resolveAction(current, req) {
   const cur = current || {};
   const r = req || {};
+  const mode = normalizeMode(r.mode);
+  // 单页悬浮预览：同一页重复悬停不算新动作；换到另一页则替换内容。
+  if (mode === 'tab') {
+    const tab = r.tab === undefined || r.tab === null ? null : String(r.tab);
+    if (!tab) return 'ignore';
+    if (!cur.visible) return 'show';
+    if (normalizeMode(cur.mode) === 'tab' && String(cur.tab) === tab) return 'ignore';
+    return 'show';
+  }
   const group = r.group || null;
-  const mode = r.mode === 'grid' ? 'grid' : 'list';
   if (!group || group === HUMAN) return 'ignore';
   if (!cur.visible) return 'show';
   if (cur.group !== group) return 'show';
-  // 同一组：请求的形态和开着的形态一样 → 点它等于收起 / 悬停它等于没动
-  if (cur.mode === mode) return mode === 'grid' ? 'hide' : 'ignore';
-  // 形态不同：悬停（list）绝不能把宫格打掉，只有点击（grid）才是升级
+  const curMode = normalizeMode(cur.mode);
+  // 同一组：请求的形态和开着的形态一样 → 宫格/预览栏点击是收起，竖列表悬停是没动
+  if (curMode === mode) return mode === 'grid' || mode === 'rail' ? 'hide' : 'ignore';
+  // 形态不同：悬停（list）绝不能把宫格/预览栏打掉，只有点击（grid/rail）才是切换
   return mode === 'list' ? 'ignore' : 'show';
 }
 
@@ -158,11 +183,14 @@ module.exports = {
   EDGE,
   PREF_W,
   LIST_W,
+  SIDEBAR_W,
   MIN_W,
   MIN_H,
   THUMB_CAPTURE_W,
+  itemOfTab,
   itemsForGroup,
   groupMeta,
+  normalizeMode,
   panelSize,
   fitHeight,
   resolveAction,
