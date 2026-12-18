@@ -30,9 +30,6 @@ import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRes
 import { wrapSetActive } from '../shared/tab_hooks.js';
 import addressInput from '../shared/address_input.cjs';
 const { normalizeUrlInput } = addressInput;
-// macOS 原生全屏：阻止系统把自己的标题栏带滑到我们的头部上（私有的 AppKit 钩子；只影响
-// 系统全屏那一行，原生三色键会留在我们自绘的 tabs 行上）。非 macOS 上该包是空操作。
-import hideFsTitlebar from 'electron-mac-hide-fullscreen-titlebar';
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
 // .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
@@ -57,11 +54,11 @@ const __dirname = path.dirname(__filename);
 // 产品名必须是我们自己声明的常量。
 const APP_DISPLAY_NAME = 'BFace';
 const IS_MAC = process.platform === 'darwin';
-// 自绘标签栏第一行高 40px（electron-mac-hide-fullscreen-titlebar 要求 barHeight 40/52，全屏
-// 那一行与窗口态的交通灯位置靠它对齐）。三色键 12px，trafficLightPosition 必须正好
-// { x: 12, y: 13 }：这是全屏行放三色键的位置，窗态与全屏态键不跳动。
-const MAC_TRAFFIC_LIGHT_POS = { x: 12, y: 13 };
-const MAC_TABS_ROW_HEIGHT = 40;   // 与 #tabs-row CSS height 一致（addon 的 barHeight 传这个值）
+// 自绘标签栏第一行高 42px；原生三色键 12px，居中需要 trafficLightPosition.y=14
+// （Electron/AppKit 该值是按钮 frame 左上角，圆点在 +6px 处；实测 x=18→首点中心 23.75px）。
+// 原生全屏时不做任何系统标题栏带的屏蔽/让位：头部两行始终固定显示，悬停屏幕顶系统
+// 滑出自己的标题栏带（带原生三色键）也无所谓，不去管它。
+const MAC_TRAFFIC_LIGHT_POS = { x: 18, y: 14 };
 
 // CRITICAL: set userData BEFORE app.whenReady — session/cookie storage
 // is initialized during ready, so setting it after loses persistence.
@@ -397,7 +394,11 @@ function fsHeaderBounds(b) {
 }
 
 function fsChromeState() {
-  return { active: isChromeOverlay(), shown: fsHeaderShown };
+  return {
+    active: isChromeOverlay(),
+    shown: fsHeaderShown,
+    nativeFullscreen: windowFullscreen && IS_MAC,
+  };
 }
 
 function sendChromeFullscreenState() {
@@ -538,8 +539,8 @@ function enterWindowFullscreen() {
   if (windowFullscreen) return;
   windowFullscreen = true;
   if (IS_MAC) {
-    // 头部常驻固定：addon 已让系统不再滑下自己的标题栏带，原生三色键留在我们自己的
-    // tabs 行上；悬停屏幕顶只会滑出系统菜单栏，不会多一行、不遮挡、不隐藏。
+    // 头部两行常驻固定（不隐藏、不走浮层）：全屏时左侧没有常驻三色键，标签行左移；
+    // 系统标题栏带悬停顶部时照常自己滑出，不去屏蔽、不让位。
     sendChromeFullscreenState();
     layoutWithBanner();
     try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
@@ -847,16 +848,9 @@ function pageBgColor() {
 // 窗口底色永远跟页面背景：窗口边界/焦点/圆角由各平台系统原生绘制，应用不再画外圈描边。
 // （曾经给无边框窗口留 1px 内缩、用随焦点变化的窗口底色当描边；macOS 深色界面上那是一圈
 // 突兀的亮线，Win11 自带圆角/边框因此显得重复，Linux 各合成器表现也不一致 —— 全平台删掉。）
-/** 自绘头部第一行（tabs 行）的背景色，RGB 三元组：与 tab_bar.html 的 --canopy 底色对应，
- *  供全屏标题栏行绘制首帧底色（addon.setTheme）。 */
-function chromeBarRgb() {
-  return nativeTheme.shouldUseDarkColors ? [29, 24, 26] : [250, 249, 246];
-}
-
 function applyWindowBackdrop() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try { mainWindow.setBackgroundColor(pageBgColor()); } catch (_) {}
-  if (IS_MAC) { try { hideFsTitlebar.setTheme(mainWindow, chromeBarRgb()); } catch (_) {} }
 }
 
 function pushThemeState() {
@@ -1349,13 +1343,13 @@ function createWindow() {
     // （产品承诺人可随时介入），但被 agent 拉起时不该把用户正在做的事打断。
     show: false,
     // 窗口装饰：
-    //   macOS 用 titleBarStyle:'hidden' + addon：原生三色键始终画在我们自己的 tabs 行上，
-    //   进入原生全屏后 addon 阻止系统把它的标题栏带滑下来（系统只滑出菜单栏），全屏与
-    //   窗态一样是固定的两行头部；位置 {12,13} 是 addon 要求（全屏行与窗态对齐）。
+    //   macOS 保留原生窗口框架，只把标题栏隐藏为 hiddenInset —— 三色键由系统画和维护
+    //   （悬停/点击/失焦/⌥ 缩放），我们只把按钮对进自绘 tabs-row 左侧留白。原生全屏时
+    //   系统会自滑标题栏带，不去屏蔽也不让位：我们的两行头部照常固定显示。
     //   Windows/Linux 仍是无边框 + tab_bar 自绘 caption 三键。
     // 不透明窗口：系统外框阴影与圆角由系统画，应用不自绘圆角/阴影/描边。
     ...(IS_MAC
-      ? { titleBarStyle: 'hidden', trafficLightPosition: MAC_TRAFFIC_LIGHT_POS }
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: MAC_TRAFFIC_LIGHT_POS }
       : { frame: false }),
     roundedCorners: true,
     transparent: false,
@@ -1367,20 +1361,6 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
-
-  // macOS 原生全屏：把系统标题栏带收起来，让原生三色键留在我们自绘的 tabs 行上
-  // （系统悬停只滑出菜单栏）。addon 失败/旧系统时自动退回 Electron 默认全屏行为。
-  if (IS_MAC) {
-    try {
-      const st = hideFsTitlebar.install(mainWindow, {
-        barHeight: MAC_TABS_ROW_HEIGHT,
-        theme: chromeBarRgb(),
-      });
-      console.log(`[window] fullscreen titlebar keep: ${st && st.effective}${st && st.reason ? ' (' + st.reason + ')' : ''}`);
-    } catch (e) {
-      console.warn('[window] fullscreen titlebar addon failed:', e && e.message);
-    }
-  }
 
   // 窗口标题统一由 updateWindowTitle() 控制（当前标签页标题 + 产品名）。
   mainWindow.webContents.on('page-title-updated', (e) => { e.preventDefault(); });

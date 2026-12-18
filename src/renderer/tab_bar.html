@@ -18,7 +18,7 @@
     -webkit-app-region: drag;
   }
   #canopy {
-    flex: none; height: 84px;
+    flex: none; height: 86px;
     display: flex; flex-direction: column;
     background: color-mix(in srgb, var(--tint) 4%, var(--solid));
     transition: transform .24s cubic-bezier(.22, 1, .36, 1), opacity .2s ease;
@@ -39,7 +39,7 @@
   /* ---- 第一行：标签条 + 窗口按钮（browser-art .shelf）---- */
   #tabs-row {
     display: flex; align-items: center; gap: 10px;
-    height: 40px; padding: 0 14px 0 20px; flex: none;
+    height: 42px; padding: 0 14px 0 20px; flex: none;
   }
   /* 窗口控制：macOS 用系统原生三色交通灯；Linux 无边框用左侧自绘 traffic；Windows 用右侧 caption 三键 */
   .traffic { display: flex; align-items: center; gap: 8px; padding: 0 4px; flex: none; }
@@ -60,10 +60,12 @@
   .caption button:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
   .caption button.close:hover { background: #E5484D; color: #fff; }
   .caption svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
-  /* macOS 用窗口原生三色交通灯（titleBarStyle:hidden + addon），窗态和原生全屏态都画在
-     我们自己的 tabs 行左上方；tabs-row 左侧留 90px 让开系统三键。 */
+  /* macOS 用窗口原生三色交通灯（hiddenInset），自绘 traffic 只留给 Linux 无边框窗；
+     tabs-row 左侧留 90px 让开系统按钮（三键占 ~18..76px），标签位置与旧自绘版一致。 */
   html[data-platform="mac"] .traffic { display: none; }
   html[data-platform="mac"] #tabs-row { padding-left: 90px; }
+  /* macOS 原生全屏（不屏蔽系统标题栏带）：全屏时左侧没有常驻三色键，标签行左移贴边 */
+  html.fs-native[data-platform="mac"] #tabs-row { padding-left: 20px; }
   html[data-platform="win"] .traffic { display: none; }
   html[data-platform="win"] .caption { display: flex; }
   /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。 */
@@ -1264,14 +1266,16 @@ let activeTab = null;
 if (ipcRenderer) ipcRenderer.on('nav:state', (_e, s) => applyNavState(s));
 if (ipcRenderer) ipcRenderer.on('nav:focus-address', () => { addrEl.focus(); addrEl.select(); });
 
-// ---- 视频/页面全屏时头部自动隐藏（macOS 原生全屏不走浮层：头部常驻，原生三色键仍在）----
+// ---- 视频/页面全屏时头部自动隐藏（macOS 原生全屏不走浮层：只切 fs-native，头部常驻固定）----
 // 主进程负责鼠标位置判定（光标到屏幕顶部唤出、离开收起），这里只负责上下滑动动画。
 function applyChromeFullscreen(st) {
   const fs = !!(st && st.active);
   const shown = fs && st.shown !== false;
+  const native = !!(st && st.nativeFullscreen);
   const root = document.documentElement;
   root.classList.toggle('is-fullscreen', fs);
   root.classList.toggle('chrome-shown', shown);
+  root.classList.toggle('fs-native', native);
   if (fs && !shown) leaveAddressEdit();
 }
 if (ipcRenderer) {

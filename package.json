@@ -110,7 +110,6 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "electron": "^45.5.0",
-    "electron-mac-hide-fullscreen-titlebar": "^0.3.0",
     "ws": "^8.23.2"
   },
   "devDependencies": {

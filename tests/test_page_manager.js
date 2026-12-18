@@ -691,8 +691,8 @@ describe('初始下载接管（不依赖 loading.html）', () => {
 });
 
 describe('首次真实导航的状态机出口（newTab → beginNav）', () => {
-  // freshWindow 的内容区是 1280×800，减去标签栏 84（40 标签行 + 44 工具栏）→ 整号视图是 {0,84,1280,716}。
-  const FULL = { x: 0, y: 84, width: 1280, height: 716 };
+  // freshWindow 的内容区是 1280×800，减去标签栏 86 → 整号视图是 {0,86,1280,714}。
+  const FULL = { x: 0, y: 86, width: 1280, height: 714 };
   // 默认路径不再经过占位页：newTab 直接发真实导航。loading / pending 由
   // beginNav 写、由三个出口清 —— 只有一处状态机，失败一次不能永久卡住
   // （2026-11-02：状态机停在 'loading'，pendingNavUrl 的闸门跟着失效）。
@@ -706,7 +706,7 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
   it('PM-31 几何只有一个出口：窗口缩小浮层跟着夹，放大不把它撑回去', () => {
     const tid = pm.newTab('https://a.example/', { popupRect: { x: 300, y: 200, width: 420, height: 520 } });
     pm._layoutAllViews({ width: 500, height: 600 });   // 内容区 500×516
-    expect(pm.tabs.get(tid).getBounds(), '浮层不许跑到窗口外面去').toEqual({ x: 80, y: 84, width: 420, height: 516 });
+    expect(pm.tabs.get(tid).getBounds(), '浮层不许跑到窗口外面去').toEqual({ x: 80, y: 86, width: 420, height: 514 });
     pm._layoutAllViews({ width: 1280, height: 800 });
     expect(pm.tabs.get(tid).getBounds(), '可用区变大不等于站点重新请求过尺寸').toEqual({ x: 300, y: 200, width: 420, height: 520 });
     // 对照：普通 tab 永远铺满
@@ -721,7 +721,7 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(pm._layoutIsBad(popup, pm.tabs.get(popup).getBounds()), '正合请求 → 不该报').toBe(false);
     expect(pm._layoutIsBad(popup, FULL), '浮层被摆成整屏 → 正是这条审计要看见的形态').toBe(true);
     expect(pm._layoutIsBad(normal, FULL), '普通页铺满是对的').toBe(false);
-    expect(pm._layoutIsBad(normal, { x: 0, y: 84, width: 640, height: 716 }), '普通页缩一半是错的（历史 bug）').toBe(true);
+    expect(pm._layoutIsBad(normal, { x: 0, y: 86, width: 640, height: 714 }), '普通页缩一半是错的（历史 bug）').toBe(true);
     // 白屏自检里"该占多大"问的是同一个函数：判据分叉 = 每个弹窗都被记成 layout_mismatch
     expect(pm._expectedBounds(popup)).toEqual({ x: 10, y: 86, width: 300, height: 200 });
     expect(pm._expectedBounds(normal)).toEqual(FULL);
