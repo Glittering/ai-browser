@@ -405,7 +405,7 @@
     <div class="traffic" aria-hidden="true">
       <i id="traffic-close" title="关闭"></i>
       <i id="traffic-min" title="最小化"></i>
-      <i id="traffic-max" title="最大化"></i>
+      <i id="traffic-max" title="进入全屏（⌥ 点按缩放）"></i>
     </div>
     <div id="tabs"></div>
     <div id="new-tab" title="新建标签页" aria-label="新建标签页">
@@ -1266,6 +1266,11 @@ function applyChromeFullscreen(st) {
   document.documentElement.classList.toggle('is-fullscreen', fs);
   document.documentElement.classList.toggle('chrome-shown', shown);
   if (fs && !shown) leaveAddressEdit();
+  const maxBtn = $('traffic-max');
+  if (maxBtn) {
+    // 只有窗口原生全屏时绿钮才是"退出全屏"；视频 HTML 全屏下它仍管窗口全屏。
+    maxBtn.title = st && st.window ? '退出全屏（⌥ 点按缩放）' : '进入全屏（⌥ 点按缩放）';
+  }
 }
 if (ipcRenderer) {
   ipcRenderer.on('chrome:fullscreen', (_e, st) => applyChromeFullscreen(st));
@@ -1349,8 +1354,16 @@ bindWindowControl('win-min', 'window:minimize');
 bindWindowControl('win-max', 'window:toggle-maximize');
 bindWindowControl('win-close', 'window:close');
 bindWindowControl('traffic-min', 'window:minimize');
-bindWindowControl('traffic-max', 'window:toggle-maximize');
 bindWindowControl('traffic-close', 'window:close');
+// macOS 绿钮：点按 = 系统原生全屏（独立 Space，与其它 Mac 应用一致）；
+// ⌥ 点按 = 缩放/最大化（系统绿钮的标准第二动作）。
+const trafficMaxEl = $('traffic-max');
+if (trafficMaxEl) {
+  trafficMaxEl.addEventListener('click', (e) => {
+    if (e.altKey) send('window:toggle-maximize');
+    else send('window:toggle-fullscreen');
+  });
+}
 
 // 主进程的临时提示（例如无痕组创建失败）。3.5 秒后自动消失。
 // 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。

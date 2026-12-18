@@ -152,6 +152,15 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);
   });
 
+  it('TB-40: macOS 绿钮点按发 window:toggle-fullscreen（原生全屏），⌥ 点按发 window:toggle-maximize（缩放）', () => {
+    const { doc, sent, window: win } = h;
+    const max = doc.getElementById('traffic-max');
+    max.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    max.dispatchEvent(new win.MouseEvent('click', { bubbles: true, altKey: true }));
+    expect(sent).toContainEqual(['window:toggle-fullscreen', undefined]);
+    expect(sent).toContainEqual(['window:toggle-maximize', undefined]);
+  });
+
   it('TB-30: 标签最右侧有加载圈/音频标记；点音频标记静音，不触发切标签', async () => {
     const { window, doc, state, sent } = h;
     state.tabs = mkTabs(5).map((t, i) => {

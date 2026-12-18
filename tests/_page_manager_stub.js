@@ -60,6 +60,7 @@ export function makePageManager(overrides = {}) {
     windowState() { return { ok: true }; },
     setWindowVisible() { return { ok: true }; },
     async setWindowMinimized() { return { ok: true }; },
+    async setWindowFullScreen() { return { ok: true }; },
     windowBounds() { return {}; },
 
     async getTree() { return { tree: {}, context: { modals: [], messages: [] } }; },

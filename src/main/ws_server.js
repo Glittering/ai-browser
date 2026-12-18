@@ -976,6 +976,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             let r;
             if (params.visible !== undefined) r = pageManager.setWindowVisible(params.visible === true, { focus: params.focus === true });
             else if (params.minimized !== undefined) r = await pageManager.setWindowMinimized(params.minimized === true);
+            else if (params.fullscreen !== undefined) r = await pageManager.setWindowFullScreen(params.fullscreen === true);
             else r = pageManager.windowState();
             send({ jsonrpc: '2.0', id, result: r });
             break;

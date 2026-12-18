@@ -120,7 +120,7 @@ export function createApplicationMenuTemplate({
     {
       label: '视图',
       submenu: [
-        { role: 'togglefullscreen', accelerator: 'F11' },
+        { role: 'togglefullscreen', accelerator: platform === 'darwin' ? 'Control+Command+F' : 'F11' },
         { type: 'separator' },
         { role: 'zoomIn', accelerator: 'CommandOrControl+Plus' },
         { role: 'zoomOut', accelerator: 'CommandOrControl+-' },

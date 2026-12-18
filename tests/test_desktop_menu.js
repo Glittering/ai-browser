@@ -306,6 +306,8 @@ describe('浏览器常用快捷键', () => {
     expect(byAccelerator('CommandOrControl+P')?.label).toBe('打印页面');
     expect(byAccelerator('CommandOrControl+1')?.label).toBe('切换到标签页 1');
     expect(items.some(item => item.role === 'close')).toBe(false);
+    // macOS 原生全屏用系统标准 Control+Command+F；F11 留给 Windows/Linux
+    expect(byAccelerator('Control+Command+F')?.role).toBe('togglefullscreen');
 
     byAccelerator('CommandOrControl+R').click();
     byAccelerator('CommandOrControl+W').click();

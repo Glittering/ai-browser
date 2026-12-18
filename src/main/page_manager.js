@@ -6285,6 +6285,7 @@ class PageManager {
     try {
       out.visible = !!(this.window.isVisible && this.window.isVisible());
       out.minimized = !!(this.window.isMinimized && this.window.isMinimized());
+      out.fullscreen = !!(this.window.isFullScreen && this.window.isFullScreen());
       out.focused = !!(this.window.isFocused && this.window.isFocused());
       out.bounds = this.window.getBounds();
     } catch (_) {
@@ -6335,6 +6336,31 @@ class PageManager {
     // macOS 的 miniaturize 是带动画的：isMinimized() 在动画结束前仍返回 false，
     // 当场回读会告诉调用方"没最小化"（实测踩到）。等动画走完再报，回执才是真的。
     await new Promise((r) => setTimeout(r, 280));
+    return this.windowState();
+  }
+
+  /**
+   * 原生全屏（独立 Space / 系统全屏，不是 maximize() 铺满当前桌面）。
+   * `ui.window {fullscreen}`；绿钮等界面入口走 index.js 的 IPC，最终也是 setFullScreen。
+   * macOS 动画约半秒：等 isFullScreen 翻到目标值再补一点落定时间，回执才是真的。
+   */
+  async setWindowFullScreen(fullscreen) {
+    if (!this.window) return { ok: false, error: 'no-window' };
+    const want = fullscreen === true;
+    try {
+      if (!!(this.window.isFullScreen && this.window.isFullScreen()) !== want) {
+        this.window.setFullScreen(want);
+      }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e), ...this.windowState() };
+    }
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      const now = !!(this.window.isFullScreen && this.window.isFullScreen());
+      if (now === want) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await new Promise((r) => setTimeout(r, 350));
     return this.windowState();
   }
 
