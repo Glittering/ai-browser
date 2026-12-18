@@ -5,10 +5,10 @@
 // 2026-10-29 用户报"电脑里 icon 一会大一会小"。根因是两条渲染路径的几何不一致：
 //
 //   bundle 的 icns（打包版）      → macOS 图标网格 → 内容占 80.5%（824/1024）
-//   dock.setIcon 的裸 PNG（源码）  → 系统不补网格，也必须是 80.5%
+//   dock.setIcon 的裸 PNG（源码）  → 系统不套形状且画布小 0.7% → 预补偿 0.814
 //
 // 这个差异**没有任何编译期或运行期报错**，肉眼也只在两种启动方式之间来回切才会
-// 察觉。所以把它钉成数字：icon-dock.png 的内容占比必须落在系统网格（824/1024）
+// 察觉。所以把它钉成数字：icon-dock.png 的内容占比必须落在 Dock 预补偿值（0.814）
 // 上；同时用 icon.png（满出血，仅作 Windows/Linux 窗口图标源）做阳性对照。
 //
 // 解码器 parse 失败不静默降级 —— 量不出来的数字比错的数字更危险。
@@ -21,7 +21,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { contentBox, decodePng } = require('../scripts/icon_geometry.cjs');
-const { GRID_CONTENT, GRID_TOL } = require('../scripts/check_icon.cjs');
+const { GRID_CONTENT, DOCK_CONTENT, GRID_TOL } = require('../scripts/check_icon.cjs');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -106,16 +106,16 @@ describe('图标几何：build/ 里的真实产物（ICON-04..05）', () => {
     expect(ratio).toBeGreaterThan(0.99);
   });
 
-  it('ICON-05 icon-dock.png 落在 macOS 图标网格（824/1024）上（这正是不再"一会大一会小"的判据）', () => {
+  it('ICON-05 icon-dock.png 落在 Dock 预补偿占比（0.814）上（渲染后与 bundle 图标同宽）', () => {
     expect(fs.existsSync(dockPath), '先跑 npm run icons 生成 build/icon-dock.png').toBe(true);
     const ratio = contentBox(fs.readFileSync(dockPath)).ratio;
     // 只有这一条还不够 —— 见 ICON-05b 的阳性对照
-    expect(Math.abs(ratio - GRID_CONTENT)).toBeLessThanOrEqual(GRID_TOL);
+    expect(Math.abs(ratio - DOCK_CONTENT)).toBeLessThanOrEqual(GRID_TOL);
   });
 
   it('ICON-05b 阳性对照：满出血的 icon.png 会被同一条判据判为不合格', () => {
     const full = contentBox(fs.readFileSync(pngPath)).ratio;
-    expect(Math.abs(full - GRID_CONTENT)).toBeGreaterThan(GRID_TOL);
+    expect(Math.abs(full - DOCK_CONTENT)).toBeGreaterThan(GRID_TOL);
   });
 
   it('ICON-05c Dock 图必须真的比母版小一圈（不是把同一个文件复制过来）', () => {

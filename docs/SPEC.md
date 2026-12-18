@@ -540,31 +540,35 @@ handler 只解构了 `url`，页面侧垫片把第三参数接了却不用（形
 - `ui.server_info` 回执带 `render_path: {gpu, reason}`（`default` / `env` / `fallback`）——
   排查绘制类问题时，第一件事就是确认跑在哪条路上。
 
-### 应用图标：两条渲染路径必须同尺寸
+### 应用图标：bundle 与 `dock.setIcon` 必须同轮廓
 
-macOS 应用图标网格（Apple HIG / macOS 26+ Liquid Glass）：**1024×1024 画布，
-824×824 主体居中，四边各留 100px（内容占 80.5%）**；主体是圆角矩形，圆角半径 **22.37%**
-边长（对标实测 WorkBuddy 21.8%、DeepSeek 22.3%、Tabbit/Trae ~22.9%；不是 Figma 0.6 延展的
-squircle，见 2026-12-19 圆角轮廓实测）。
-`app.dock.setIcon()` 拿到的是裸 `NSImage`，系统**不**替它补这层网格 —— 直接塞满
-出血的图，Dock 里就比旁边所有图标大一圈；icns 的源图若不带留白也会偏大。
-之前按 86.7% 缩 dock 图时，Dock 里比相邻图标大约 8%，看起来"一会大一会小/发虚"。
+2026-12-19 在 macOS 27.3 Dock 实测（亚像素拟合宽/圆角）：
+
+| 渲染路径 | 可见主体宽 | 圆角半径 | R/宽 |
+|---|---|---|---|
+| bundle 图标（WorkBuddy / WeChat / 盾牌…） | 90.36 px | 23.5 px | 26.0% |
+| `dock.setIcon` 裸图，内容 80.47% + 22.37% 圆弧 | 89.73 px | 21.3 px | 23.7% |
+
+系统会按 macOS 26+ 的新图标形状重绘 bundle 的 icns（≈25% 半径 + 0.6 平滑的 squircle，
+等效可见 R/宽 ≈26%，主体宽 90.36px）；`app.dock.setIcon()` 拿到的是裸 `NSImage`，
+系统**不套**这层形状，画布还会比 bundle 少渲染 0.7% —— 所以裸图必须按**可见轮廓**预补偿，
+否则源码启动的图标比旁边大软件"小一圈、角更钝"（拖到 WorkBuddy 上叠着比一目了然）。
 
 现在的约定：
 
-| 产物 | 用途 | 内容占比 |
+| 产物 | 用途 | 内容占比（Dock 可见宽） |
 |---|---|---|
-| `build/icon.svg` | 母版（1024 满出血，圆角半径 22.37% 边长；对标同弧线） | — |
+| `build/icon.svg` | 母版（1024 满出血；25.2% 半径 + 0.6 平滑 squircle） | — |
 | `build/icon.png`（1024，满出血） | Windows/Linux 窗口图标、`build/icon.ico` 的源 | 100% |
-| `build/icon-dock.png`（1024） | `dock.setIcon` 专用（1024 网格画布） | 80.5% ±1.5% |
-| `build/icon.icns`（10 档） | macOS bundle 图标 | 各档 ≈80.5%（小尺寸按 1px 取整放宽） |
+| `build/icon-dock.png`（1024） | `dock.setIcon` 专用，预补偿裸图少渲染的 0.7% | 81.4%（→ 90.4px） |
+| `build/icon.icns`（10 档） | macOS bundle 图标（系统再套自己的图标形状） | 各档 ≈80.5%（小尺寸按 1px 取整放宽） |
 
-`icon-dock.png` 与 `icon.icns` 由 `scripts/render_icon.cjs` 从同一张网格画布生成
-（母版缩到 824/1024 居中、透明），两条启动路径与系统图标三类尺寸一致。
-`npm run icons` 重建整条链；`npm run icon:check` 量这些数字（`tests/test_icon_geometry.js`
-同口径钉住）。`ui.server_info` 带 `icon: {source, file, content_ratio}` —— `source` 是
-`bundle`（打包版，用 Info.plist）还是 `dock.setIcon`（源码启动），`content_ratio` 是
-实际设进去那张图的实测占比。两个数字对不上，就是又跑偏了，不用靠肉眼比。
+`icon-dock.png` 与 `icon.icns` 由 `scripts/render_icon.cjs` 从同一母版、两张网格画布生成
+（构建 81.4% 与 824/1024 两张居中透明画布；母版形状相同，所以可见圆角 R≈23.5px 与
+bundle 图标一致）。`npm run icons` 重建整条链；`npm run icon:check` 量这些数字
+（`tests/test_icon_geometry.js` 同口径钉住）。`ui.server_info` 带
+`icon: {source, file, content_ratio}` —— `source` 是 `bundle`（打包版，用 Info.plist）
+还是 `dock.setIcon`（源码启动），`content_ratio` 是实际设进去那张图的实测占比。
 
 打包侧另有两个约束：`Resources` 里**只留一份 icns**（packager 自己拷的
 `electron.icns` 要删掉，否则 IconServices 建出重复表示）；构建目录里的 `.app` 打包后

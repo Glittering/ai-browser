@@ -37,18 +37,21 @@ const DOCK_PNG = path.join(ROOT, 'build', 'icon-dock.png'); // 1024×1024，Dock
 // --png-only：只产出测试需要的两张 PNG，不重建 iconset / icns / dock 图。
 const PNG_ONLY = process.argv.includes('--png-only');
 
-// ==== macOS 图标网格（Apple HIG：1024 画布 / 824×824 主体 / 四边 100px）====
+// ==== macOS 图标网格与 Dock 预补偿（2026-12-19 Dock 实测）====================
 //
-// 系统应用（Safari / WeChat / DeepSeek Harness）的 icns 源图都是 1024 画布里
-// 824×824 主体居中（实测 80.5%）。而 `app.dock.setIcon()` 拿到的是裸 NSImage，
-// 系统**不**替它套网格 —— 直接塞满出血图，Dock 里就比旁边所有图标大一圈；
-// 打包版的 icns 若也是满出血，同样会偏大或与系统网格重复缩放。
-//
-// 所以 icns 与 icon-dock.png 都从**同一张网格画布**（主体缩到 824/1024 = 80.47%
-// 居中、透明）生成，两条启动路径落到同一个尺寸，也与系统图标齐平
-// （scripts/check_icon.cjs 量、tests/test_icon_geometry.js 钉住）。
-// 满出血的 icon.png / icon@2x.png 只留给 Windows/Linux 窗口图标（那里不该缩）。
+// 1) bundle（icon.icns）：Apple HIG 1024 画布 / 824×824 主体居中（80.47%）。
+//    系统会按自己的 26+ 图标形状重绘 bundle 图标（Dock 实测 WorkBuddy/WeChat/盾牌：
+//    主体宽 90.36px、圆角 R=23.5px ≈ 26% 主体宽 ≈ 25% 半径 + 0.6 平滑的 squircle）。
+// 2) 源码版（app.dock.setIcon）：拿到的是裸 NSImage，系统**不套**这层形状，
+//    画布还会比 bundle 小 0.7%（实测同 80.47% 内容只渲染出 89.67px 宽）。
+//    所以 icon-dock.png 要预先按系统的可见轮廓归一化：
+//      内容占 DOCK_CONTENT = 0.814（渲染后 0.814×111.1 ≈ 90.4px，与 bundle 齐平）
+//      + 主体本身就是 25.2% 半径/0.6 平滑 squircle（icon.svg），圆角 R≈23.5px。
+//    只改内容占比不换形状（22.37% 圆弧）时，Dock 里实测 R 只有 21.3px、W 89.7px，
+//    并排/拖拽对比 WorkBuddy 明显小一号、角也更钝 —— 别只盯 icns 源图的 22.37%。
+// 3) 满出血 icon.png / icon@2x.png 仍留给 Windows/Linux 窗口图标与 icon.ico。
 const GRID_CONTENT = 824 / 1024;
+const DOCK_CONTENT = 0.814;
 
 // icns 要求的全部尺寸（源图是 2048²，一律从它缩）
 const SIZES = [
@@ -144,38 +147,43 @@ app.whenReady().then(async () => {
       return;
     }
 
-    // 2) macOS 网格画布：1024 透明画布里居中放 824×824 图形（四边 100px，Apple 网格）。
-    //    icns 与 icon-dock.png 共用这一张，主体占比 80.47%，与系统应用一致。
-    const stage = path.join(ROOT, 'build', '.grid_stage.html');
-    fs.writeFileSync(stage, [
-      '<!doctype html><meta charset="utf-8">',
-      '<style>html,body{margin:0;background:transparent;overflow:hidden}',
-      `#c{width:${SIZE}px;height:${SIZE}px;display:flex;align-items:center;justify-content:center}`,
-      `#c img{width:${(SIZE * GRID_CONTENT).toFixed(2)}px;height:${(SIZE * GRID_CONTENT).toFixed(2)}px;display:block}</style>`,
-      `<div id="c"><img src="icon.svg" alt=""></div>`,
-    ].join('\n'));
-    let gridPng = null;
-    try {
-      const gridWin = new BrowserWindow({
-        width: SIZE, height: SIZE, show: false, transparent: true,
-        backgroundColor: '#00000000', useContentSize: true,
-        webPreferences: { offscreen: true },
-      });
-      await gridWin.loadFile(stage);
-      await new Promise((r) => setTimeout(r, 300));
-      const shot = await gridWin.webContents.capturePage();
-      if (shot.isEmpty()) throw new Error('grid capture returned an empty image');
-      const gw = shot.getSize().width;
-      const gh = shot.getSize().height;
-      if (gw !== gh) throw new Error(`grid capture 返回 ${gw}x${gh}，不是正方形`);
-      gridPng = resizedPng(nativeImage.createFromBuffer(shot.toPNG()), SIZE);
-      gridWin.destroy();
-    } finally {
-      fs.rmSync(stage, { force: true });
-    }
+    // 2) 统一的无头渲染：1024 透明画布里居中放 ratio×1024 的 icon.svg。
+    const renderCanvas = async (ratio, tag) => {
+      const stage = path.join(ROOT, 'build', `.${tag}_stage.html`);
+      fs.writeFileSync(stage, [
+        '<!doctype html><meta charset="utf-8">',
+        '<style>html,body{margin:0;background:transparent;overflow:hidden}',
+        `#c{width:${SIZE}px;height:${SIZE}px;display:flex;align-items:center;justify-content:center}`,
+        `#c img{width:${(SIZE * ratio).toFixed(2)}px;height:${(SIZE * ratio).toFixed(2)}px;display:block}</style>`,
+        `<div id="c"><img src="icon.svg" alt=""></div>`,
+      ].join('\n'));
+      try {
+        const win = new BrowserWindow({
+          width: SIZE, height: SIZE, show: false, transparent: true,
+          backgroundColor: '#00000000', useContentSize: true,
+          webPreferences: { offscreen: true },
+        });
+        await win.loadFile(stage);
+        await new Promise((r) => setTimeout(r, 300));
+        const shot = await win.webContents.capturePage();
+        if (shot.isEmpty()) throw new Error(`${tag} capture returned an empty image`);
+        const gw = shot.getSize().width;
+        const gh = shot.getSize().height;
+        if (gw !== gh) throw new Error(`${tag} capture 返回 ${gw}x${gh}，不是正方形`);
+        const out = resizedPng(nativeImage.createFromBuffer(shot.toPNG()), SIZE);
+        win.destroy();
+        return out;
+      } finally {
+        fs.rmSync(stage, { force: true });
+      }
+    };
+
+    // icns 用 Apple 网格画布；dock 用预补偿画布（同形状、略大 0.7%）。
+    const gridPng = await renderCanvas(GRID_CONTENT, 'grid');
+    const dockPng = await renderCanvas(DOCK_CONTENT, 'dock');
     const grid = nativeImage.createFromBuffer(gridPng);
-    fs.writeFileSync(DOCK_PNG, gridPng);
-    console.log(`[icon] dock 图: ${path.relative(ROOT, DOCK_PNG)}（内容占 ${(GRID_CONTENT * 100).toFixed(1)}%，与系统图标同尺寸）`);
+    fs.writeFileSync(DOCK_PNG, dockPng);
+    console.log(`[icon] dock 图: ${path.relative(ROOT, DOCK_PNG)}（内容占 ${(DOCK_CONTENT * 100).toFixed(1)}%，预补偿裸图在 Dock 少渲染的 0.7%）`);
 
     // 3) icns 只有 macOS 打包读；Windows 读 build/icon.ico，Linux 直接读 png。
     if (process.platform === 'darwin') {

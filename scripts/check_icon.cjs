@@ -16,7 +16,7 @@
 //
 // 检查项：
 //   1. icon.png 满出血（=1.0）—— 仅作 Windows/Linux 窗口图标源
-//   2. icon-dock.png 内容占比 ≈ macOS 图标网格（824/1024 = 80.5% ± 1.5%）
+//   2. icon-dock.png 内容占比 ≈ Dock 预补偿值（0.814 ± 0.015，裸图渲染后与 bundle 同宽）
 //   3. icon.icns 十档齐全，且每一档都落在同一网格上（与系统应用 icns 一致）
 //   4. 给定 .app 时：Info.plist 指的 icns 真的在、Resources 里只有一份 icns
 //
@@ -39,6 +39,9 @@ const BUILD = path.join(ROOT, 'build');
 // 80.5%、Safari/Keynote 83.6%（含边缘光晕）—— 网格基准取 824/1024。
 // 容差 1.5 个百分点 —— 吸收抗锯齿/光晕与系统微调，但拦得住"满出血"(100%)。
 const GRID_CONTENT = 824 / 1024;
+// dock.setIcon 裸图在 Dock 里比 bundle 图标少渲染 0.7%（2026-12-19 实测：同 80.47%
+// 内容只出 89.67px，系统图标 90.36px）；预补偿到 0.814 让可见宽度回到 90.4px。
+const DOCK_CONTENT = 0.814;
 const GRID_TOL = 0.015;
 
 const ICNS_SLOTS = [
@@ -81,12 +84,12 @@ function checkBuildFiles() {
   report('icon.png 满出血', full > 0.99, `内容占 ${(full * 100).toFixed(1)}%（期望 100%）`);
 
   const d = ratioOf(dock);
-  const dOk = Math.abs(d - GRID_CONTENT) <= GRID_TOL;
+  const dOk = Math.abs(d - DOCK_CONTENT) <= GRID_TOL;
   report(
     'icon-dock.png 对齐系统图标网格',
     dOk,
-    `内容占 ${(d * 100).toFixed(1)}%（期望 ${(GRID_CONTENT * 100).toFixed(1)}% ±${GRID_TOL * 100}%）` +
-      (dOk ? '' : d > GRID_CONTENT ? ' —— 偏大，Dock 里会比别的图标大一圈' : ' —— 偏小')
+    `内容占 ${(d * 100).toFixed(1)}%（期望 ${(DOCK_CONTENT * 100).toFixed(1)}% ±${GRID_TOL * 100}%）` +
+      (dOk ? '' : d > DOCK_CONTENT ? ' —— 偏大，Dock 里会比别的图标大一圈' : ' —— 偏小')
   );
 
   // icns 解回 iconset 逐档量。iconutil 只在 macOS 上有；其他平台跳过并明说，
@@ -171,4 +174,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { GRID_CONTENT, GRID_TOL, ICNS_SLOTS, ratioOf };
+module.exports = { GRID_CONTENT, DOCK_CONTENT, GRID_TOL, ICNS_SLOTS, ratioOf };
