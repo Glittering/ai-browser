@@ -6,6 +6,9 @@ const native = vi.hoisted(() => ({
   attach: vi.fn(),
   detach: vi.fn(),
   raise: vi.fn(),
+  // group_panel.place() 用 childrenOf() 判断视图是否已在最上层；mock 必须跟真模块
+  // 同形，漏掉会抛错被 catch 成"未置顶"，每次 show 都误调 raise。
+  childrenOf: vi.fn(),
 }));
 
 vi.mock('../src/main/view_layer.js', () => native);
@@ -53,6 +56,7 @@ function makeHarness() {
   native.detach.mockImplementation((_win, v) => {
     win.contentView.children = win.contentView.children.filter((x) => x !== v);
   });
+  native.childrenOf.mockImplementation((w) => (w && w.contentView && w.contentView.children) || []);
 
   const panel = createGroupPanel({
     getWindow: () => win,
