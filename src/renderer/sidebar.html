@@ -14,16 +14,20 @@
     -webkit-font-smoothing: antialiased;
     user-select: none;
   }
+  /* 视图矩形 = 侧栏卡片本身（主进程按 shared/panel_layout.cjs 摆好）：
+     固定时与页面卡片并列占位；左缘悬浮时同一块矩形盖在页面上。
+     所以这里直接铺满视图、画成独立圆角卡片，不再自己留顶栏高度。 */
   .sidebar {
-    position: absolute; top: 0; bottom: 0; left: 0;
-    width: 264px; height: 100%;
-    padding: 102px 12px 18px;
-    display: flex; flex-direction: column; gap: 16px;
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    padding: 14px 10px 14px;
+    display: flex; flex-direction: column; gap: 14px;
     background: color-mix(in srgb, var(--tint) 5%, var(--solid-strong));
-    border-right: 1px solid var(--line);
-    /* 不要外投影：视图本身只有侧栏宽度，投影会在滑入时先露出灰色残影 */
-    transform: translateX(-102%);
-    transition: transform .32s cubic-bezier(.2, .8, .2, 1), background .3s ease;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    /* 视图边界会裁切外投影，卡片之间用外缝 + 细边线区分；滑入滑出只做横向位移 */
+    transform: translateX(calc(-100% - 16px));
+    transition: transform .28s cubic-bezier(.2, .8, .2, 1), background .3s ease;
     will-change: transform;
     overflow: hidden;
   }
@@ -187,12 +191,6 @@ segEl.addEventListener('click', (e) => {
   if (b) setSideTab(b.dataset.side);
 });
 setSideTab('bookmarks');
-
-// 点侧栏以外的任意位置收起（视图是整窗宽度的透明层，透明区域的事件落在 body 上）
-document.addEventListener('pointerdown', (e) => {
-  if (e.target && e.target.closest && e.target.closest('.sidebar')) return;
-  send('sidebar:close');
-});
 
 const FAV_PALETTES = [
   ['#FF9A62', '#FF5E3A'], ['#6AA6FF', '#1F6FEB'], ['#4CD08F', '#0F8A57'],

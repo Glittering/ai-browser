@@ -728,6 +728,17 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
     expect(pm._expectedBounds(null)).toEqual(FULL);   // null = "可用区"本身，不是某个 tab
   });
 
+  it('PM-32b 页面盒子只由 _pageInsets 决定：卡片缝/固定侧栏/横幅都走同一公式，浮层即全 0', () => {
+    pm._pageInsets = { left: 280, top: 94, right: 8, bottom: 42 };
+    const tid = pm.newTab('https://a.example/');
+    const expected = { x: 280, y: 94, width: 1280 - 288, height: 800 - 136 };
+    expect(pm._expectedBounds(null)).toEqual(expected);
+    expect(pm.tabs.get(tid).getBounds()).toEqual(expected);
+    // 全屏浮层（页面满铺）同样只是一组 insets = 0，不再有 _htmlFullscreen 旁路分支
+    pm._pageInsets = { left: 0, top: 0, right: 0, bottom: 0 };
+    expect(pm._expectedBounds(null)).toEqual({ x: 0, y: 0, width: 1280, height: 800 });
+  });
+
   it('PM-33 setWindowOpenHandler：allow + createWindow 原样交回内核建的那一页', () => {
     const opener = pm.newTab('https://a.example/');
     const wc = pm.tabs.get(opener).webContents;

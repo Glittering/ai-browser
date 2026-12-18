@@ -9,6 +9,8 @@
   --line: rgba(22, 22, 28, .09);
   --solid: #FAF9F6;
   --solid-strong: #FDFCFA;
+  /* 窗口底 / 顶栏 / 卡片之间缝隙共用的底色（主进程 chromeBgColor() 必须与之一致） */
+  --chrome: color-mix(in srgb, var(--tint) 4%, var(--solid));
   --page: #FAF8F4;
   --card: #FFFFFF;
   --tint: #FF7A45;

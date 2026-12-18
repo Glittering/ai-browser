@@ -165,6 +165,29 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);
   });
 
+  it('TB-42: 侧栏按钮激活态跟随“固定(pinned)”；悬浮态不点亮；点击发 sidebar:toggle（不靠外部点击关闭）', () => {
+    const { doc, handlers, sent } = h;
+    const sideToggle = doc.getElementById('sideToggle');
+    expect(sideToggle).toBeTruthy();
+    expect(typeof handlers['sidebar:state']).toBe('function');
+    // 左缘悬浮：侧栏可见但不是固定，按钮不点亮
+    handlers['sidebar:state']({}, { open: true, pinned: false, peek: true });
+    expect(sideToggle.classList.contains('is-on')).toBe(false);
+    expect(sideToggle.getAttribute('aria-pressed')).toBe('false');
+    // 点击按钮 -> 请求固定（由主进程决定 toggle 方向）
+    sideToggle.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['sidebar:toggle', undefined]);
+    // 固定：按钮点亮
+    handlers['sidebar:state']({}, { open: true, pinned: true, peek: false });
+    expect(sideToggle.classList.contains('is-on')).toBe(true);
+    expect(sideToggle.getAttribute('aria-pressed')).toBe('true');
+    // 侧栏视图只占卡片矩形：不再有"点侧栏外关闭"的整窗透明层脚本，卡片是圆角独立面板
+    const sideHtml = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'sidebar.html'), 'utf8');
+    expect(sideHtml).not.toMatch(/pointerdown[\s\S]{0,160}sidebar:close/);
+    expect(sideHtml).toMatch(/\.sidebar\s*\{[^}]*border-radius:\s*var\(--radius\)/);
+    expect(sideHtml).toMatch(/\.sidebar\s*\{[^}]*width:\s*100%;\s*height:\s*100%/);
+  });
+
   it('TB-40: macOS 用系统原生交通灯（隐藏自绘 traffic、左侧留 90px），Linux 仍用自绘三键', () => {
     expect(HTML).toMatch(/html\[data-platform="mac"\]\s+\.traffic\s*\{[^}]*display:\s*none/);
     expect(HTML).toMatch(/html\[data-platform="mac"\]\s+#tabs-row\s*\{[^}]*padding-left:\s*90px/);

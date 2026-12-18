@@ -30,6 +30,9 @@ import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRes
 import { wrapSetActive } from '../shared/tab_hooks.js';
 import addressInput from '../shared/address_input.cjs';
 const { normalizeUrlInput } = addressInput;
+// 卡片布局的唯一公式（顶栏 / 固定侧栏 / 页面卡片的矩形都在这里算）。
+import panelLayout from '../shared/panel_layout.cjs';
+const { computePanels, SIDEBAR_LEAVE_X } = panelLayout;
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
 // .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
@@ -315,6 +318,37 @@ function ensureTabBarAlive(force = false) {
   }
 }
 
+/** 顶栏实际占掉的内容高度：全屏浮层（头部悬浮）或全屏手动收起头部时为 0。 */
+function chromeHeaderHeight() {
+  if (isChromeOverlay()) return 0;
+  if (nativeChromeHidden()) return 0;
+  return TAB_BAR_HEIGHT;
+}
+
+/** 当前这一帧的卡片布局（唯一公式在 shared/panel_layout.cjs）。 */
+function currentPanels(b) {
+  return computePanels(b, {
+    headerHeight: chromeHeaderHeight(),
+    overlay: isChromeOverlay(),
+    sidebarPinned,
+    bottomInset: errorBannerView ? ERROR_BANNER_HEIGHT : 0,
+  });
+}
+
+/** 把布局结果推给 PageManager：insets 是页面盒子唯一输入，圆角同步到所有页面视图/背板。 */
+function applyPageBox(b, panels) {
+  if (!pageManager) return;
+  const p = panels.page;
+  pageManager._pageInsets = {
+    left: p.x,
+    top: p.y,
+    right: Math.max(0, b.width - p.x - p.width),
+    bottom: Math.max(0, b.height - p.y - p.height),
+  };
+  try { pageManager.setFrameRadius(panels.radius); } catch (_) {}
+  try { pageManager._layoutAllViews(b); } catch (_) {}
+}
+
 // 布局集中在一处算：横幅要占掉底部 34px，页面视图必须相应让出来，
 // 否则横幅会被页面盖住（或反过来压住页面最后一行）。
 function layoutWithBanner() {
@@ -325,11 +359,17 @@ function layoutWithBanner() {
   applyFrameLayout();
   let b;
   try { b = innerContentBounds(); } catch { return; }
+  const fsActive = isChromeOverlay();
+  const hideNative = nativeChromeHidden() && !fsActive;
+  const panels = computePanels(b, {
+    headerHeight: chromeHeaderHeight(),
+    overlay: fsActive,
+    sidebarPinned,
+    bottomInset: errorBannerView ? ERROR_BANNER_HEIGHT : 0,
+  });
   // ⚠️ 不能裸写 tabBarView.webContents.isDestroyed()：webContents 在 close/destroy
   // 后会变成 undefined，那样会抛 "Cannot read properties of undefined" 击穿主进程
   // （2026-10-30 白屏事故的 22 次崩溃，全在这条链上）。统一走 isAlive。
-  const fsActive = isChromeOverlay();
-  const hideNative = nativeChromeHidden() && !fsActive;
   if (isAlive(tabBarView)) {
     if (fsActive) {
       if (fsHeaderShown) {
@@ -342,7 +382,7 @@ function layoutWithBanner() {
         try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
       }
     } else if (hideNative) {
-      // macOS 原生全屏头部收起：视图直接隐藏，页面铺满整个内容区；恢复圆钮另行置顶。
+      // macOS 原生全屏头部收起：视图隐藏，页面卡片顶到上边缝；恢复圆钮另行置顶。
       try { tabBarView.setVisible(false); } catch (_) {}
       try {
         tabBarView.setBounds({
@@ -358,10 +398,8 @@ function layoutWithBanner() {
       });
     }
   }
-  layoutSidebar();
+  layoutSidebar(panels.sidebar);
   layoutNotices();
-  const inset = errorBannerView ? ERROR_BANNER_HEIGHT : 0;
-  if (pageManager) pageManager._bottomInset = inset;
   if (isAlive(errorBannerView)) {
     errorBannerView.setBounds({
       x: 0,
@@ -370,23 +408,16 @@ function layoutWithBanner() {
       height: ERROR_BANNER_HEIGHT,
     });
   }
-  if (pageManager) {
-    // 页面几何也归这里定：全屏浮层（HTML 视频全屏或非 macOS 窗口全屏）时页面铺满整个内容区；
-    // macOS 原生全屏头部被用户收起时同样铺满（头部视图隐藏，只留恢复圆钮在上层）。
-    pageManager._htmlFullscreen = fsActive || hideNative;
-    pageManager._layoutAllViews(b);
-  }
+  applyPageBox(b, panels);
   layoutChromeHandle();
 }
 
 // ---- 全屏浮层（页面 HTML 全屏 / 非 macOS 窗口全屏）：头部自动隐藏 ----
-// macOS 原生全屏（独立 Space）不再走浮层：进入时调 setWindowButtonVisibility(false) 隐藏
-// 系统三色键（实测系统标题栏带和菜单栏也随之不再从顶部露出），标签栏 + 工具栏常驻固定在
-// 顶部，页面从头部下方开始，不自动隐藏、不跳。
-// 浮层模式只剩两种来源：
+// macOS 原生全屏（独立 Space）不走浮层：头部两行常驻固定在顶栏，页面卡片从顶栏下方开始，
+// 不自动隐藏、不跳。浮层模式只剩两种来源：
 //   · 页面 HTML 全屏（视频等）→ enterHtmlFullscreen
 //   · 非 macOS 的窗口全屏 → enterWindowFullscreen
-// 此模式下页面铺满整个内容区（page_manager._htmlFullscreen），标签栏浮在上面自动隐藏：
+// 此模式下页面满铺整个内容区、无卡片圆角，标签栏浮在上面自动隐藏：
 // 默认滑出去，鼠标移到顶部滑下来，移开再滑上去。
 const HTML_FS_HOT_ZONE = 4;      // 顶部热区高度（px）
 const HTML_FS_SLIDE_MS = 260;    // 与 tab_bar.html 的 #canopy transition 时长对齐
@@ -396,11 +427,11 @@ const HTML_FS_SLIDE_MS = 260;    // 与 tab_bar.html 的 #canopy transition 时�
 const FS_HANDLE_SIZE = 44;
 const FS_HANDLE_TOP = 40;
 const FS_HANDLE_RIGHT = 8;
-// 全屏时鼠标贴屏幕左缘（内容区 x ≤ 3px）停留 2 拍（40ms/拍）唤出标签切换侧栏；
-// 侧栏面板宽 264px，光标离开到 288px 以右即自动收起。
-const FS_SIDEBAR_EDGE = 3;
-const FS_SIDEBAR_DWELL = 2;
-const FS_SIDEBAR_LEAVE_X = 288;
+// 侧栏左缘热区（内容区 x ≤ 3px）停留 2 拍（40ms/拍）唤出悬浮侧栏；
+// 光标右移到 SIDEBAR_LEAVE_X 以右（面板右边再留 20px）自动收起。
+const SIDEBAR_EDGE_X = 3;
+const SIDEBAR_EDGE_DWELL = 2;
+const SIDEBAR_SLIDE_MS = 280;    // 与 sidebar.html 的 .sidebar transition 对齐
 
 /** 当前是否处于全屏浮层态（头部自动隐藏、页面铺满）。macOS 原生全屏常驻头部，不算。 */
 function isChromeOverlay() {
@@ -494,8 +525,8 @@ function sendChromeFullscreenState() {
   } catch (_) { /* 标签栏正在重建 */ }
 }
 
-function stopFsPoll() {
-  if (fsPoll) { clearInterval(fsPoll); fsPoll = null; }
+function stopUiPoll() {
+  if (uiPoll) { clearInterval(uiPoll); uiPoll = null; }
 }
 
 function showFsHeader() {
@@ -529,9 +560,11 @@ function hideFsHeader() {
   if (fsHideTimer && typeof fsHideTimer.unref === 'function') fsHideTimer.unref();
 }
 
-function fsPollTick() {
-  if (!mainWindow || mainWindow.isDestroyed()) { stopFsPoll(); return; }
-  if (!windowFullscreen && !isChromeOverlay()) { stopFsPoll(); return; }
+function uiPollTick() {
+  if (!mainWindow || mainWindow.isDestroyed()) { stopUiPoll(); return; }
+  let shown = true;
+  try { shown = mainWindow.isVisible() && !mainWindow.isMinimized(); } catch {}
+  if (!shown) return; // 隐藏/最小化时不判光标，避免后台被别的窗口边缘误开
   let b, p, d;
   try {
     b = innerScreenBounds();
@@ -541,30 +574,31 @@ function fsPollTick() {
   const x = p.x - b.x;
   const y = p.y - b.y;
 
-  // 全屏时鼠标贴屏幕左缘唤出标签切换侧栏（只有窗口聚焦时才响应，避免在其他窗口/
-  // 屏幕操作时误开）；边沿唤出的侧栏在光标离开面板后自动收起，手动点开的保持原行为。
-  if (windowFullscreen) {
-    if (!sidebarOpen) {
-      const atEdge = x >= -2 && x <= FS_SIDEBAR_EDGE && y >= -2 && y <= b.height + 2;
-      let focused = false;
-      try { focused = mainWindow.isFocused(); } catch {}
-      if (atEdge && focused) {
-        sidebarEdgeDwell += 1;
-        if (sidebarEdgeDwell >= FS_SIDEBAR_DWELL) {
-          sidebarEdgeDwell = 0;
-          try { setSidebarOpen(true, { fromEdge: true }); } catch (_) {}
-        }
-      } else {
-        sidebarEdgeDwell = 0;
-      }
-    } else {
+  // 左缘悬浮侧栏（窗口态 / 全屏态都生效）：光标贴内容区左缘停留两拍即滑出浮层；
+  // 只有窗口聚焦时响应，避免操作别的窗口误触；光标离开面板范围自动收起。
+  let focused = false;
+  try { focused = mainWindow.isFocused(); } catch {}
+  if (sidebarPinned) {
+    sidebarEdgeDwell = 0;
+  } else if (!sidebarPeek) {
+    const edgeTop = chromeHeaderHeight();
+    const atEdge = focused && x >= -2 && x <= SIDEBAR_EDGE_X
+      && y >= edgeTop - 2 && y <= b.height + 2;
+    if (!atEdge) {
+      sidebarEdgeArmed = true;
       sidebarEdgeDwell = 0;
-      if (sidebarEdgeOpened && (x > FS_SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80)) {
-        try { setSidebarOpen(false); } catch (_) {}
+    } else if (sidebarEdgeArmed) {
+      sidebarEdgeDwell += 1;
+      if (sidebarEdgeDwell >= SIDEBAR_EDGE_DWELL) {
+        sidebarEdgeDwell = 0;
+        try { setSidebarState({ peek: true }); } catch (_) {}
       }
     }
   } else {
     sidebarEdgeDwell = 0;
+    if (x > SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80) {
+      try { setSidebarState({ peek: false }); } catch (_) {}
+    }
   }
 
   if (!isChromeOverlay()) return;
@@ -582,20 +616,21 @@ function fsPollTick() {
   }
 }
 
-function startFsPoll() {
-  if (fsPoll) return;
-  fsPoll = setInterval(fsPollTick, 40);
-  if (fsPoll && typeof fsPoll.unref === 'function') fsPoll.unref();
+function startUiPoll() {
+  if (uiPoll) return;
+  uiPoll = setInterval(uiPollTick, 40);
+  if (uiPoll && typeof uiPoll.unref === 'function') uiPoll.unref();
 }
 
-/** 进入全屏浮层布局：页面铺满，头部滑出并交给鼠标热区唤醒。 */
+/** 进入全屏浮层布局：页面铺满（无卡片圆角），头部滑出并交给鼠标热区唤醒。 */
 function enterFsOverlay() {
   if (!mainWindow || mainWindow.isDestroyed() || !pageManager) return;
   fsHeaderShown = false;
   fsRevealArmed = false;
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
   try { if (groupPanel) groupPanel.hide(); } catch (_) {}
-  if (sidebarOpen) { try { setSidebarOpen(false); } catch (_) {} }
+  // 只收起临时悬浮侧栏；固定侧栏是用户显式打开的，保留并继续占一列
+  if (sidebarPeek) { try { setSidebarState({ peek: false }); } catch (_) {} }
   let b;
   try { b = innerContentBounds(); } catch { return; }
   // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画。
@@ -603,10 +638,12 @@ function enterFsOverlay() {
     try { tabBarView.setVisible(true); } catch (_) {}
     try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
   }
-  pageManager._htmlFullscreen = true;
-  try { pageManager._layoutAllViews(b); } catch (_) {}
+  const panels = currentPanels(b); // isChromeOverlay() 已为 true → 浮层几何
+  layoutSidebar(panels.sidebar);
+  applyPageBox(b, panels);
   try { pageManager.afterGeometryChange(); } catch (_) {}
   if (isAlive(tabBarView)) { try { raise(mainWindow, tabBarView); } catch (_) {} }
+  if (sidebarVisible() && isAlive(sidebarView)) { try { raise(mainWindow, sidebarView); } catch (_) {} }
   layoutChromeHandle();
   sendChromeFullscreenState();
   // 滑出动画结束后隐藏视图，鼠标事件重新落回全屏页面
@@ -616,27 +653,22 @@ function enterFsOverlay() {
     if (isAlive(tabBarView)) { try { tabBarView.setVisible(false); } catch (_) {} }
   }, HTML_FS_SLIDE_MS);
   if (fsHideTimer && typeof fsHideTimer.unref === 'function') fsHideTimer.unref();
-  startFsPoll();
 }
 
 /** 退出全屏浮层布局（所有全屏来源都已结束时才调用）。 */
 function leaveFsOverlay() {
   fsHeaderShown = false;
   fsRevealArmed = false;
-  stopFsPoll();
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
-  if (pageManager) pageManager._htmlFullscreen = false;
   if (isAlive(tabBarView)) {
     try { tabBarView.setVisible(!nativeChromeHidden()); } catch (_) {}
   }
   sendChromeFullscreenState();
   layoutWithBanner();
   try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
-  if (sidebarOpen && isAlive(sidebarView)) {
+  if (sidebarVisible() && isAlive(sidebarView)) {
     try { raise(mainWindow, sidebarView); } catch (_) {}
   }
-  // macOS 原生全屏里的视频退出 HTML 全屏后：仍在窗口全屏里，左缘唤侧栏的轮询要续上。
-  if (windowFullscreen) startFsPoll();
 }
 
 function enterHtmlFullscreen(tabId) {
@@ -658,16 +690,17 @@ function leaveHtmlFullscreen() {
 function enterWindowFullscreen() {
   if (windowFullscreen) return;
   windowFullscreen = true;
+  sidebarEdgeDwell = 0;
+  if (sidebarPeek) { try { setSidebarState({ peek: false }); } catch (_) {} }
+  sidebarEdgeArmed = true;
   if (IS_MAC) {
     // 头部两行常驻固定（不隐藏、不走浮层）：全屏时左侧没有常驻三色键，标签行左移；
     // 系统标题栏带悬停顶部时照常自己滑出，不去屏蔽、不让位。
-    // 头部收起状态只在本次全屏里有效，每次进全屏都从"显示"开始；左缘唤侧栏的轮询挂上。
+    // 头部收起状态只在本次全屏里有效，每次进全屏都从"显示"开始。
     fsChromeHidden = false;
-    sidebarEdgeDwell = 0;
     sendChromeFullscreenState();
     layoutWithBanner();
     try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
-    startFsPoll();
     return;
   }
   enterFsOverlay();
@@ -677,10 +710,10 @@ function leaveWindowFullscreen() {
   if (!windowFullscreen) return;
   windowFullscreen = false;
   sidebarEdgeDwell = 0;
+  if (sidebarPeek) { try { setSidebarState({ peek: false }); } catch (_) {} }
+  sidebarEdgeArmed = true;
   if (IS_MAC) {
     fsChromeHidden = false;
-    if (sidebarEdgeOpened) { try { setSidebarOpen(false); } catch (_) {} }
-    if (htmlFsTabId === null) stopFsPoll();
     sendChromeFullscreenState();
     layoutWithBanner();
     try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
@@ -703,18 +736,21 @@ function onHtmlFullscreenChange(tabId, entering) {
   }
 }
 
-// ---- 左侧收藏夹 / 侧栏视图（browser-art .sidebar）----
-function layoutSidebar() {
-  if (!sidebarOpen || !isAlive(sidebarView) || !mainWindow || mainWindow.isDestroyed()) return;
-  let b;
-  try { b = innerContentBounds(); } catch { return; }
-  // 视图铺满整窗：左侧 264px 是侧栏本体，其余透明区域用来接「点侧栏外收起」。
-  // 面板自身仍是 264px（见 sidebar.html），不会挡住整页的可视内容。
-  sidebarView.setBounds({
-    x: 0, y: 0,
-    width: b.width,
-    height: b.height,
-  });
+// ---- 左侧收藏夹 / 侧栏视图 ----
+// 视图矩形就是侧栏卡片本身（唯一公式在 shared/panel_layout.cjs），不再是整窗透明层：
+//   固定侧栏 —— 与页面卡片并列占位，页面卡片让宽；
+//   悬浮侧栏 —— 同一块矩形盖在页面上，不进入页面布局公式。
+// 因为不再有整窗命中层，"点侧栏外关闭"随之消失：固定侧栏只由按钮/× 关，
+// 悬浮侧栏由光标离开面板范围自动收。
+function layoutSidebar(rect) {
+  if (!isAlive(sidebarView) || !mainWindow || mainWindow.isDestroyed()) return;
+  let r = rect;
+  if (!r) {
+    let b;
+    try { b = innerContentBounds(); } catch { return; }
+    r = currentPanels(b).sidebar;
+  }
+  try { sidebarView.setBounds(r); } catch {}
 }
 
 function clearSidebarReclaim() {
@@ -725,7 +761,7 @@ function scheduleSidebarReclaim() {
   clearSidebarReclaim();
   sidebarReclaimTimer = setTimeout(() => {
     sidebarReclaimTimer = null;
-    if (sidebarOpen || !isAlive(sidebarView)) return;
+    if (sidebarVisible() || !isAlive(sidebarView)) return;
     try { detach(mainWindow, sidebarView); } catch {}
     try { sidebarView.webContents.close(); } catch {}
     sidebarView = null;
@@ -750,6 +786,10 @@ function scheduleGroupReclaim() {
   if (typeof groupReclaimTimer.unref === 'function') groupReclaimTimer.unref();
 }
 
+function sidebarVisible() {
+  return sidebarPinned || sidebarPeek;
+}
+
 function ensureSidebarView() {
   if (isAlive(sidebarView)) return sidebarView;
   if (sidebarView) {
@@ -764,68 +804,96 @@ function ensureSidebarView() {
   try { view.setBackgroundColor('#00000000'); } catch {}
   view.webContents.on('did-finish-load', () => {
     if (!isAlive(view)) return;
-    // 边沿唤出的侧栏通常落在「标签页」分段：新视图刚加载完时补发一次选段指令。
-    try { if (sidebarEdgeOpened) view.webContents.send('sidebar:open-tabs'); } catch {}
-    try { view.webContents.send('sidebar:state', { open: sidebarOpen }); } catch {}
+    try { view.webContents.send('sidebar:state', sidebarViewState()); } catch {}
+    // 边沿唤出的悬浮侧栏直接落在「标签页」分段：新视图加载完时补发一次选段指令
+    try { if (sidebarPeek) view.webContents.send('sidebar:open-tabs'); } catch {}
     try { view.webContents.send('sidebar:refresh'); } catch {}
   });
   view.webContents.loadFile(path.join(__dirname, '../renderer/sidebar.html'));
   return view;
 }
 
+/** 侧栏状态快照：tab_bar 看 pinned 显示按钮激活态；sidebar 看 open 播滑入滑出。 */
+function sidebarViewState() {
+  return { open: sidebarVisible(), pinned: sidebarPinned, peek: sidebarPeek };
+}
+
+function notifySidebarView(opts = {}) {
+  if (!isAlive(sidebarView)) return;
+  try {
+    if (sidebarView.webContents.isLoading()) return;
+    sidebarView.webContents.send('sidebar:state', sidebarViewState());
+    if (opts.tabs) sidebarView.webContents.send('sidebar:open-tabs');
+    sidebarView.webContents.send('sidebar:refresh');
+  } catch {}
+}
+
 /** 鼠标移到侧栏按钮上时提前建好并隐藏挂载：首次点击就直接滑出，不闪空档。 */
 function prepareSidebar() {
+  if (sidebarVisible()) return sidebarView; // 已显示（固定/悬浮）时绝不能被预热重新隐藏
   clearSidebarReclaim();
   const view = ensureSidebarView();
   if (!view || !mainWindow || mainWindow.isDestroyed()) return view;
   try { attach(mainWindow, view); } catch {}
   try { view.setVisible(false); } catch {}
-  if (!sidebarOpen) scheduleSidebarReclaim();
+  scheduleSidebarReclaim();
   return view;
 }
 
 function pushSidebarStateToTabBar() {
   if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
-  try { tabBarView.webContents.send('sidebar:state', { open: sidebarOpen }); } catch {}
+  try { tabBarView.webContents.send('sidebar:state', sidebarViewState()); } catch {}
 }
 
-function setSidebarOpen(open, opts = {}) {
-  const next = !!open;
-  if (sidebarHideTimer) { clearTimeout(sidebarHideTimer); sidebarHideTimer = null; }
-  clearSidebarReclaim();
-  if (next) {
-    const wasOpen = sidebarOpen;
-    sidebarOpen = true;
-    sidebarEdgeOpened = !wasOpen && !!(opts && opts.fromEdge);
-    if (sidebarEdgeOpened) sidebarEdgeDwell = 0;
-    const view = ensureSidebarView();
-    if (view && mainWindow && !mainWindow.isDestroyed()) {
-      try { attach(mainWindow, view); } catch {}
-      try { raise(mainWindow, view); } catch {}
-      layoutSidebar();
-      try { view.setVisible(true); } catch {}
-      try {
-        if (!view.webContents.isLoading()) {
-          if (sidebarEdgeOpened) view.webContents.send('sidebar:open-tabs');
-          view.webContents.send('sidebar:state', { open: true });
-          view.webContents.send('sidebar:refresh');
-        }
-      } catch {}
-    }
-  } else {
-    sidebarOpen = false;
-    sidebarEdgeOpened = false;
+/**
+ * 侧栏状态的唯一入口。
+ *   pinned —— 固定：占走一列、页面卡片让宽；只由按钮再点或侧栏 × 关闭。
+ *   peek   —— 悬浮：同一块面板盖在页面上、不占位；光标离开自动收。
+ * 固定优先：两者同时为真时只保留 pinned。可见性变化才重排布局 / 播滑出动画。
+ */
+function setSidebarState(next = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const wasVisible = sidebarVisible();
+  const wasPeek = sidebarPeek;
+  const pinned = next.pinned !== undefined ? !!next.pinned : sidebarPinned;
+  let peek = next.peek !== undefined ? !!next.peek : sidebarPeek;
+  if (pinned) peek = false; // 固定时不需要悬浮层
+  sidebarPinned = pinned;
+  sidebarPeek = peek;
+  if (!peek) {
     sidebarEdgeDwell = 0;
+    if (wasPeek) sidebarEdgeArmed = false; // 先离开左缘热区一次，才允许下一次唤出
+  }
+  const visible = sidebarVisible();
+
+  if (visible) {
+    if (sidebarHideTimer) { clearTimeout(sidebarHideTimer); sidebarHideTimer = null; }
+    clearSidebarReclaim();
+    const view = ensureSidebarView();
+    if (view) { try { attach(mainWindow, view); } catch {} }
+  }
+
+  // 唯一重排入口：固定 -> 页面卡片让宽；悬浮 -> 页面几何不变（只重摆侧栏矩形）
+  layoutWithBanner();
+
+  if (visible) {
     if (isAlive(sidebarView)) {
-      try { sidebarView.webContents.send('sidebar:state', { open: false }); } catch {}
+      try { sidebarView.setVisible(true); } catch {}
+      try { raise(mainWindow, sidebarView); } catch {}
     }
-    sidebarHideTimer = setTimeout(() => {
-      sidebarHideTimer = null;
-      if (sidebarOpen || !isAlive(sidebarView)) return;
-      try { sidebarView.setVisible(false); } catch {}
-      scheduleSidebarReclaim();
-    }, 320);
-    if (typeof sidebarHideTimer.unref === 'function') sidebarHideTimer.unref();
+    notifySidebarView({ tabs: sidebarPeek && !wasPeek });
+  } else if (wasVisible) {
+    notifySidebarView();
+    if (isAlive(sidebarView)) {
+      if (sidebarHideTimer) clearTimeout(sidebarHideTimer);
+      sidebarHideTimer = setTimeout(() => {
+        sidebarHideTimer = null;
+        if (sidebarVisible() || !isAlive(sidebarView)) return;
+        try { sidebarView.setVisible(false); } catch {}
+        scheduleSidebarReclaim();
+      }, SIDEBAR_SLIDE_MS);
+      if (typeof sidebarHideTimer.unref === 'function') sidebarHideTimer.unref();
+    }
   }
   pushSidebarStateToTabBar();
 }
@@ -977,16 +1045,27 @@ function themeStatePayload() {
   return { theme: nativeTheme.shouldUseDarkColors ? 'dark' : 'light' };
 }
 
-function pageBgColor() {
+/**
+ * 窗口底 / 顶栏 / 卡片之间缝隙共用的底色 = ui_tokens.css 的 --chrome
+ * （dark: 4% tint over #141418 → #1D181A；light: → #FAF4EF）。
+ * 必须与 CSS 一致：顶栏和卡片缝共面，页面/侧栏两块圆角卡片才像落在同一张底上。
+ */
+function chromeBgColor() {
+  return nativeTheme.shouldUseDarkColors ? '#1D181A' : '#FAF4EF';
+}
+
+/** 页面画布兜底底色（背板 / 无背景文档）：跟随主题的 --page。 */
+function pageSurfaceColor() {
   return nativeTheme.shouldUseDarkColors ? '#0F0F13' : '#FAF8F4';
 }
 
-// 窗口底色永远跟页面背景：窗口边界/焦点/圆角由各平台系统原生绘制，应用不再画外圈描边。
-// （曾经给无边框窗口留 1px 内缩、用随焦点变化的窗口底色当描边；macOS 深色界面上那是一圈
-// 突兀的亮线，Win11 自带圆角/边框因此显得重复，Linux 各合成器表现也不一致 —— 全平台删掉。）
+// 窗口底与顶栏/卡片缝同色；窗口边界/焦点/圆角由系统原生绘制，不再自绘外圈描边。
 function applyWindowBackdrop() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  try { mainWindow.setBackgroundColor(pageBgColor()); } catch (_) {}
+  try { mainWindow.setBackgroundColor(chromeBgColor()); } catch (_) {}
+  if (pageManager && typeof pageManager.setBackdropBackground === 'function') {
+    try { pageManager.setBackdropBackground(pageSurfaceColor()); } catch (_) {}
+  }
 }
 
 function pushThemeState() {
@@ -1285,8 +1364,12 @@ let wsServer = null;
 let tabBarView = null;
 let groupPanel = null;
 let sidebarView = null;
-let sidebarOpen = false;
-let sidebarEdgeOpened = false; // 侧栏是光标贴屏幕左缘唤出的：光标离开面板即自动收起
+// 侧栏的两种展示是两个独立状态（互斥，实际可见 = pinned || peek）：
+//   pinned —— 点侧栏按钮固定：占走一列，页面卡片让宽；只有再点按钮或点 × 才关。
+//   peek   —— 光标贴内容区左缘唤出的浮层：盖在页面上不占位，光标离开自动收起。
+let sidebarPinned = false;
+let sidebarPeek = false;
+let sidebarEdgeArmed = true;   // 主动关闭后须先离开左缘热区，才允许下一次唤起
 let sidebarEdgeDwell = 0;      // 光标在左缘热区已停留的轮询拍数（防误触）
 let sidebarHideTimer = null;
 let sidebarReclaimTimer = null;
@@ -1299,7 +1382,7 @@ let fsHeaderShown = false;    // 全屏浮层头部当前是否滑下来
 let fsRevealArmed = false;    // 进入全屏后光标已离开顶部热区，到顶边才允许唤出头部
 let fsChromeHidden = false;   // macOS 原生全屏里用户点了"隐藏顶部工具栏"（页面铺满）
 let fsHandleView = null;      // 头部收起后右上角的恢复圆钮（小视图）
-let fsPoll = null;
+let uiPoll = null;            // 统一轮询：左缘唤侧栏（所有模式）+ 浮层头部热区
 let fsHideTimer = null;
 let bookmarkStore = null;
 let lastBookmarksSig = '';
@@ -1494,7 +1577,7 @@ function createWindow() {
     roundedCorners: true,
     transparent: false,
     hasShadow: true,
-    backgroundColor: pageBgColor(),
+    backgroundColor: chromeBgColor(),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
@@ -1517,6 +1600,8 @@ function createWindow() {
   // Init PageManager
   pageManager = PageManager.getInstance(mainWindow);
   applyFrameLayout();
+  // 先把卡片布局算好推给 PageManager，再创建首个标签页，避免首帧按默认几何（整窗）绘制。
+  layoutWithBanner();
   // 收藏夹：JSON 持久化在 userData 下，主进程持有唯一真相。
   bookmarkStore = createBookmarkStore(path.join(config.userDataDir, 'bookmarks.json'));
   lastBookmarksSig = '';
@@ -1671,10 +1756,11 @@ function createWindow() {
     // 必须是**会画帧**的视图：裸 View 的 setBackgroundColor 在 Electron 45 上
     // 不产生合成帧（实测：背板在 z 序里、bounds 也对，加载期照样露出上一页）。
     // 一张只画白的 data URL，一次加载、永不导航，代价约等于零。
+    const backdropColor = pageSurfaceColor();
     const backdrop = createView({ webPreferences: { nodeIntegration: false, contextIsolation: true } });
-    backdrop.setBackgroundColor('#FFFFFF');
-    backdrop.webContents.loadURL('data:text/html,<html><body style="margin:0;background:%23fff"></body></html>').catch(() => {});
-    pageManager.setBackdropView(backdrop);
+    backdrop.setBackgroundColor(backdropColor);
+    backdrop.webContents.loadURL('data:text/html,<html><body style="margin:0;background:' + encodeURIComponent(backdropColor) + '"></body></html>').catch(() => {});
+    pageManager.setBackdropView(backdrop, { color: backdropColor });
   } catch (e) {
     // 背板只是兜底画布：造不出来就退回旧行为，绝不能因此让窗口开不起来。
     recordError('page_backdrop_failed', { error: String((e && e.message) || e) });
@@ -2043,14 +2129,16 @@ function createWindow() {
     mainWindow.close();
   });
 
-  // 左侧收藏夹/侧栏开合 + 右侧更多菜单（菜单展开时临时加高标签栏视图）
+  // 左侧收藏夹/侧栏（状态只有 pinned / peek 两种，见 setSidebarState）
   ipcMain.on('sidebar:toggle', (event) => {
     if (!isTabBarSender(event)) return;
-    setSidebarOpen(!sidebarOpen);
+    setSidebarState({ pinned: !sidebarPinned });
   });
   ipcMain.on('sidebar:close', (event) => {
     try {
-      if (isAlive(sidebarView) && event.sender === sidebarView.webContents) setSidebarOpen(false);
+      if (isAlive(sidebarView) && event.sender === sidebarView.webContents) {
+        setSidebarState({ pinned: false, peek: false });
+      }
     } catch {}
   });
   // 悬停预热：不打开，只提前把视图建好挂好，点击时直接滑出。
@@ -2064,7 +2152,7 @@ function createWindow() {
       if (groupPanel) { groupPanel.preload(); scheduleGroupReclaim(); }
     } catch (_) {}
   });
-  ipcMain.handle('sidebar:get-state', () => ({ open: sidebarOpen }));
+  ipcMain.handle('sidebar:get-state', () => sidebarViewState());
   ipcMain.handle('chrome:fullscreen-state', () => fsChromeState());
   // macOS 原生全屏：头部工具栏里的按钮收起头部；收起的只有右上角恢复圆钮能把头部叫回来。
   ipcMain.on('chrome:hide', (event) => {
@@ -2307,6 +2395,8 @@ function createWindow() {
   // 回来时的页面。它不影响 agent —— agent 从不让这个浮层打开。
   mainWindow.on('blur', () => {
     try { if (groupPanel) groupPanel.hide(); } catch (_) {}
+    // 悬浮侧栏是临时浮层：失焦即收起；固定侧栏不因失焦关闭（只由按钮/× 关）
+    if (sidebarPeek) { try { setSidebarState({ peek: false }); } catch (_) {} }
     scheduleGroupReclaim();
   });
 
@@ -2396,6 +2486,8 @@ function createWindow() {
   // Relaunch is skipped while a human appears to be actively using the window.
   StartNetworkWatchdog();
 
+  // 统一轮询：左缘唤侧栏（所有模式窗口态/全屏态都可用）+ 全屏浮层头部热区
+  startUiPoll();
   showInitialWindow();
 }
 
@@ -2709,8 +2801,8 @@ function refreshTabBar() {
   } finally {
     flightEnd(flight);
   }
-  // 侧栏开着时保持在页面之上，并同步真实标签列表。
-  if (sidebarOpen && isAlive(sidebarView)) {
+  // 侧栏可见时保持在页面之上，并同步真实标签列表。
+  if (sidebarVisible() && isAlive(sidebarView)) {
     try {
       raise(mainWindow, sidebarView);
       sidebarView.webContents.send('sidebar:refresh');
@@ -2898,8 +2990,8 @@ function pushNavState() {
   // 可能已被销毁，但窗口标题仍应反映真实页面）。
   updateWindowTitle();
   pushBookmarksState(false);
-  // 页面切导航时页面视图会被重新置顶；全高侧栏/全屏恢复圆钮开着时要保持压在最上面。
-  if (sidebarOpen && !tabBarMenuHeight && isAlive(sidebarView) && mainWindow && !mainWindow.isDestroyed()) {
+  // 页面切导航时页面视图会被重新置顶；侧栏/全屏恢复圆钮开着时要保持压在最上面。
+  if (sidebarVisible() && !tabBarMenuHeight && isAlive(sidebarView) && mainWindow && !mainWindow.isDestroyed()) {
     try { raise(mainWindow, sidebarView); } catch (_) {}
   }
   if (nativeChromeHidden() && isAlive(fsHandleView) && mainWindow && !mainWindow.isDestroyed()) {
@@ -3171,7 +3263,7 @@ function _finishCleanup() {
     try { sidebarView.webContents.close(); } catch { /* 视图可能已随窗口销毁 */ }
   }
   sidebarView = null;
-  stopFsPoll();
+  stopUiPoll();
   if (isAlive(fsHandleView)) {
     try { fsHandleView.webContents.close(); } catch { /* 视图可能已随窗口销毁 */ }
   }

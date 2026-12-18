@@ -257,8 +257,10 @@ class PageManager {
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
-    // HTML 全屏（视频全屏）时页面铺满整个窗口，头部改由外面做自动隐藏浮层。
-    this._htmlFullscreen = false;
+    // 页面在窗口内容区里的内缩（顶栏 / 卡片外缝 / 固定侧栏 / 底部横幅）。
+    // 唯一计算者是主进程 layoutWithBanner（公式在 shared/panel_layout.cjs），每帧推入；
+    // 这里的默认值只是脱离浏览器壳（单测）时"顶栏下方铺满"的退化几何。
+    this._pageInsets = { left: 0, top: config.tabBarHeight, right: 0, bottom: 0 };
     // 浏览器壳只通过这两个窄回调订阅可见交互；PageManager 不依赖标签栏视图。
     this.onPageFocus = null;
     this.onTabCreated = null;
@@ -266,8 +268,9 @@ class PageManager {
     // 为什么必须有：所有标签页视图都挂在同一块 bounds 上、靠 z 序决定谁可见。
     // 导航刚开始时活动视图可能一帧都不给，合成器就拿**它下面那张视图**的像素
     // 来填 —— 用户看到的是"地址已经是 toutiao，画面还是上一页百度"。
-    // 把一层白板固定在活动页紧下方，"谁可见"就只有一个真相：activeTab。
+    // 把一层底色板固定在活动页紧下方，"谁可见"就只有一个真相：activeTab。
     this._backdrop = null;
+    this._backdropColor = '#FFFFFF'; // 由主进程按当前主题推入（页面卡片圆角处也靠它不露亮边）
     // 人点「+」/关掉最后一页时补出来的那一页开在哪（index.js 注入 START_URL）。
     // 为什么放在这里而不是把 START_URL 传进 closeTab：closeTab 会被 agent、
     // 淘汰、窗口收尾很多条路调用，只有"补一页"这一个动作需要它。
@@ -1611,17 +1614,19 @@ class PageManager {
    * 改一处忘另一处必然漏（历史上就漏过 inset：新建 tab 走的是 _layoutView）。
    */
   _viewBounds(bounds) {
-    // 视频/页面 HTML 全屏时，页面盖住整个窗口（头部是浮在上面的自动隐藏层）。
-    if (this._htmlFullscreen) {
-      return { x: 0, y: 0, width: bounds.width, height: bounds.height };
-    }
-    // `_bottomInset`：窗口底部被别的东西占掉的高度（目前只有主进程异常横幅）。
-    const inset = this._bottomInset || 0;
+    // `_pageInsets` 是页面盒子的唯一来源（主进程按 shared/panel_layout.cjs 算好推入），
+    // 这里只做减法。全屏浮层 / 固定侧栏 / 卡片圆角外缝 / 底部横幅全在这一组数里，
+    // 不再有 `_htmlFullscreen` 之类的旁路分支 —— 别的地方也别再拼第二份公式。
+    const ins = this._pageInsets || { left: 0, top: 0, right: 0, bottom: 0 };
+    const left = Math.max(0, Number(ins.left) || 0);
+    const top = Math.max(0, Number(ins.top) || 0);
+    const right = Math.max(0, Number(ins.right) || 0);
+    const bottom = Math.max(0, Number(ins.bottom) || 0);
     return {
-      x: 0,
-      y: config.tabBarHeight,
-      width: bounds.width,
-      height: Math.max(0, bounds.height - config.tabBarHeight - inset),
+      x: left,
+      y: top,
+      width: Math.max(0, bounds.width - left - right),
+      height: Math.max(0, bounds.height - top - bottom),
     };
   }
 
@@ -1640,7 +1645,7 @@ class PageManager {
     return this._viewBounds(this._windowContentBox());
   }
 
-  /** 主进程按窗口（最大化/还原）更新圆角；所有页面视图与背板同步。 */
+  /** 主进程按当前卡片布局更新页面圆角；所有页面视图与背板同步（浮层模式传 0）。 */
   setFrameRadius(radius) {
     this._frameRadius = Math.max(0, Number(radius) || 0);
     for (const [, view] of this.tabs) this._applyFrameRadius(view);
@@ -1707,16 +1712,35 @@ class PageManager {
    * 紧下面那张视图 —— 原来那就是用户上一个看的页面。现在那里永远是白板。
    * 没注入（单测/老入口）时行为与以前完全一致，不会让调用方必须传它。
    */
-  setBackdropView(view) {
+  setBackdropView(view, opts = {}) {
     this._backdrop = view || null;
+    if (opts && opts.color) this._backdropColor = String(opts.color);
     if (!this._backdrop || !this.window) return false;
     try {
-      if (typeof this._backdrop.setBackgroundColor === 'function') this._backdrop.setBackgroundColor('#FFFFFF');
+      if (typeof this._backdrop.setBackgroundColor === 'function') {
+        this._backdrop.setBackgroundColor(this._backdropColor);
+      }
       this._backdrop.setBounds(this._contentBox());
       this._applyFrameRadius(this._backdrop);
     } catch (_) { /* 老内核没有这个 API / 窗口正在销毁 */ }
     attach(this.window, this._backdrop);
     if (this.activeTab !== null) this._raiseView(this._getView(this.activeTab));
+    return true;
+  }
+
+  /** 主题切换时更新背板底色：与当前主题的页面底色一致（圆角抗锯齿处不露白边）。 */
+  setBackdropBackground(color) {
+    const c = String(color || '');
+    if (!c) return false;
+    this._backdropColor = c;
+    if (!this._backdrop) return true;
+    try {
+      if (typeof this._backdrop.setBackgroundColor === 'function') {
+        this._backdrop.setBackgroundColor(c);
+      }
+      const html = '<html><body style="margin:0;background:' + encodeURIComponent(c) + '"></body></html>';
+      this._backdrop.webContents.loadURL('data:text/html,' + html).catch(() => {});
+    } catch (_) { return false; }
     return true;
   }
 

@@ -20,7 +20,7 @@
   #canopy {
     flex: none; height: 86px;
     display: flex; flex-direction: column;
-    background: color-mix(in srgb, var(--tint) 4%, var(--solid));
+    background: var(--chrome);
     transition: transform .24s cubic-bezier(.22, 1, .36, 1), opacity .2s ease;
     will-change: transform;
   }
@@ -1303,15 +1303,16 @@ if (sideToggleEl) {
   sideToggleEl.addEventListener('click', () => { leaveAddressEdit(); send('sidebar:toggle'); });
   if (ipcRenderer) {
     ipcRenderer.on('sidebar:state', (_e, st) => {
-      const open = !!(st && st.open);
-      sideToggleEl.classList.toggle('is-on', open);
-      sideToggleEl.setAttribute('aria-pressed', open ? 'true' : 'false');
+      // 按钮激活态 = 侧栏是否"固定"（悬浮浮层不点亮按钮；点它会把侧栏固定下来）
+      const pinned = !!(st && st.pinned);
+      sideToggleEl.classList.toggle('is-on', pinned);
+      sideToggleEl.setAttribute('aria-pressed', pinned ? 'true' : 'false');
     });
     Promise.resolve(invoke('sidebar:get-state'))
       .then((st) => {
-        const open = !!(st && st.open);
-        sideToggleEl.classList.toggle('is-on', open);
-        sideToggleEl.setAttribute('aria-pressed', open ? 'true' : 'false');
+        const pinned = !!(st && st.pinned);
+        sideToggleEl.classList.toggle('is-on', pinned);
+        sideToggleEl.setAttribute('aria-pressed', pinned ? 'true' : 'false');
       })
       .catch(() => {});
   }
