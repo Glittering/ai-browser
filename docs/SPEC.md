@@ -543,8 +543,9 @@ handler 只解构了 `url`，页面侧垫片把第三参数接了却不用（形
 ### 应用图标：两条渲染路径必须同尺寸
 
 macOS 应用图标网格（Apple HIG / macOS 26+ Liquid Glass）：**1024×1024 画布，
-824×824 主体居中，四边各留 100px（内容占 80.5%）**；主体是连续曲率 squircle
-（2026-12 实测系统应用 icns 源图：WeChat 80.1%、DeepSeek Harness 80.5%）。
+824×824 主体居中，四边各留 100px（内容占 80.5%）**；主体是圆角矩形，圆角半径 **22.37%**
+边长（对标实测 WorkBuddy 21.8%、DeepSeek 22.3%、Tabbit/Trae ~22.9%；不是 Figma 0.6 延展的
+squircle，见 2026-12-19 圆角轮廓实测）。
 `app.dock.setIcon()` 拿到的是裸 `NSImage`，系统**不**替它补这层网格 —— 直接塞满
 出血的图，Dock 里就比旁边所有图标大一圈；icns 的源图若不带留白也会偏大。
 之前按 86.7% 缩 dock 图时，Dock 里比相邻图标大约 8%，看起来"一会大一会小/发虚"。
@@ -553,7 +554,7 @@ macOS 应用图标网格（Apple HIG / macOS 26+ Liquid Glass）：**1024×1024 
 
 | 产物 | 用途 | 内容占比 |
 |---|---|---|
-| `build/icon.svg` | 母版（1024 满出血，连续曲率 squircle，半径 22.37% 边长、smoothing 0.6） | — |
+| `build/icon.svg` | 母版（1024 满出血，圆角半径 22.37% 边长；对标同弧线） | — |
 | `build/icon.png`（1024，满出血） | Windows/Linux 窗口图标、`build/icon.ico` 的源 | 100% |
 | `build/icon-dock.png`（1024） | `dock.setIcon` 专用（1024 网格画布） | 80.5% ±1.5% |
 | `build/icon.icns`（10 档） | macOS bundle 图标 | 各档 ≈80.5%（小尺寸按 1px 取整放宽） |
