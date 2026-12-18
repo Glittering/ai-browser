@@ -1,0 +1,50 @@
+/* shared/ui_tokens.css — 来自 browser-art 的界面设计 token。
+   亮/暗双主题跟随系统；Windows 使用更小的圆角（与 browser-art 一致）。 */
+:root {
+  color-scheme: light dark;
+  --stage: #E9E6E0;
+  --ink: #1B1B1F;
+  --ink-2: #5A5A64;
+  --ink-3: #8E8E98;
+  --line: rgba(22, 22, 28, .09);
+  --solid: #FAF9F6;
+  --solid-strong: #FDFCFA;
+  --page: #FAF8F4;
+  --card: #FFFFFF;
+  --tint: #FF7A45;
+  --warn: #E0A33E;
+  --ok: #1FA36B;
+  --danger: #E5484D;
+  --tab-radius: 10px;
+  --field-radius: 12px;
+  --radius: 12px;
+  --g-act-bg: #FFFFFF;
+  --g-act-edge: color-mix(in srgb, var(--ink) 9%, transparent);
+  --g-act-shadow: 0 1px 2px rgba(35, 25, 15, .10);
+  --font-ui: -apple-system, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-serif: "Songti SC", "Noto Serif SC", "STSong", Georgia, "Times New Roman", serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --stage: #0A0A0C;
+    --ink: #F3F3F6;
+    --ink-2: #B2B2BD;
+    --ink-3: #7B7B88;
+    --line: rgba(255, 255, 255, .10);
+    --solid: #141418;
+    --solid-strong: #1A1A20;
+    --page: #0F0F13;
+    --card: #17171C;
+    --ok: #6FD39D;
+    --g-act-bg: color-mix(in srgb, var(--ink) 18%, transparent);
+    --g-act-edge: color-mix(in srgb, var(--ink) 14%, transparent);
+    --g-act-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+  }
+}
+
+:root[data-platform="win"] {
+  --tab-radius: 8px;
+  --field-radius: 10px;
+}

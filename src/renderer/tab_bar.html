@@ -2,275 +2,495 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>AI Browser</title>
+<title>BFace</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; overflow: hidden; }
   body {
-    background: #1a1a1a;
-    display: flex;
-    flex-direction: column;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
-    font-size: 12px;
-    color: #ccc;
+    background: transparent;
+    display: flex; flex-direction: column;
+    font-family: var(--font-ui);
+    font-size: 13px;
+    color: var(--ink-2);
     user-select: none;
+    -webkit-font-smoothing: antialiased;
     -webkit-app-region: drag;
   }
-  /* ---- 第一行：tab 条 ---- */
-  #tabs-row { display: flex; align-items: stretch; height: 36px; flex: none; }
-  /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。
-     原来是 overflow:hidden —— 超出部分被裁掉且没有任何滚动途径，标签一多
-     就等于"后半截标签永久不可用"。 */
+  #canopy {
+    flex: none; height: 86px;
+    display: flex; flex-direction: column;
+    background: color-mix(in srgb, var(--tint) 4%, var(--solid));
+    transition: transform .24s cubic-bezier(.22, 1, .36, 1), opacity .2s ease;
+    will-change: transform;
+  }
+  /* 失去焦点时整条 chrome 略微收敛，配合系统边框/阴影让"当前选中窗口"更直观 */
+  html.is-blurred #canopy { opacity: .9; }
+  /* 视频/页面进入全屏：头部默认收起，鼠标到屏幕顶部时滑下，移开后滑上 */
+  html.is-fullscreen #canopy { transform: translateY(-100%); }
+  html.is-fullscreen.chrome-shown #canopy { transform: translateY(0); }
+  #tabs-row, #tabs, #toolbar { -webkit-app-region: drag; }
+  button, input, .tab, .group-box, #new-tab, #new-private, #version, .intent,
+  .ai-wrap, .ai-pop, .traffic i, .caption button, #menu-backdrop, .menu-pop {
+    -webkit-app-region: no-drag;
+  }
+  button, input { font-family: inherit; }
+
+  /* ---- 第一行：标签条 + 窗口按钮（browser-art .shelf）---- */
+  #tabs-row {
+    display: flex; align-items: center; gap: 10px;
+    height: 42px; padding: 0 14px 0 20px; flex: none;
+  }
+  /* 无边框窗口的窗口键：mac 用左侧三色点，Windows 用右侧 caption 三键 */
+  .traffic { display: flex; align-items: center; gap: 8px; padding: 0 4px; flex: none; }
+  .traffic i {
+    display: block; width: 12px; height: 12px; border-radius: 999px; cursor: pointer;
+    box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .14);
+  }
+  .traffic i:nth-child(1) { background: #FF5F57; }
+  .traffic i:nth-child(2) { background: #FEBC2E; }
+  .traffic i:nth-child(3) { background: #28C840; }
+  .caption { display: none; align-items: center; gap: 2px; margin-left: 2px; flex: none; }
+  .caption button {
+    width: 32px; height: 28px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-2); background: transparent; border: 0; padding: 0; cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .caption button:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+  .caption button.close:hover { background: #E5484D; color: #fff; }
+  .caption svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+  html[data-platform="win"] .traffic { display: none; }
+  html[data-platform="win"] .caption { display: flex; }
+  /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。 */
   #tabs {
-    display: flex; flex: 1; min-width: 0;
+    display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0;
     overflow-x: auto; overflow-y: hidden;
-    -webkit-app-region: no-drag;
+    scrollbar-width: none; -ms-overflow-style: none;
+    -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent 100%);
   }
-  /* 细滚动条：既提示"还有更多标签"，又不占视觉高度 */
-  #tabs::-webkit-scrollbar { height: 3px; }
-  #tabs::-webkit-scrollbar-track { background: transparent; }
-  #tabs::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 2px; }
-  #tabs::-webkit-scrollbar-thumb:hover { background: #4d4d4d; }
+  #tabs::-webkit-scrollbar { display: none; }
+  /* 溢出时才让标签条接管鼠标（否则空白处仍可拖动窗口）：按住左右拖即可横向滑动 */
+  #tabs.is-scrollable { -webkit-app-region: no-drag; }
+  #tabs.is-dragging { cursor: grabbing; }
+  #tabs.is-dragging .tab, #tabs.is-dragging .group-box { transition: none; }
+  .tab.is-dragging, .group-box.is-dragging {
+    position: relative; z-index: 2; opacity: .92;
+    box-shadow: 0 6px 16px -8px rgba(0, 0, 0, .4),
+      0 0 0 1px color-mix(in srgb, var(--tint) 38%, transparent);
+  }
   .tab {
-    display: flex; align-items: center;
-    /* flex:none：不参与收缩。否则标签会被一路压到 min-width 再溢出，
-       配合滚动后应该保持各自宽度、让容器去滚。 */
-    flex: none;
-    max-width: 200px; min-width: 80px; padding: 0 12px; height: 36px;
-    cursor: pointer; border-right: 1px solid #2a2a2a;
-    transition: background 0.15s;
-    -webkit-app-region: no-drag;
+    flex: 0 0 auto; display: flex; align-items: center; gap: 4px;
+    height: 32px; min-width: 0; max-width: 180px;
+    padding: 0 10px 0 6px; border-radius: var(--tab-radius);
+    white-space: nowrap; color: var(--ink-2); font-size: 13px; font-weight: 500;
+    cursor: pointer;
+    transition: background .2s ease, color .2s ease, box-shadow .2s ease;
   }
-  .tab:hover { background: #2a2a2a; }
-  .tab.active { background: #2d2d30; color: #fff; border-bottom: 2px solid #007acc; }
-  .tab-title {
-    flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    margin-right: 8px;
+  .tab:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
+  .tab.active {
+    background: var(--ink); color: var(--page); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .18);
   }
+  .tab-ico {
+    position: relative; flex: 0 0 auto; width: 20px; height: 20px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background .15s ease;
+  }
+  .fav {
+    position: relative; flex: 0 0 auto; width: 14px; height: 14px; border-radius: 4px;
+    background: linear-gradient(135deg, var(--f1, #888), var(--f2, #555));
+    box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .15);
+    display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+    transition: opacity .12s ease;
+  }
+  .fav.has-img { background: transparent; box-shadow: none; }
+  .fav.has-img .fav-l { display: none; }
+  .fav img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .fav-l { font: 600 8px/1 var(--font-mono); color: #fff; letter-spacing: 0; user-select: none; }
+  html[data-platform="win"] .fav { border-radius: 3px; }
   .tab-close {
-    width: 16px; height: 16px; display: flex; align-items: center;
-    justify-content: center; border-radius: 3px; font-size: 14px; color: #666;
-    cursor: pointer; flex: none;
+    position: absolute; inset: 0; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 6px; color: var(--ink-2); opacity: 0; cursor: pointer;
+    transition: opacity .12s ease, color .12s ease;
   }
-  .tab-close:hover { background: #3a3a3a; color: #fff; }
-  #new-tab {
-    width: 36px; height: 36px; display: flex; align-items: center;
-    justify-content: center; font-size: 20px; cursor: pointer; color: #888;
-    -webkit-app-region: no-drag; flex: none;
+  .tab-close svg { display: block; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; pointer-events: none; }
+  .tab-ico:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+  .tab:hover .fav { opacity: 0; }
+  .tab:hover .tab-close { opacity: 1; }
+  .tab.active .tab-close { color: color-mix(in srgb, var(--page) 72%, transparent); }
+  .tab.active .tab-ico:hover { background: color-mix(in srgb, var(--page) 18%, transparent); }
+  /* 暗色主题：普通激活标签改用浅色半透明底（browser-art 深色方言） */
+  @media (prefers-color-scheme: dark) {
+    .tab.active:not(.in-group) {
+      background: color-mix(in srgb, var(--ink) 18%, transparent);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, .35), inset 0 0 0 1px color-mix(in srgb, var(--ink) 12%, transparent);
+    }
+    .tab.active:not(.in-group) .tab-flag { color: color-mix(in srgb, var(--ink) 60%, transparent); }
+    .tab.active:not(.in-group) .tab-close { color: color-mix(in srgb, var(--ink) 64%, transparent); }
+    .tab.active:not(.in-group) .tab-ico:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+    .tab.active:not(.in-group) .tab-flag.is-loading .spin {
+      border-color: color-mix(in srgb, var(--ink) 18%, transparent);
+      border-top-color: var(--ink-2);
+    }
   }
-  #new-tab:hover { background: #2a2a2a; color: #fff; }
-  /* 「+无痕」：开一个独立的组 + 一份内存里的 cookie 罐（关掉即清空）。
-     放在 + 右边而不是藏进右键菜单里 —— 它是**开页**动作的变体，藏起来就没人发现。 */
-  #new-private {
-    width: 32px; height: 36px; display: flex; align-items: center;
-    justify-content: center; cursor: pointer; color: #6f6f78;
-    -webkit-app-region: no-drag; flex: none;
+  /* 文字垂直居中：行高与标签等高，图标/标记交给父级 flex 居中 */
+  .tab-title {
+    flex: 0 1 auto; min-width: 0; height: 32px; line-height: 32px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  #new-private:hover { background: #2a2a2a; color: #cfcfd6; }
-  #new-private svg { width: 16px; height: 16px; display: block; }
-  .tab-id { color: #555; font-size: 10px; margin-right: 4px; flex: none; }
+  /* 标签最右侧状态标记：加载小圈 / 正在播放音频的三根竖条（browser-art .tab-flag） */
+  .tab-flag {
+    flex: 0 0 auto; width: 14px; height: 14px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-3);
+  }
+  .tab.active .tab-flag { color: color-mix(in srgb, var(--page) 62%, transparent); }
+  .tab-flag.is-loading .spin {
+    display: block; width: 10px; height: 10px; border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--ink) 18%, transparent);
+    border-top-color: var(--ink-2);
+    animation: tab-spin .8s linear infinite;
+  }
+  .tab.active .tab-flag.is-loading .spin {
+    border-color: color-mix(in srgb, var(--page) 24%, transparent);
+    border-top-color: var(--page);
+  }
+  @keyframes tab-spin { to { transform: rotate(360deg); } }
+  .tab-flag.is-audio { position: relative; gap: 1.5px; cursor: pointer; }
+  .tab-flag.is-audio:hover { color: var(--ink); }
+  .tab.active .tab-flag.is-audio:hover { color: var(--page); }
+  .tab-flag.is-audio i {
+    display: block; width: 2px; border-radius: 2px; background: currentColor;
+    transition: opacity .15s ease;
+  }
+  .tab-flag.is-audio i:nth-child(1) { height: 6px; }
+  .tab-flag.is-audio i:nth-child(2) { height: 10px; }
+  .tab-flag.is-audio i:nth-child(3) { height: 7px; }
+  /* 静音态：竖条变暗并划一道斜线，点一下恢复声音 */
+  .tab-flag.is-audio.is-muted i { opacity: .32; }
+  .tab-flag.is-audio.is-muted::after {
+    content: ''; position: absolute; left: 50%; top: 50%;
+    width: 14px; height: 1.5px; border-radius: 2px;
+    background: currentColor; transform: translate(-50%, -50%) rotate(-45deg);
+  }
 
-  /* ---- agent 分组 ----
-     一个 agent 的一组标签页折叠成一个 pill（带组色和页数）。
-     悬停 → 弹出**竖向浮层**列出这组的页面；点击 → 缩略图宫格。
+  #new-tab, #new-private {
+    flex: none; width: 26px; height: 26px; border-radius: var(--tab-radius);
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-2); background: transparent; cursor: pointer;
+    font-size: 16px; line-height: 1; transition: background .2s ease, color .2s ease;
+  }
+  #new-tab:hover, #new-private:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+  #new-tab svg, #new-private svg {
+    width: 15px; height: 15px; display: block; fill: none; stroke: currentColor;
+    stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round;
+  }
 
-     为什么不在标签条里就地横向摊开（2026-12-01 改掉）：
-       1. 摊开是横向的，一组 8 页就能把标签条挤满，别的组和人的页被推到滚动区外；
-       2. 摊开只给标题，标题一样的两页永远分不出来 —— 就是"挨个盲目找"的来源。
-     浮层是独立视图（main/group_panel.js），不占标签栏这 74px 的高度，也不推
-     页面视图的几何 —— 那正是本项目历史上闪烁/几何脱节的来源。 */
-  /* ---- 标签组：一块"组"里装着"页"（2026-12-05 第三版，用户选定 A 文件夹）----
-     前两版都不对：第一版 pill 与页并排（像两个按钮），第二版把页缩进成小卡片
-     嵌在底纹里（chip 套 chip，更别扭）。用户原话是「应该是标签组包含着后边的
-     网页标签的感觉」—— 所以让**组的边界真实包住页**：
-       · `.group-box` 是一块圆角底纹（组色 13%），组名/页数/＋ 与页都在里面；
-       · 页**全高**落在底纹上（不缩进、不复用卡片外观），只用一条 1px 分隔线
-         把"组的标签"和"组里的页"分开；
-       · 激活不再靠描边，而是同一套语言的加重：底纹 22% + 底部 3px 组色通条 +
-         组名变白加粗 + 页数变白。
-     这一版没有"第二个圆角块"，所以不会再读成"按钮里套按钮"。 */
+  /* ---- 标签组（browser-art .group-box / .group-pill / .g-mark）---- */
   .group-box {
-    position: relative; display: flex; align-items: stretch; flex: none;
-    height: 36px; margin: 0 2px; border-radius: 8px;
-    overflow: hidden;                 /* 底纹跟着圆角走，页的右端被圆角裁齐 */
-    -webkit-app-region: no-drag;
+    position: relative; flex: 0 0 auto; display: flex; align-items: center; gap: 2px;
+    height: 32px; padding: 0 3px; border-radius: 9px;
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 4%, transparent);
+    overflow: hidden; transition: background .2s ease; cursor: default;
   }
-  .group-box::before {
-    content: ''; position: absolute; inset: 0;
-    background: var(--g, #666); opacity: 0.13; pointer-events: none;
-  }
-  .group-box > * { position: relative; z-index: 1; }  /* 标签与页浮在底纹上 */
-  .group-box.open::before { opacity: 0.18; }
-  .group-box.is-active::before { opacity: 0.22; }
-  .group-box.is-active { box-shadow: inset 0 -3px 0 var(--g, #666); }
-
+  .group-box.open { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+  .group-box.is-active { background: color-mix(in srgb, var(--ink) 13%, transparent); }
   .group-pill {
-    display: flex; align-items: center; gap: 6px; flex: none;
-    height: 36px; padding: 0 8px 0 8px; cursor: pointer;
-    background: transparent; max-width: 190px;
+    flex: none; display: inline-flex; align-items: center; gap: 6px;
+    height: 28px; max-width: 150px; padding: 0 5px 0 6px;
+    border-radius: 7px; cursor: pointer; background: transparent; line-height: 1;
+    transition: background .18s ease;
   }
-  .group-pill:hover { background: rgba(255, 255, 255, 0.05); }
-  /* 组首页数徽标 —— **一个圆形计数**（2026-12-05 第四版）。
-     它同时回答两个问题：「这一组有几页」「这是哪一组」（颜色）。
-     以前是"8px 的组色圆点 + 右边另一个数字"，两处信息各说一半：无痕组的灰点
-     既不是状态灯也不像按钮，用户原话是「灰色的圆点是什么意思，这个看不明白」。
-     现在数字进圆圈，圆点与数字合并成一个元素。
-     - 有归属（agent）的组：实心 + 组色 → 一眼看出是哪一家的。
-     - 无痕组：**空心环**（没有组色 = 没有归属）。实心灰会被读成"禁用状态"。
-     - 悬停整组：同一个 20px 位置换成 ×，点一下关掉整组（macOS 关窗口的直觉），
-       位置不变所以不会跳。
-  */
+  .group-pill:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+  /* 页数徽标：组色描边环；悬停整组变 × 关整组 */
   .g-badge {
-    width: 20px; height: 20px; flex: none; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 10.5px; font-weight: 600; line-height: 1; color: #fff;
-    box-sizing: border-box; -webkit-app-region: no-drag; cursor: pointer;
-    background: color-mix(in srgb, var(--g, #8f8f96) 30%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--g, #8f8f96) 62%, transparent);
-    transition: background 0.12s, box-shadow 0.12s;
+    position: relative; flex: none; width: 14px; height: 14px; border-radius: 4px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: var(--font-mono); font-weight: 600; line-height: 1; font-size: 10px;
+    color: color-mix(in srgb, var(--g, #8f8f96) 72%, var(--ink));
+    background: transparent;
+    border: 1px solid color-mix(in srgb, var(--g, #8f8f96) 55%, var(--line));
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
   }
   .g-badge.is-hollow {
-    background: transparent;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.30);
-    color: #dcdce4;
+    border-color: color-mix(in srgb, var(--ink) 34%, transparent);
+    color: var(--ink-2);
   }
   .group-box.is-active .g-badge.is-hollow {
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.48); color: #fff;
+    border-color: color-mix(in srgb, var(--ink) 52%, transparent);
+    color: var(--ink);
   }
-  .g-badge.full {
-    background: #3a2f1e; box-shadow: inset 0 0 0 1px #e0a05c; color: #f0b46a;
-  }
-  /* × 用两条 SVG 线画，不用字符：字符 ×（&times;）的基线让它落在圆里**偏下**
-     （2026-12-05 用户指出"不太够居中、有点靠下"），而 SVG 的 (5,5) 就是几何
-     中心 —— 换字体、换字号、换 DPR 都不会跑。 */
-  .g-badge .g-x { display: none; width: 9px; height: 9px; color: #e4e4ea; }
+  .g-badge.full { background: #3a2f1e; border-color: #e0a05c; color: #f0b46a; }
+  .g-badge .g-x { display: none; width: 8px; height: 8px; color: #fff; }
   .g-badge .g-x svg { display: block; width: 100%; height: 100%; }
   .g-badge .g-x path { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
-  /* 悬停整组：数字淡出、× 淡入（同一个位置，不跳）。 */
   .group-box:hover .g-badge {
-    background: rgba(255, 255, 255, 0.14);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+    border-color: color-mix(in srgb, var(--ink) 24%, transparent);
+    color: var(--ink);
   }
   .group-box:hover .g-badge .g-num { display: none; }
   .group-box:hover .g-badge .g-x { display: flex; align-items: center; justify-content: center; }
-  /* 真的指到 × 上才变红：整组关闭是不可撤销的，给一次确认感（不是弹窗）。 */
-  .group-box .g-badge:hover {
-    background: #d9534f; box-shadow: inset 0 0 0 1px #d9534f;
-  }
+  .group-box:hover .g-badge:hover { background: var(--danger); border-color: var(--danger); }
   .group-box .g-badge:hover .g-x { color: #fff; }
   .g-label {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 11px; color: #b8b8c0; max-width: 110px;
+    height: 28px; line-height: 28px;
+    font-size: 12px; letter-spacing: .02em; color: var(--ink-2); max-width: 110px;
   }
-  .group-box.open .g-label { color: #e2e2e8; }
-  .group-box.is-active .g-label { color: #fff; font-weight: 600; }
-  /* pill 上直接开一页（= 组名 · 页数 · ＋）。以前只能先悬停/点开浮层再按
-     底部的「＋新建一页」—— 两步，而且浮层会盖住刚开的那页。 */
+  .group-box .g-label { font-size: 13px; font-weight: 600; letter-spacing: .01em; color: var(--ink); }
   .g-add {
-    flex: none; width: 17px; height: 17px; border-radius: 4px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 13px; line-height: 1; color: #a8a8b2; background: rgba(255, 255, 255, 0.08);
-    cursor: pointer; -webkit-app-region: no-drag;
+    flex: none; width: 18px; height: 18px; border-radius: 5px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; line-height: 1; color: var(--ink-3); background: transparent;
+    cursor: pointer; transition: background .18s ease, color .18s ease;
   }
-  .g-add:hover { background: rgba(255, 255, 255, 0.20); color: #fff; }
-  .group-box.is-active .g-add { color: #e8e8ee; background: rgba(255, 255, 255, 0.13); }
-  /* 组里正在看的那一页：全高，落在组底纹上；与组标签之间一条 1px 分隔线。
-     它的"当前"由"在亮起来的组底纹里 + 组色通条"表达，不需要再叠一层卡片底。
-     注意 border-bottom: 0 —— 普通激活页那条蓝线在这里会和组色通条打架。 */
+  .g-add:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
   .tab.in-group {
-    position: relative;
-    height: 36px; padding: 0 6px 0 10px; max-width: 200px;
-    border-right: none; border-bottom: 0;
-    border-left: 1px solid rgba(255, 255, 255, 0.10);
-    background: transparent; color: #fff;
+    height: 28px; padding: 0 8px 0 5px; border-radius: 7px;
+    background: transparent; color: var(--ink-2);
   }
-  .tab.in-group:hover { background: rgba(255, 255, 255, 0.06); }
+  .tab.in-group .tab-title { height: 28px; line-height: 28px; }
+  .tab.in-group:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
+  .tab.in-group.active {
+    background: var(--g-act-bg); color: var(--ink);
+    box-shadow: var(--g-act-shadow), inset 0 0 0 1px var(--g-act-edge);
+  }
+  .tab.in-group.active .tab-close,
+  .tab.in-group.active .tab-flag { color: color-mix(in srgb, var(--ink) 58%, transparent); }
+  .tab.in-group.active .tab-ico:hover { background: color-mix(in srgb, var(--ink) 9%, transparent); }
 
-  /* ---- 第二行：工具栏（地址栏 + 导航按钮）---- */
+  /* ---- 第二行：工具栏（browser-art .toolbar）---- */
   #toolbar {
-    display: flex; align-items: center; gap: 6px;
-    height: 38px; padding: 0 8px; flex: none;
-    background: #202021; border-bottom: 1px solid #333;
+    display: flex; align-items: center; gap: 10px;
+    height: 44px; padding: 0 14px 0 20px; flex: none;
+    border-top: 1px solid color-mix(in srgb, var(--ink) 6%, transparent);
+    border-bottom: 1px solid var(--line);
   }
-  .nav-btn {
-    width: 30px; height: 26px; display: flex; align-items: center;
-    justify-content: center; border: none; border-radius: 4px;
-    background: transparent; color: #bbb; font-size: 14px; cursor: pointer;
-    -webkit-app-region: no-drag; flex: none; padding: 0;
-    font-family: inherit;
+  .nav { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  .iconbtn {
+    flex: 0 0 auto; width: 30px; height: 30px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid transparent; border-radius: var(--field-radius);
+    background: transparent; color: var(--ink-2); cursor: pointer; padding: 0;
+    transition: background .2s ease, color .2s ease, border-color .2s ease;
   }
-  .nav-btn:hover:not(:disabled) { background: #3a3a3a; color: #fff; }
-  .nav-btn:disabled { color: #4a4a4a; cursor: default; }
+  .iconbtn svg {
+    display: block; width: 15px; height: 15px; fill: none; stroke: currentColor;
+    stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .iconbtn:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
+  .iconbtn:disabled { color: var(--ink-3); opacity: .42; cursor: default; }
+  .side-toggle {
+    border-color: var(--line);
+    background: color-mix(in srgb, var(--ink) 3%, transparent);
+    color: var(--ink);
+  }
+  .side-toggle:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+  .side-toggle.is-on {
+    background: color-mix(in srgb, var(--tint) 16%, transparent);
+    border-color: color-mix(in srgb, var(--tint) 45%, var(--line));
+  }
+  .iconbtn.is-on { background: color-mix(in srgb, var(--tint) 16%, transparent); border-color: color-mix(in srgb, var(--tint) 45%, var(--line)); color: var(--ink); }
+  /* 收藏态只体现为实心五角星，常驻底色会让人误以为还没点 */
+  #bookmarkBtn { color: var(--ink-2); }
+  #bookmarkBtn:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
+  #bookmarkBtn.is-on { background: transparent; border-color: transparent; color: var(--ink); }
+  #bookmarkBtn.is-on:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+  #bookmarkBtn.is-on svg { fill: currentColor; stroke: currentColor; }
+  .intent {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+    height: 34px; padding: 0 5px 0 14px; border-radius: var(--field-radius);
+    border: 1px solid color-mix(in srgb, var(--tint) 26%, var(--line));
+    background: var(--solid-strong);
+    transition: border-color .2s ease, box-shadow .2s ease, background .3s ease;
+  }
+  .intent:hover { border-color: color-mix(in srgb, var(--tint) 45%, var(--line)); }
+  .intent:focus-within {
+    border-color: color-mix(in srgb, var(--tint) 45%, var(--line));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--tint) 14%, transparent);
+  }
+  .key {
+    flex: 0 0 auto; display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
+    border-radius: 6px; background: var(--ink); color: var(--page);
+    font-size: 11px; font-weight: 600; letter-spacing: .02em; white-space: nowrap;
+  }
   #addr {
-    flex: 1; min-width: 0; height: 26px;
-    background: #3c3c3c; border: 1px solid #3c3c3c; border-radius: 4px;
-    color: #e8e8e8; padding: 0 10px; font-size: 12px; font-family: inherit;
-    -webkit-app-region: no-drag;
+    flex: 1; min-width: 0; height: 100%; border: 0; outline: none; padding: 0;
+    background: transparent; color: var(--ink-2); font-size: 13px;
   }
-  #addr:focus { outline: none; border-color: #007acc; background: #2d2d2d; }
-  #status {
-    font-size: 11px; color: #777; flex: none; max-width: 260px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  #addr:focus { color: var(--ink); }
+  #addr::placeholder { color: var(--ink-3); }
+  /* 地址栏右侧 AI 搜索：平时显示默认平台 logo，悬停弹出平台切换浮框（browser-art .ai-*） */
+  .ai-wrap { position: relative; display: inline-flex; flex: 0 0 auto; }
+  .ai-btn {
+    flex: 0 0 auto; width: 26px; height: 26px; border-radius: 8px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    transition: background .15s ease, color .15s ease;
   }
-  #status.busy { color: #e0a33e; }
-  /* 「已下载 xxx」回执：页面里发起的下载（点导出、点附件）完成后出现在这里。
-     没有它的年代，文件悄悄落到下载目录，界面上零回执 —— 人只能认为"没反应"。 */
-  #receipt {
-    display: none; align-items: center; gap: 6px;
-    height: 26px; padding: 0 9px; border-radius: 4px; flex: none;
-    background: #24361f; color: #a8d58c; font-size: 11px;
-    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    cursor: pointer; -webkit-app-region: no-drag;
+  .ai-btn:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+  .ai-logo {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: 50%; overflow: hidden;
   }
-  #receipt.on { display: flex; }
-  #receipt:hover { background: #2f4629; }
-  #downloads { position: relative; }
+  .ai-logo img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .ai-pop {
+    position: absolute; top: 100%; right: -4px; z-index: 70; padding-top: 8px;
+    opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(-4px);
+    transition: opacity .15s ease, transform .15s ease, visibility .15s;
+  }
+  .ai-wrap.is-open .ai-pop { opacity: 1; visibility: visible; pointer-events: auto; transform: none; }
+  .ai-card {
+    display: flex; flex-direction: column; align-items: stretch; gap: 2px;
+    min-width: 132px; padding: 5px; border-radius: 12px;
+    background: var(--solid-strong); border: 1px solid var(--line);
+    box-shadow: 0 18px 40px -22px rgba(0, 0, 0, .4);
+  }
+  .ai-opt {
+    display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px 0 7px;
+    border: 0; border-radius: 8px; background: transparent; text-align: left;
+    font-size: 12px; color: var(--ink-2); white-space: nowrap; cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .ai-opt:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
+  .ai-opt.is-on { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); font-weight: 600; }
+  .actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  /* ---- 更多菜单（browser-art 浮层语气）---- */
+  #menu-backdrop { display: none; position: absolute; inset: 0; z-index: 40; }
+  body.menu-open #menu-backdrop { display: block; }
+  .menu-pop {
+    display: none; position: absolute; top: 90px; right: 14px; z-index: 45;
+    width: 232px; padding: 6px;
+    background: var(--solid-strong); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 18px 40px -22px rgba(0, 0, 0, .4);
+  }
+  body.menu-open .menu-pop { display: block; }
+  .menu-item {
+    display: flex; align-items: center; gap: 10px; width: 100%; height: 34px;
+    padding: 0 10px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--ink-2); font-size: 13px; text-align: left; cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .menu-item:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
+  .menu-item svg {
+    width: 15px; height: 15px; flex: 0 0 auto; fill: none; stroke: currentColor;
+    stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .menu-item .mi-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .menu-item .menu-value { flex: 0 0 auto; font-size: 11.5px; color: var(--ink-3); font-family: var(--font-mono); }
+  .menu-item .menu-value.has-update { color: var(--tint); font-weight: 600; }
+  .menu-sep { height: 1px; background: var(--line); margin: 4px 6px; }
   #downloads-count {
-    position: absolute; top: 0; right: -1px; min-width: 13px; height: 13px;
-    padding: 0 3px; border-radius: 7px; background: #c75b55; color: #fff;
-    font-size: 9px; line-height: 13px; text-align: center;
+    flex: 0 0 auto; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+    background: var(--danger); color: #fff; font-size: 10px; line-height: 16px;
+    text-align: center; font-family: var(--font-ui);
   }
   #downloads-count:empty { display: none; }
-  /* 版本号 / 更新提示：工具条最右侧的小字。版本值由主进程给（shared/version.js
-     是唯一来源），这里不硬编码。有新版时变成 "v当前 → v新版" 并高亮，
-     点击前往官方 Releases；平时点击触发一次手动检查。 */
-  #version {
-    flex: none; font-size: 11px; line-height: 26px; color: #6f6f78;
-    padding: 0 4px; border-radius: 4px; cursor: pointer;
-    -webkit-app-region: no-drag; user-select: none; white-space: nowrap;
+  #status {
+    min-height: 0; padding: 0 10px; font-size: 11.5px; line-height: 1.6; color: var(--ink-3);
+    overflow-wrap: anywhere;
   }
-  #version:hover { color: #cfcfd6; background: rgba(255, 255, 255, 0.06); }
-  #version.has-update { color: #f0b46a; font-weight: 600; }
-  #version.has-update:hover { color: #ffd08a; background: rgba(240, 180, 106, 0.12); }
-  #version:empty { display: none; }
+  #status:empty { display: none; }
+  #status.busy { color: var(--warn); }
 </style>
 </head>
 <body>
-<div id="tabs-row">
-  <div id="tabs"></div>
-  <div id="new-tab" title="新建标签页">+</div>
-  <!-- 无痕组：独立 cookie 罐，关掉就没了（不落磁盘、不写注册表） -->
-  <div id="new-private" title="新建无痕组：独立 cookie，与本窗口其他页互不相通，关闭即清空">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M3 13h18"/><path d="M5 13l1.6-4.6A2 2 0 0 1 8.5 7h7a2 2 0 0 1 1.9 1.4L19 13"/>
-      <circle cx="7" cy="16.5" r="2.5"/><circle cx="17" cy="16.5" r="2.5"/><path d="M9.5 16.5h5"/>
-    </svg>
+<div id="canopy">
+  <div id="tabs-row">
+    <div class="traffic" aria-hidden="true">
+      <i id="traffic-close" title="关闭"></i>
+      <i id="traffic-min" title="最小化"></i>
+      <i id="traffic-max" title="最大化"></i>
+    </div>
+    <div id="tabs"></div>
+    <div id="new-tab" title="新建标签页" aria-label="新建标签页">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+    </div>
+    <!-- 无痕组：独立 cookie 罐，关掉就没了（不落磁盘、不写注册表） -->
+    <div id="new-private" title="新建无痕组：独立 cookie，与本窗口其他页互不相通，关闭即清空" aria-label="新建无痕组">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2.4 5.1a1.6 1.6 0 0 1 1.6-1.6h2.5l1.3 1.5h4.2a1.6 1.6 0 0 1 1.6 1.6v4.7a1.6 1.6 0 0 1-1.6 1.6H4a1.6 1.6 0 0 1-1.6-1.6z"/>
+        <path d="M8 7.6v3.2M6.4 9.2h3.2"/>
+      </svg>
+    </div>
+    <div class="caption">
+      <button id="win-min" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M1 5.5h9"/></svg>
+      </button>
+      <button id="win-max" title="最大化" aria-label="最大化">
+        <svg viewBox="0 0 11 11" aria-hidden="true"><rect x="1.5" y="1.5" width="8" height="8" rx="1.2"/></svg>
+      </button>
+      <button id="win-close" class="close" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M1.5 1.5l8 8M9.5 1.5l-8 8"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="toolbar">
+    <button class="iconbtn side-toggle" id="sideToggle" title="收藏夹 / 侧栏" aria-label="开合收藏夹侧栏" aria-pressed="false">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.4" width="12.4" height="11.2" rx="2.6"/><path d="M6.2 2.4v11.2"/></svg>
+    </button>
+    <div class="nav">
+      <button class="iconbtn" id="back" title="后退" disabled aria-label="后退">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 3.4 5.2 8l4.6 4.6"/></svg>
+      </button>
+      <button class="iconbtn" id="forward" title="前进" disabled aria-label="前进">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.4 10.8 8l-4.6 4.6"/></svg>
+      </button>
+      <button class="iconbtn" id="reload" title="刷新" aria-label="刷新">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54"/><path d="M13 2.8v3h-3"/></svg>
+      </button>
+      <button class="iconbtn" id="stop" title="停止加载" disabled aria-label="停止加载">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="intent" id="intent">
+      <span class="key" id="keyHint">Ctrl L</span>
+      <input id="addr" type="text" placeholder="搜索或输入指令" spellcheck="false" autocomplete="off">
+      <span class="ai-wrap" id="aiWrap">
+        <button class="ai-btn" id="aiBtn" type="button" title="AI 搜索" aria-label="AI 搜索，悬停切换平台" aria-haspopup="true"></button>
+        <div class="ai-pop" id="aiPop" role="menu"><div class="ai-card" id="aiCard"></div></div>
+      </span>
+    </div>
+    <div class="actions">
+      <button class="iconbtn" id="bookmarkBtn" title="收藏" aria-label="收藏" aria-pressed="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.5l-3.6 1.9.7-4L2.2 6.6l4-.6z"/></svg>
+      </button>
+      <!-- 浅色 / 深色切换（browser-art themeBtn） -->
+      <button class="iconbtn" id="themeBtn" title="切换浅色或深色外观" aria-label="切换浅色或深色外观" aria-pressed="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="M8 2.8a5.2 5.2 0 0 1 0 10.4Z" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button class="iconbtn" id="moreBtn" title="更多" aria-label="更多" aria-expanded="false" aria-haspopup="menu">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none"/></svg>
+      </button>
+    </div>
   </div>
 </div>
 
-<div id="toolbar">
-  <button class="nav-btn" id="back"    title="后退" disabled>&#8592;</button>
-  <button class="nav-btn" id="forward" title="前进" disabled>&#8594;</button>
-  <button class="nav-btn" id="reload"  title="刷新">&#8635;</button>
-  <button class="nav-btn" id="stop"    title="停止加载" disabled>&times;</button>
-  <input id="addr" type="text" placeholder="输入网址，回车打开" spellcheck="false" autocomplete="off">
+<div id="menu-backdrop"></div>
+<div class="menu-pop" id="menu-pop" role="menu" aria-hidden="true">
+  <button class="menu-item" id="downloads" title="下载记录" role="menuitem">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v7"/><path d="M5 6.8 8 9.8l3-3"/><path d="M2.8 12.4h10.4"/></svg>
+    <span class="mi-label">下载记录</span>
+    <span id="downloads-count"></span>
+  </button>
   <!-- 当前页是一份"本来会被下载、被救回来显示"的文档（图片/视频/音频/PDF）时才出现 -->
-  <button class="nav-btn" id="dl" title="下载当前媒体文件" style="display:none">&#8595;</button>
-  <button class="nav-btn" id="downloads" title="下载记录">&#8681;<span id="downloads-count"></span></button>
-  <span id="receipt" title="点击在文件夹中显示"></span>
-  <span id="status"></span>
-  <span id="version" title=""></span>
+  <button class="menu-item" id="dl" title="下载当前媒体文件" style="display:none" role="menuitem">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v7.4"/><path d="M4.8 7.4 8 10.6l3.2-3.2"/><path d="M3 13.2h10"/></svg>
+    <span class="mi-label">下载当前媒体</span>
+  </button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" id="check-update" title="检查更新" role="menuitem">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54"/><path d="M13 2.8v3h-3"/></svg>
+    <span class="mi-label">检测更新</span>
+    <span class="menu-value" id="version" title=""></span>
+  </button>
+  <div id="status"></div>
 </div>
 
 <script src="tab_bar_layout.js"></script>
@@ -287,14 +507,33 @@ function invoke(ch, payload) {
   return ipcRenderer ? ipcRenderer.invoke(ch, payload) : Promise.reject(new Error('no ipc'));
 }
 
+let isWinPlatform = false;
+try {
+  isWinPlatform = typeof process !== 'undefined' && process.platform === 'win32';
+} catch (e) { /* 非 Electron 环境 */ }
+document.documentElement.dataset.platform = isWinPlatform ? 'win' : 'mac';
+
 const $ = (id) => document.getElementById(id);
-const tabsEl = $('tabs'), addrEl = $('addr'), statusEl = $('status');
+const keyHintEl = $('keyHint');
+if (keyHintEl) keyHintEl.textContent = isWinPlatform ? 'Ctrl L' : '⌘L';
+const tabsEl = $('tabs'), addrEl = $('addr'), statusEl = $('status'), intentEl = $('intent');
 const backBtn = $('back'), fwdBtn = $('forward'), reloadBtn = $('reload'), stopBtn = $('stop');
-const dlBtn = $('dl'), receiptEl = $('receipt');
+const dlBtn = $('dl');
 const downloadsBtn = $('downloads'), downloadsCountEl = $('downloads-count');
 const newPrivateEl = $('new-private');
 const newTabEl = $('new-tab');
+const sideToggleEl = $('sideToggle'), bookmarkBtn = $('bookmarkBtn'), moreBtn = $('moreBtn');
+const menuPopEl = $('menu-pop'), menuBackdropEl = $('menu-backdrop');
+const aiWrapEl = $('aiWrap'), aiBtnEl = $('aiBtn'), aiCardEl = $('aiCard');
 const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', file: '文件' };
+
+/** 地址栏里显示的站点名：去掉 www.，没有可识别站点时退回占位文案。 */
+function hostOf(u) {
+  try {
+    var h = new URL(String(u || '')).hostname;
+    return h ? h.replace(/^www\./, '') : '';
+  } catch (e) { return ''; }
+}
 
 // ---- tab 条 + 地址栏状态 ----
 // 主进程的 nav:state 是当前页面的权威快照；地址栏草稿是独立的短暂编辑态。
@@ -302,10 +541,13 @@ const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', pdf: 'PD
 let latestNavState = null;
 let addrDirty = false;
 
+function addressTextOf(url) {
+  return url && url !== 'about:blank' ? url : '';
+}
 function leaveAddressEdit() {
   addrDirty = false;
   if (document.activeElement === addrEl) addrEl.blur();
-  if (latestNavState) addrEl.value = latestNavState.url || '';
+  if (latestNavState) addrEl.value = addressTextOf(latestNavState.url);
 }
 
 // 主进程通过 window.__onNavState 推送地址栏状态（push 模式）。
@@ -318,7 +560,12 @@ function applyNavState(s) {
 
   // 只保护用户真正输入的草稿。焦点/全选本身不阻止 URL 跟随导航。
   if (tabChanged) leaveAddressEdit();
-  if (!addrDirty) addrEl.value = s.url || '';
+  if (!addrDirty) {
+    addrEl.value = addressTextOf(s.url);
+    const host = hostOf(s.url);
+    const ph = host ? host + ' · 搜索或输入指令' : '搜索或输入指令';
+    if (addrEl.placeholder !== ph) addrEl.placeholder = ph;
+  }
 
   backBtn.disabled = !s.canBack;
   fwdBtn.disabled = !s.canForward;
@@ -327,7 +574,8 @@ function applyNavState(s) {
   stopBtn.disabled = !s.loading;
   statusEl.textContent = s.status || '';
   statusEl.className = s.loading ? 'busy' : '';
-  addrEl.style.borderColor = s.loading ? '#e0a33e' : '';
+  intentEl.style.borderColor = s.loading ? 'var(--warn)' : '';
+  if (typeof s.bookmarked === 'boolean') setBookmarkOn(s.bookmarked);
   const activeDownloads = Number(s.active_downloads) || 0;
   downloadsCountEl.textContent = activeDownloads ? String(activeDownloads) : '';
   downloadsBtn.title = activeDownloads ? '下载记录（' + activeDownloads + ' 个正在下载）' : '下载记录';
@@ -339,26 +587,18 @@ function applyNavState(s) {
   dlBtn.style.display = media ? '' : 'none';
   if (media) dlBtn.title = '下载这个' + (KIND_LABEL[media.kind] || '文件') + '（' + (media.mime || '') + '）';
 
-  // 页面里发起的下载完成的回执（8 秒）。点一下在文件夹中显示。
-  const dl = s.download;
-  receiptEl.classList.toggle('on', !!dl);
-  if (dl) {
-    receiptEl.textContent = '↓ 已下载 ' + shortName(dl.name);
-    receiptEl.dataset.path = dl.path || '';
-    receiptEl.title = (dl.path || '') + '\n点击在文件夹中显示';
-  } else {
-    receiptEl.dataset.path = '';
-  }
-}
-
-/** 证书类下载的文件名常是一长串 uuid，标签位只放得下前 18 个字。 */
-function shortName(name) {
-  const s = String(name || '文件');
-  return s.length > 18 ? s.slice(0, 12) + '…' + s.slice(-5) : s;
 }
 
 let lastSig = '';        // 上次渲染的结构签名（标签 + 分组 + 浮层状态 + 活跃页）
 let lastActiveId = null;
+// 标签条上的指针拖拽状态（按住左右滑 / 长按拖动排序）。非空时暂停重建 DOM，
+// 否则 1.5s 的定时刷新会把正被拖着的节点换掉。
+let dragState = null;
+let suppressClickUntil = 0;
+
+function syncTabsScrollable() {
+  tabsEl.classList.toggle('is-scrollable', tabsEl.scrollWidth > tabsEl.clientWidth + 1);
+}
 // 浮层状态（哪一组开着、竖列表还是宫格）。判据在 tab_bar_layout.js —— 纯函数，
 // 由 tests/test_tab_bar_layout.js 钉住；这里只管画，真实状态以主进程回推为准。
 let layoutState = TabBarLayout.empty();
@@ -376,12 +616,60 @@ function scrollTabIntoView(id) {
 
 // 服务端会给每个组配色；万一没给（老版本），按组 id 哈希出一个稳定颜色，
 // 至少保证同一组每次都是同一个色，而不是随机闪。
-const FALLBACK_COLORS = ['#7c6cf0', '#3fb6a8', '#e0a33e', '#e06c75', '#5aa9e6', '#c678dd'];
+const FALLBACK_COLORS = ['#7c6cf0', '#e0a33e', '#3fb6a8', '#e06c75', '#5aa9e6'];
 function colorFor(id) {
   if (!id) return '#666';
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
   return FALLBACK_COLORS[h % FALLBACK_COLORS.length];
+}
+
+// 没有真实 favicon 数据：按 URL/标题哈希出一块稳定的双色小方块，
+// 让每个标签有可区分的色块（同一页每次颜色一致，不随机闪）。
+const FAV_PALETTES = [
+  ['#FF9A62', '#FF5E3A'], ['#6AA6FF', '#1F6FEB'], ['#4CD08F', '#0F8A57'],
+  ['#A78BFA', '#6D4AE0'], ['#FF7AB0', '#D6336C'], ['#5B8CFF', '#1F4FD8'],
+];
+function favFor(tab) {
+  const s = String((tab && (tab.url || tab.title)) || (tab && tab.id) || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return FAV_PALETTES[h % FAV_PALETTES.length];
+}
+
+function favLetter(tab) {
+  try {
+    const u = new URL(String((tab && tab.url) || ''));
+    const host = u.hostname.replace(/^www\./i, '');
+    if (host) return host.charAt(0).toUpperCase();
+  } catch (_) { /* 非 http 页面走标题首字 */ }
+  const s = String((tab && tab.title) || '').trim();
+  return (s.charAt(0) || '·').toUpperCase();
+}
+
+function createFavEl(tab) {
+  const fav = favFor(tab);
+  const el = document.createElement('span');
+  el.className = 'fav';
+  el.style.setProperty('--f1', fav[0]);
+  el.style.setProperty('--f2', fav[1]);
+  el.dataset.key = String(tab && tab.favicon || '') + '|' + String(tab && tab.url || '');
+  const letter = document.createElement('span');
+  letter.className = 'fav-l';
+  letter.textContent = favLetter(tab);
+  el.appendChild(letter);
+  const src = String((tab && tab.favicon) || '');
+  if (src) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('load', () => el.classList.add('has-img'));
+    img.addEventListener('error', () => { img.remove(); el.classList.remove('has-img'); });
+    img.src = src;
+    el.appendChild(img);
+  }
+  return el;
 }
 
 /** 造一个标签元素。inGroup 时左侧带一条组色，表示"这页属于某个 agent"。 */
@@ -393,10 +681,54 @@ function makeTabEl(tab, groupColor) {
   // 标题在 UI 上被截断到 30 字（标签宽度有限），完整标题 + 地址放 tooltip：
   // 否则长标题站点的标签永远看不出是哪一篇（"【第 12 章】…"全一样）。
   el.title = tabTooltip(tab);
-  el.innerHTML = '<span class="tab-id">[' + tab.id + ']</span>' +
-    '<span class="tab-title">' + escapeHtml((tab.title || tab.url || 'New Tab').slice(0, 30)) + '</span>' +
-    '<span class="tab-close" data-id="' + tab.id + '">&times;</span>';
+  const ico = document.createElement('span');
+  ico.className = 'tab-ico';
+  ico.appendChild(createFavEl(tab));
+  const closeBtn = document.createElement('span');
+  closeBtn.className = 'tab-close';
+  closeBtn.dataset.id = tab.id;
+  closeBtn.title = '关闭标签';
+  closeBtn.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 2.2 7.8 7.8 M7.8 2.2 2.2 7.8"/></svg>';
+  ico.appendChild(closeBtn);
+  const titleEl = document.createElement('span');
+  titleEl.className = 'tab-title';
+  titleEl.textContent = (tab.title || tab.url || 'New Tab').slice(0, 30);
+  el.appendChild(ico);
+  el.appendChild(titleEl);
+  syncTabFlag(el, tab);
   return el;
+}
+
+/** 标签最右侧状态：加载中（转圈）优先，其次正在出声/被静音（三根竖条）。 */
+function syncTabFlag(el, tab) {
+  const t = tab || {};
+  const loading = !!t.loading;
+  // 静音后 if 页面不再发声，保留被手动静音的标记，人才有地方点回来。
+  const audio = !loading && (!!t.audible || !!t.user_muted);
+  const key = loading ? 'loading' : (audio ? 'audio' + (t.muted ? ':muted' : '') : '');
+  let flag = el.querySelector('.tab-flag');
+  if (!key) {
+    if (flag) flag.remove();
+    return;
+  }
+  if (!flag) {
+    flag = document.createElement('span');
+    flag.className = 'tab-flag';
+    el.appendChild(flag);
+  }
+  if (flag.dataset.key === key) return;
+  flag.dataset.key = key;
+  if (loading) {
+    flag.className = 'tab-flag is-loading';
+    flag.title = '加载中';
+    flag.removeAttribute('role');
+    flag.innerHTML = '<i class="spin"></i>';
+    return;
+  }
+  flag.className = 'tab-flag is-audio' + (t.muted ? ' is-muted' : '');
+  flag.title = t.muted ? '点击取消静音' : '点击静音此标签';
+  flag.setAttribute('role', 'button');
+  flag.innerHTML = '<i></i><i></i><i></i>';
 }
 
 /** 一个折叠组：页数徽标 + 名字 + 「＋」（满额时徽标变暖色，提示该关了）。
@@ -459,8 +791,11 @@ function makeGroupBoxEl(item) {
 }
 
 async function renderTabs() {
+  if (dragState) return;
   try {
     const tabs = await invoke('tab:list');
+    // 等 IPC 的这段时间里可能已经按住开始拖了：这时也不能重建 DOM
+    if (dragState) return;
     // 「+」只开**普通页**（2026-12-05 用户明确要求）。它曾经跟着当前页走进无痕组
     // （v2.9.1），但"当前看的是哪一组"在标签栏上并不直观 —— 人以为选中的是无痕 1，
     // 标签栏显示的却是组里那页的标题，于是「+」把页加进了他没想进的那一组。
@@ -506,6 +841,10 @@ async function renderTabs() {
         if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
         const tip = tabTooltip(t);
         if (el.title !== tip) el.title = tip;
+        const favEl = el.querySelector('.fav');
+        const favKey = String(t.favicon || '') + '|' + String(t.url || '');
+        if (favEl && favEl.dataset.key !== favKey) favEl.replaceWith(createFavEl(t));
+        syncTabFlag(el, t);
       }
       // 浮层开合 / 当前组变化也走增量：换 class，不换节点。重建会让浏览器给鼠标
       // 底下那个 pill 补发 mouseout，于是"点开宫格"变成"点开又被自己关掉"。
@@ -543,6 +882,7 @@ async function renderTabs() {
     const activeId = active ? active.id : null;
     if (activeId !== null && activeId !== lastActiveId) scrollTabIntoView(activeId);
     if (activeId !== null) lastActiveId = activeId;
+    syncTabsScrollable();
   } catch (e) { /* ipcRenderer 尚未就绪 */ }
 }
 
@@ -570,6 +910,12 @@ function pillLeft(el) {
 }
 
 tabsEl.addEventListener('click', function (e) {
+  // 刚拖动过（横向滑动 / 调整位置）：这一次 click 是拖拽的尾巴，不能当成点标签
+  if (Date.now() < suppressClickUntil) {
+    e.stopPropagation();
+    e.preventDefault();
+    return;
+  }
   // pill 里的两个**动作**优先于"看"：左侧的 ×（关整组）与右侧的 ＋（组内开页）。
   // 不先拦下来，点它们会先命中下面的 pill 分支去开浮层，两个动作叠在一起。
   const closeBtn = e.target.closest ? e.target.closest('.g-badge') : null;
@@ -614,14 +960,26 @@ tabsEl.addEventListener('click', function (e) {
     send('group:panel', { group: g, mode: 'grid', anchorLeft: anchor });
     return;
   }
+  const flagEl = e.target.closest ? e.target.closest('.tab-flag.is-audio') : null;
+  if (flagEl) {
+    const tabEl = flagEl.closest ? flagEl.closest('.tab') : null;
+    const fid = tabEl ? parseInt(tabEl.dataset.id) : NaN;
+    if (Number.isInteger(fid)) {
+      e.stopPropagation();
+      send('tab:toggle-mute', fid);
+    }
+    return;
+  }
   const el = e.target.closest ? e.target.closest('.tab') : null;
   if (!el || !el.dataset.id) return;
   const id = parseInt(el.dataset.id);
-  if (e.target.classList.contains('tab-close')) send('tab:close', id);
+  if (e.target.closest && e.target.closest('.tab-close')) send('tab:close', id);
   else send('tab:activate', id);
 });
 
 tabsEl.addEventListener('mouseover', function (e) {
+  // 鼠标按着在标签条上（准备滑动或长按排序）时不弹浮层
+  if (dragState) { cancelHover(); return; }
   // 手是冲着 pill 上的「＋」/「×」去的：别顺手把浮层弹出来盖住标签条。
   if (e.target.closest && (e.target.closest('.g-add') || e.target.closest('.g-badge'))) { cancelHover(); return; }
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
@@ -630,8 +988,11 @@ tabsEl.addEventListener('mouseover', function (e) {
   if (hoverGroup === g) return;           // 在同一个 pill 里挪动：不要重启计时
   hoverGroup = g;
   cancelHover();
+  // 懒创建：悬停开始就先让主进程把标签组面板视图热起来，别等 HOVER_OPEN_MS 到了才现建。
+  send('group:prepare');
   hoverTimer = setTimeout(function () {
     hoverTimer = null;
+    if (dragState) return;
     // 这一组已经开着（列表或宫格）：什么都不发。
     // 尤其不能在这里补一发 mode:'grid' —— 主进程把"同组同形态"判成开关，
     // 于是一次悬停就把人刚点开的宫格关掉（2026-12-01 的"点一下闪一下"）。
@@ -708,6 +1069,163 @@ tabsEl.addEventListener('wheel', function (e) {
   e.preventDefault();
 }, { passive: false });
 
+// ---- 标签条：按住拖动横向滑动 + 长按拖动调整位置 ----
+// 约定：
+//   - 直接按住左右拖 = 滑动标签条（没溢出不滑，也不抢原生拖窗）；
+//   - 按住某个标签/标签组不动约 380ms = 进入排序，继续拖到目标位置松手；
+//     顺序按「块」计算（人的每页一块，整个组一块），发 tab:reorder 写回主进程。
+const LONG_PRESS_MS = 380;
+const DRAG_SLOP_PX = 5;
+
+/** 标签条直属子元素（块）的身份：人的单页 / 整个标签组。 */
+function blockKeyOf(el) {
+  if (!el || !el.classList) return null;
+  if (el.classList.contains('group-box')) return { kind: 'group', id: el.dataset.group };
+  if (el.classList.contains('tab') && el.dataset.id) {
+    return { kind: 'tab', id: parseInt(el.dataset.id, 10) };
+  }
+  return null;
+}
+
+/** 排序模式下按指针位置实时挪动被拖的块（所见即所得，松手才发 IPC）。 */
+function updateReorderPosition(clientX) {
+  const el = dragState && dragState.el;
+  if (!el || !el.parentNode) return;
+  const siblings = Array.from(tabsEl.children).filter((c) => c !== el);
+  let beforeEl = null;
+  for (const sib of siblings) {
+    const r = sib.getBoundingClientRect();
+    if (clientX < r.left + r.width / 2) { beforeEl = sib; break; }
+  }
+  // 已经紧挨在目标前面就不动，避免同位置反复 insertBefore 触发多余 DOM 变动
+  if (beforeEl === el.nextElementSibling) return;
+  if (beforeEl) tabsEl.insertBefore(el, beforeEl);
+  else tabsEl.appendChild(el);
+}
+
+/** 拖到标签条左右边缘时自动继续滚动（长条标签很多时也能拖到远端）。 */
+function startDragAutoScroll() {
+  if (!dragState || dragState.raf) return;
+  const tick = () => {
+    if (!dragState) return;
+    dragState.raf = 0;
+    const r = tabsEl.getBoundingClientRect();
+    const x = dragState.lastX;
+    const EDGE = 38;
+    let dv = 0;
+    if (x < r.left + EDGE) dv = -Math.ceil((r.left + EDGE - x) / 4);
+    else if (x > r.right - EDGE) dv = Math.ceil((x - (r.right - EDGE)) / 4);
+    if (dv) {
+      const before = tabsEl.scrollLeft;
+      tabsEl.scrollLeft += dv;
+      const moved = tabsEl.scrollLeft - before;
+      if (moved) {
+        if (dragState.mode === 'scroll') dragState.startScroll += moved;
+        else if (dragState.mode === 'reorder') updateReorderPosition(x);
+      }
+    }
+    dragState.raf = requestAnimationFrame(tick);
+  };
+  dragState.raf = requestAnimationFrame(tick);
+}
+
+tabsEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || dragState) return;
+  const target = e.target;
+  const isAction = !!(target && target.closest && target.closest('.tab-close, .tab-flag, .g-badge, .g-add'));
+  let blockEl = null;
+  if (!isAction && target && target.closest) {
+    const box = target.closest('.group-box');
+    if (box && box.parentElement === tabsEl) blockEl = box;
+    else {
+      const tab = target.closest('.tab');
+      if (tab && tab.parentElement === tabsEl) blockEl = tab;
+    }
+  }
+  dragState = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    lastX: e.clientX,
+    startScroll: tabsEl.scrollLeft,
+    mode: null,          // null=按下未动 / 'scroll' / 'reorder'
+    el: blockEl,
+    timer: null,
+    raf: 0,
+    origIndex: -1,
+  };
+  if (blockEl) {
+    dragState.timer = setTimeout(() => {
+      if (!dragState || dragState.mode) return;
+      dragState.timer = null;
+      if (!dragState.el || dragState.el.isConnected !== true) return;
+      dragState.mode = 'reorder';
+      dragState.origIndex = Array.from(tabsEl.children).indexOf(dragState.el);
+      try { tabsEl.setPointerCapture(dragState.pointerId); } catch (_) { /* 无捕获也能拖 */ }
+      dragState.el.classList.add('is-dragging');
+      tabsEl.classList.add('is-dragging');
+      cancelHover();
+      hoverGroup = null;
+      send('group:panel-hide');
+      startDragAutoScroll();
+    }, LONG_PRESS_MS);
+  }
+});
+
+function onTabsPointerMove(e) {
+  if (!dragState || e.pointerId !== dragState.pointerId) return;
+  dragState.lastX = e.clientX;
+  if (dragState.mode === 'reorder') {
+    updateReorderPosition(e.clientX);
+    e.preventDefault();
+    return;
+  }
+  const dx = e.clientX - dragState.startX;
+  if (dragState.mode === null) {
+    if (Math.abs(dx) < DRAG_SLOP_PX) return;
+    if (dragState.timer) { clearTimeout(dragState.timer); dragState.timer = null; }
+    // 没溢出就没有可滑内容：放行，让点击/原生拖窗照常
+    if (tabsEl.scrollWidth <= tabsEl.clientWidth + 1) return;
+    dragState.mode = 'scroll';
+    try { tabsEl.setPointerCapture(dragState.pointerId); } catch (_) { /* 无捕获也能拖 */ }
+    tabsEl.classList.add('is-dragging');
+    startDragAutoScroll();
+  }
+  if (dragState.mode === 'scroll') {
+    tabsEl.scrollLeft = dragState.startScroll - (e.clientX - dragState.startX);
+    e.preventDefault();
+  }
+}
+
+function endTabsPointerDrag(e) {
+  if (!dragState || (e && e.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
+  const st = dragState;
+  if (st.timer) clearTimeout(st.timer);
+  if (st.raf) cancelAnimationFrame(st.raf);
+  try { tabsEl.releasePointerCapture(st.pointerId); } catch (_) { /* 未捕获 */ }
+  if (st.mode === 'reorder') {
+    const el = st.el;
+    const idx = el && el.isConnected ? Array.from(tabsEl.children).indexOf(el) : -1;
+    if (el && idx >= 0 && idx !== st.origIndex) {
+      const moving = blockKeyOf(el);
+      const next = el.nextElementSibling;
+      const before = next ? blockKeyOf(next) : null;
+      if (moving) send('tab:reorder', { kind: moving.kind, id: moving.id, before });
+    }
+    if (el) el.classList.remove('is-dragging');
+    tabsEl.classList.remove('is-dragging');
+    suppressClickUntil = Date.now() + 300;
+  } else if (st.mode === 'scroll') {
+    tabsEl.classList.remove('is-dragging');
+    suppressClickUntil = Date.now() + 300;
+  }
+  dragState = null;
+}
+window.addEventListener('pointermove', onTabsPointerMove);
+window.addEventListener('pointerup', endTabsPointerDrag);
+window.addEventListener('pointercancel', endTabsPointerDrag);
+window.addEventListener('blur', () => { endTabsPointerDrag(); });
+window.addEventListener('resize', syncTabsScrollable);
+
 // tab 的完整标题 + 地址，用作 tooltip。标签上只显示前 30 字，
 // 长标题站点（论文/连载/同名页面）不靠 tooltip 根本分辨不出。
 // 中键点击关闭标签（浏览器惯例）。用事件委托而不是给每个标签挂：
@@ -740,8 +1258,99 @@ let activeTab = null;
 if (ipcRenderer) ipcRenderer.on('nav:state', (_e, s) => applyNavState(s));
 if (ipcRenderer) ipcRenderer.on('nav:focus-address', () => { addrEl.focus(); addrEl.select(); });
 
+// ---- 视频/页面全屏时头部自动隐藏 ----
+// 主进程负责鼠标位置判定（光标到屏幕顶部唤出、离开收起），这里只负责上下滑动动画。
+function applyChromeFullscreen(st) {
+  const fs = !!(st && st.active);
+  const shown = fs && st.shown !== false;
+  document.documentElement.classList.toggle('is-fullscreen', fs);
+  document.documentElement.classList.toggle('chrome-shown', shown);
+  if (fs && !shown) leaveAddressEdit();
+}
+if (ipcRenderer) {
+  ipcRenderer.on('chrome:fullscreen', (_e, st) => applyChromeFullscreen(st));
+  Promise.resolve(invoke('chrome:fullscreen-state')).then(applyChromeFullscreen).catch(() => {});
+  ipcRenderer.on('window:focus', (_e, focused) => {
+    document.documentElement.classList.toggle('is-blurred', !focused);
+  });
+}
+
 backBtn.addEventListener('click', () => send('nav:back'));
 newPrivateEl.addEventListener('click', () => send('tab:new', { private: true }));
+
+// ---- 左侧收藏夹/侧栏 + 右侧收藏与更多 ----
+if (sideToggleEl) {
+  // 悬停/聚焦即提前预热侧栏视图（懒创建），点击时直接滑出。
+  sideToggleEl.addEventListener('mouseenter', () => send('sidebar:prepare'));
+  sideToggleEl.addEventListener('focus', () => send('sidebar:prepare'));
+  sideToggleEl.addEventListener('click', () => { leaveAddressEdit(); send('sidebar:toggle'); });
+  if (ipcRenderer) {
+    ipcRenderer.on('sidebar:state', (_e, st) => {
+      const open = !!(st && st.open);
+      sideToggleEl.classList.toggle('is-on', open);
+      sideToggleEl.setAttribute('aria-pressed', open ? 'true' : 'false');
+    });
+    Promise.resolve(invoke('sidebar:get-state'))
+      .then((st) => {
+        const open = !!(st && st.open);
+        sideToggleEl.classList.toggle('is-on', open);
+        sideToggleEl.setAttribute('aria-pressed', open ? 'true' : 'false');
+      })
+      .catch(() => {});
+  }
+}
+
+function setBookmarkOn(on) {
+  if (!bookmarkBtn) return;
+  bookmarkBtn.classList.toggle('is-on', !!on);
+  bookmarkBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  bookmarkBtn.title = on ? '取消收藏当前页' : '收藏当前页';
+}
+if (bookmarkBtn) {
+  bookmarkBtn.addEventListener('click', () => {
+    leaveAddressEdit();
+    send('bookmarks:toggle');
+  });
+  if (ipcRenderer) {
+    ipcRenderer.on('bookmarks:state', (_e, st) => {
+      if (st && typeof st === 'object') setBookmarkOn(!!st.bookmarked);
+    });
+    Promise.resolve(invoke('bookmarks:list'))
+      .then((st) => { if (st && typeof st === 'object') setBookmarkOn(!!st.bookmarked); })
+      .catch(() => {});
+  }
+}
+
+let menuOpen = false;
+function setMenuOpen(open) {
+  if (!menuPopEl || !moreBtn) return;
+  menuOpen = !!open;
+  document.body.classList.toggle('menu-open', menuOpen);
+  moreBtn.classList.toggle('is-on', menuOpen);
+  moreBtn.setAttribute('aria-expanded', menuOpen ? 'true' : 'false');
+  menuPopEl.setAttribute('aria-hidden', menuOpen ? 'false' : 'true');
+  send('tabbar:menu', { open: menuOpen, height: 230 });
+}
+if (moreBtn) moreBtn.addEventListener('click', () => setMenuOpen(!menuOpen));
+if (menuBackdropEl) menuBackdropEl.addEventListener('click', () => setMenuOpen(false));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && menuOpen) {
+    e.preventDefault();
+    setMenuOpen(false);
+  }
+});
+
+// 无边框窗口三键（Windows caption / macOS traffic lights）
+function bindWindowControl(id, channel) {
+  const el = $(id);
+  if (el) el.addEventListener('click', () => send(channel));
+}
+bindWindowControl('win-min', 'window:minimize');
+bindWindowControl('win-max', 'window:toggle-maximize');
+bindWindowControl('win-close', 'window:close');
+bindWindowControl('traffic-min', 'window:minimize');
+bindWindowControl('traffic-max', 'window:toggle-maximize');
+bindWindowControl('traffic-close', 'window:close');
 
 // 主进程的临时提示（例如无痕组创建失败）。3.5 秒后自动消失。
 // 不能借用 nav:state —— 那是个完整快照，缺字段会把地址栏清空、前进后退变灰。
@@ -778,14 +1387,15 @@ function applyVersionState(st) {
   } else {
     versionEl.textContent = 'v' + version;
     versionEl.classList.remove('has-update');
-    versionEl.title = 'AI Browser v' + version + '\n点击检查更新';
+    versionEl.title = 'BFace v' + version + '\n点击检查更新';
   }
 }
 if (ipcRenderer) {
   ipcRenderer.on('update:state', (_e, st) => applyVersionState(st));
   Promise.resolve(invoke('app:version-info')).then(applyVersionState).catch(() => {});
 }
-versionEl.addEventListener('click', async () => {
+const checkUpdateBtn = $('check-update');
+if (checkUpdateBtn) checkUpdateBtn.addEventListener('click', async () => {
   const up = versionState && versionState.update;
   if (up && up.update_available && up.latest) {
     send('update:open-release');
@@ -813,17 +1423,12 @@ versionEl.addEventListener('click', async () => {
 fwdBtn.addEventListener('click', () => send('nav:forward'));
 reloadBtn.addEventListener('click', () => send('nav:reload'));
 stopBtn.addEventListener('click', () => send('nav:stop'));
-dlBtn.addEventListener('click', () => send('nav:download'));
+dlBtn.addEventListener('click', () => { setMenuOpen(false); send('nav:download'); });
 downloadsBtn.addEventListener('click', () => {
   leaveAddressEdit();
+  setMenuOpen(false);
   send('nav:downloads');
 });
-receiptEl.addEventListener('mousedown', leaveAddressEdit);
-receiptEl.addEventListener('click', () => {
-  const p = receiptEl.dataset.path;
-  if (p) send('dl:reveal', p);
-});
-
 // 页面 WebContentsView 与标签栏是两个独立 renderer：页面获得焦点时，
 // 标签栏 DOM 不会自然收到 blur。由主进程转发真实的 WebContents focus。
 if (ipcRenderer) {
@@ -843,7 +1448,7 @@ addrEl.addEventListener('compositionend', () => addrIme.end());
 addrEl.addEventListener('input', () => { addrDirty = true; });
 addrEl.addEventListener('blur', () => {
   addrDirty = false;
-  if (latestNavState) addrEl.value = latestNavState.url || '';
+  if (latestNavState) addrEl.value = addressTextOf(latestNavState.url);
 });
 addrEl.addEventListener('keydown', (e) => {
   if (addrIme.isComposing(e)) return;
@@ -884,6 +1489,139 @@ tabsEl.addEventListener('mousedown', leaveAddressEdit);
 newTabEl.addEventListener('mousedown', leaveAddressEdit);
 newPrivateEl.addEventListener('mousedown', leaveAddressEdit);
 $('new-tab').addEventListener('click', () => send('tab:new'));
+
+// ---- 地址栏 AI 搜索：悬停切换默认平台，点击把输入内容发给默认 AI ----
+let AiProviders = null;
+try { AiProviders = require('../shared/ai_providers.cjs'); } catch (e) { AiProviders = null; }
+let aiState = { default: (AiProviders && AiProviders.DEFAULT_AI_ID) || 'deepseek' };
+let setAiOpen = () => {};
+
+function aiLogoHtml(p) {
+  return '<span class="ai-logo" style="--ai:' + p.color + '">' + p.icon + '</span>';
+}
+function currentAiProvider() {
+  if (!AiProviders) return null;
+  return AiProviders.getAiProvider(aiState.default) || AiProviders.getAiProvider(AiProviders.DEFAULT_AI_ID);
+}
+function renderAi() {
+  const cur = currentAiProvider();
+  if (!cur || !aiBtnEl || !aiCardEl) return;
+  aiBtnEl.innerHTML = aiLogoHtml(cur);
+  // 不用原生 title tooltip：悬停弹出的浮框本身就是提示，原生 tooltip 会盖住选项
+  aiBtnEl.removeAttribute('title');
+  aiBtnEl.setAttribute('aria-label', 'AI 搜索：' + cur.name + '，悬停切换平台');
+  if (!aiCardEl.dataset.built) {
+    aiCardEl.innerHTML = '';
+    const list = AiProviders.listAiProviders ? AiProviders.listAiProviders() : [];
+    list.forEach((p) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'ai-opt';
+      b.dataset.ai = p.id;
+      b.setAttribute('role', 'menuitemradio');
+      b.innerHTML = aiLogoHtml(p) + '<span>' + p.name + '</span>';
+      aiCardEl.appendChild(b);
+    });
+    aiCardEl.dataset.built = '1';
+  }
+  Array.prototype.forEach.call(aiCardEl.children, (b) => {
+    const on = b.dataset.ai === cur.id;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+}
+function applyAiState(st) {
+  if (!st || typeof st !== 'object' || !st.default) return;
+  aiState.default = AiProviders ? AiProviders.normalizeAiId(st.default) : String(st.default);
+  renderAi();
+}
+if (aiBtnEl && aiCardEl) {
+  // 按住按钮/选项时不让地址栏失焦：否则 blur 会先把用户刚输入的草稿重置成当前页地址。
+  aiBtnEl.addEventListener('mousedown', (e) => { if (e.button === 0) e.preventDefault(); });
+  aiBtnEl.addEventListener('click', () => {
+    // addrDirty 只在用户真正输入后为真；否则地址栏里显示的是当前页 URL，
+    // 不能把 URL 当问题发给 AI。
+    const text = addrDirty && addrEl ? addrEl.value.trim() : '';
+    leaveAddressEdit();
+    setAiOpen(false);
+    send('ai:ask', { text });
+  });
+  aiCardEl.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && e.target && e.target.closest && e.target.closest('.ai-opt')) e.preventDefault();
+  });
+  aiCardEl.addEventListener('click', (e) => {
+    const opt = e.target && e.target.closest ? e.target.closest('.ai-opt') : null;
+    if (!opt || !opt.dataset.ai) return;
+    const id = AiProviders ? AiProviders.normalizeAiId(opt.dataset.ai) : opt.dataset.ai;
+    if (id === aiState.default) return;
+    aiState.default = id;
+    renderAi();
+    send('ai:set-default', id);
+  });
+  if (aiWrapEl) {
+    // 浮框向下展开会超出标签栏视图高度：展开期间临时加高并置顶视图，移开即收回。
+    // 悬停区包括整个地址栏（#intent，含输入框）和选项浮框（都在 #intent 子树里），
+    // 鼠标从按钮斜着移向选项时不会因为经过中间区域而误关；离开整块区域后延时关闭。
+    const AI_MENU_HEIGHT = 190;
+    let aiOpen = false;
+    let aiCloseTimer = 0;
+    setAiOpen = (open) => {
+      if (open) {
+        if (aiCloseTimer) { clearTimeout(aiCloseTimer); aiCloseTimer = 0; }
+        if (aiOpen) return;
+        aiOpen = true;
+        aiWrapEl.classList.add('is-open');
+        send('tabbar:menu', { open: true, height: AI_MENU_HEIGHT });
+      } else {
+        if (aiCloseTimer) { clearTimeout(aiCloseTimer); aiCloseTimer = 0; }
+        if (!aiOpen) return;
+        aiOpen = false;
+        aiWrapEl.classList.remove('is-open');
+        send('tabbar:menu', { open: false });
+      }
+    };
+    const scheduleAiClose = () => {
+      if (!aiOpen) return;
+      if (aiCloseTimer) clearTimeout(aiCloseTimer);
+      aiCloseTimer = setTimeout(() => { aiCloseTimer = 0; setAiOpen(false); }, 180);
+    };
+    aiWrapEl.addEventListener('mouseenter', () => setAiOpen(true));
+    if (intentEl) {
+      intentEl.addEventListener('mouseenter', () => {
+        if (aiCloseTimer) { clearTimeout(aiCloseTimer); aiCloseTimer = 0; }
+      });
+      intentEl.addEventListener('mouseleave', scheduleAiClose);
+    }
+  }
+  if (ipcRenderer) ipcRenderer.on('ai:state', (_e, st) => applyAiState(st));
+  Promise.resolve(invoke('ai:state')).then(applyAiState).catch(() => {});
+  renderAi();
+}
+
+// ---- 界面主题切换：右侧亮/暗按钮（browser-art themeBtn）----
+const themeBtnEl = $('themeBtn');
+let themeState = { theme: 'light' };
+function applyThemeState(st) {
+  if (!st || typeof st !== 'object') return;
+  const t = st.theme === 'dark' ? 'dark' : 'light';
+  themeState.theme = t;
+  if (!themeBtnEl) return;
+  themeBtnEl.setAttribute('aria-pressed', t === 'dark' ? 'true' : 'false');
+  const label = t === 'dark' ? '切换到浅色外观' : '切换到深色外观';
+  themeBtnEl.title = label;
+  themeBtnEl.setAttribute('aria-label', label);
+}
+if (themeBtnEl) {
+  themeBtnEl.addEventListener('click', () => {
+    leaveAddressEdit();
+    const next = themeState.theme === 'dark' ? 'light' : 'dark';
+    applyThemeState({ theme: next });
+    send('theme:set', next);
+  });
+  if (ipcRenderer) ipcRenderer.on('theme:state', (_e, st) => applyThemeState(st));
+  Promise.resolve(invoke('theme:state')).then(applyThemeState).catch(() => {});
+  applyThemeState(themeState);
+}
 
 // 初始拉一次状态，然后 tab 条照旧定时刷新
 invoke('nav:state').then((s) => { if (s) applyNavState(s); }).catch(() => {});

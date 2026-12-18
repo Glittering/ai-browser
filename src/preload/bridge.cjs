@@ -15,6 +15,58 @@ const imeGuard = require("../shared/ime_guard.cjs");
 // 不改默认动作（输入法上屏/取消照常完成），页面其余键盘行为完全不变。
 try { imeGuard.installPageImeGuard(window); } catch (e) { /* 不影响桥本身 */ }
 
+// 空白新标签页（about:blank）：BFace 标志 + 一句极简欢迎语，底色亮/暗跟随系统。
+// 只在没有被页面脚本写入内容、且仍是 about:blank 时注入，避免污染 window.open("") 的页面。
+try {
+  if (window.location.href === 'about:blank') {
+    var mountBlankWelcome = function () {
+      try {
+        var doc = document;
+        if (!doc || !doc.documentElement) return;
+        if (window.location.href !== 'about:blank') return;
+        if (doc.getElementById('__ai_blank_style__')) return;
+        // 页面脚本已经写过内容（document.write 等）：不要抢它的页面
+        if (doc.body && doc.body.children && doc.body.children.length > 0) return;
+        var style = doc.createElement('style');
+        style.id = '__ai_blank_style__';
+        style.textContent = [
+          'html,body{height:100%;margin:0}',
+          'body{background:#FAF8F4 !important;color:#1C1C1E;display:flex;align-items:center;justify-content:center;',
+          'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;',
+          'user-select:none;cursor:default;overflow:hidden}',
+          '.bf-blank{display:flex;flex-direction:column;align-items:center;gap:12px;transform:translateY(-6px)}',
+          '.bf-logo{width:88px;height:88px;padding:6px;border:1px solid #FF7A45;border-radius:24px;display:flex;align-items:center;justify-content:center;box-sizing:border-box}',
+          '.bf-logo svg{width:100%;height:100%;display:block;border-radius:17px}',
+          '.bf-name{font-family:"Songti SC","Noto Serif SC",Georgia,serif;font-style:italic;font-weight:600;font-size:30px;line-height:1.2;letter-spacing:.01em}',
+          '.bf-line{font-size:14px;line-height:1.4;letter-spacing:.08em;color:rgba(28,28,30,.52)}',
+          '@media (prefers-color-scheme: dark){',
+          'body{background:#0F0F13 !important;color:#F3EFE6}',
+          '.bf-line{color:rgba(243,239,230,.5)}',
+          '}'
+        ].join('');
+        (doc.head || doc.documentElement).appendChild(style);
+        var wrap = doc.createElement('div');
+        wrap.className = 'bf-blank';
+        wrap.setAttribute('role', 'presentation');
+        wrap.innerHTML = '<div class="bf-logo">'
+          + '<svg viewBox="0 0 1024 1024" aria-hidden="true">'
+          + '<rect x="64" y="64" width="896" height="896" rx="224" fill="#FF7A45"/>'
+          + '<g transform="translate(171 154.5) scale(11)">'
+          + '<path fill="#FAF8F4" d="M15 8H19A5 5 0 0 1 24 13V51A5 5 0 0 1 19 56H15A5 5 0 0 1 10 51V13A5 5 0 0 1 15 8ZM34 8H38A11 11 0 0 1 38 30H34A5 5 0 0 1 29 25V13A5 5 0 0 1 34 8ZM34 35H41A11 11 0 0 1 41 57H34A5 5 0 0 1 29 52V40A5 5 0 0 1 34 35Z"/>'
+          + '</g></svg></div>'
+          + '<div class="bf-name">BFace</div>'
+          + '<div class="bf-line">人和 AI，双面共用</div>';
+        (doc.body || doc.documentElement).appendChild(wrap);
+      } catch (e) { /* 不影响桥本身 */ }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', mountBlankWelcome, { once: true });
+    } else {
+      mountBlankWelcome();
+    }
+  }
+} catch (e) { /* 不影响桥本身 */ }
+
 // ER-013 故障注入闸门（三重 env 门，见 shared/test_faults.cjs 顶部）。
 //
 // 这个 require 允许失败并**降级为"闸门关闭"**：本文件在单测里由 `vm` + fake

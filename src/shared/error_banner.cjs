@@ -30,7 +30,7 @@ function oneLine(input, max) {
 function buildBannerPayload(input) {
   const src = input || {};
   return {
-    title: 'AI Browser 主进程异常',
+    title: 'BFace 主进程异常',
     detail: oneLine(src.detail, MAX_DETAIL) || '(没有消息)',
     // 路径也压一行：userData 可能被 AI_BROWSER_USER_DATA 指到很深的目录
     log_path: oneLine(src.logPath, MAX_LOG_PATH),

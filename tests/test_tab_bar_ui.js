@@ -24,6 +24,7 @@ import { createRequire } from 'node:module';
 
 const nodeRequire = createRequire(import.meta.url);
 const ImeGuard = nodeRequire('../src/shared/ime_guard.cjs');
+const AiProviders = nodeRequire('../src/shared/ai_providers.cjs');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'tab_bar.html'), 'utf8');
 // 标签栏把分组折叠的判据放在外部脚本里（<script src>）。jsdom 默认不取外部资源，
@@ -47,6 +48,8 @@ function makeHarness(tabs) {
       if (ch === 'nav:state') return null;
       if (ch === 'app:version-info') return state.versionInfo || null;
       if (ch === 'update:check') return state.updateCheckResult || null;
+      if (ch === 'ai:state') return state.aiState || null;
+      if (ch === 'theme:state') return state.themeState || null;
       return null;
     },
     on: (ch, fn) => { handlers[ch] = fn; },
@@ -57,7 +60,11 @@ function makeHarness(tabs) {
       // 标签栏在 Electron 里用 require('electron') 拿 ipcRenderer；
       // jsdom 没有 require，这里注入一个，避免脚本走"非 Electron 降级"分支
       // （降级分支本身是另一个用例，见 TB-5）。
-      window.require = (id) => (id === 'electron' ? { ipcRenderer } : ImeGuard);
+      window.require = (id) => {
+        if (id === 'electron') return { ipcRenderer };
+        if (String(id).includes('ai_providers')) return AiProviders;
+        return ImeGuard;
+      };
       window.eval(LAYOUT_JS);
     },
   });
@@ -126,6 +133,200 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     addr.dispatchEvent(new h.window.Event('input', { bubbles: true }));
     handlers['nav:state']({}, state('https://redirected.example/'));
     expect(addr.value).toBe('https://typed-by-user.example/');
+  });
+
+  it('TB-29: 视频全屏时头部可隐藏/唤出（class 驱动上下滑动）', () => {
+    const { doc, handlers } = h;
+    const root = doc.documentElement;
+    expect(typeof handlers['chrome:fullscreen']).toBe('function');
+    handlers['chrome:fullscreen']({}, { active: true, shown: false });
+    expect(root.classList.contains('is-fullscreen')).toBe(true);
+    expect(root.classList.contains('chrome-shown')).toBe(false);
+    handlers['chrome:fullscreen']({}, { active: true, shown: true });
+    expect(root.classList.contains('chrome-shown')).toBe(true);
+    handlers['chrome:fullscreen']({}, { active: false, shown: false });
+    expect(root.classList.contains('is-fullscreen')).toBe(false);
+    expect(root.classList.contains('chrome-shown')).toBe(false);
+    // 叉号在鼠标移入整个标签时就显示，不用精准移到图标上
+    expect(HTML).toMatch(/\.tab:hover\s+\.tab-close\s*\{[^}]*opacity:\s*1/);
+    expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);
+  });
+
+  it('TB-30: 标签最右侧有加载圈/音频标记；点音频标记静音，不触发切标签', async () => {
+    const { window, doc, state, sent } = h;
+    state.tabs = mkTabs(5).map((t, i) => {
+      if (i === 1) return { ...t, loading: true };
+      if (i === 2) return { ...t, audible: true };
+      if (i === 3) return { ...t, audible: true, muted: true, user_muted: true };
+      if (i === 4) return { ...t, muted: true };   // 自动静音但没在出声：不显示标记
+      return t;
+    });
+    await window.renderTabs();
+    const loadingTab = doc.querySelector('#tabs .tab[data-id="2"]');
+    expect(loadingTab.lastElementChild.classList.contains('tab-flag')).toBe(true);
+    expect(loadingTab.querySelector('.tab-flag.is-loading .spin')).toBeTruthy();
+
+    const audioTab = doc.querySelector('#tabs .tab[data-id="3"]');
+    const audio = audioTab.querySelector('.tab-flag.is-audio');
+    expect(audio).toBeTruthy();
+    expect(audio.querySelectorAll('i').length).toBe(3);
+    expect(audio.classList.contains('is-muted')).toBe(false);
+
+    const mutedTab = doc.querySelector('#tabs .tab[data-id="4"]');
+    expect(mutedTab.querySelector('.tab-flag.is-audio.is-muted')).toBeTruthy();
+    expect(doc.querySelector('#tabs .tab[data-id="5"] .tab-flag')).toBeNull();
+
+    sent.length = 0;
+    audio.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['tab:toggle-mute', 3]);
+    expect(sent.some((s) => s[0] === 'tab:activate')).toBe(false);
+
+    expect(HTML).toMatch(/@keyframes tab-spin/);
+    expect(HTML).toMatch(/\.tab-flag\.is-audio\s+i:nth-child\(2\)/);
+    expect(HTML).toMatch(/\.tab-flag\.is-audio\.is-muted::after/);
+  });
+
+  it('TB-31: 加载/音频状态变化只增量更新标记，不重建标签节点', async () => {
+    const { window, doc, state } = h;
+    await window.renderTabs();
+    const node = doc.querySelector('#tabs .tab[data-id="2"]');
+
+    state.tabs = mkTabs(5).map((t, i) => {
+      if (i === 0) return { ...t, loading: true };
+      if (i === 1) return { ...t, audible: true };
+      return t;
+    });
+    await window.renderTabs();
+    expect(doc.querySelector('#tabs .tab[data-id="2"]')).toBe(node);
+    expect(doc.querySelector('#tabs .tab[data-id="1"] .tab-flag.is-loading')).toBeTruthy();
+    expect(node.querySelector('.tab-flag.is-audio')).toBeTruthy();
+
+    state.tabs = mkTabs(5).map((t, i) => {
+      if (i === 1) return { ...t, audible: true, muted: true, user_muted: true };
+      return t;
+    });
+    await window.renderTabs();
+    expect(doc.querySelector('#tabs .tab[data-id="2"]')).toBe(node);
+    expect(doc.querySelector('#tabs .tab[data-id="1"] .tab-flag')).toBeNull();
+    expect(node.querySelector('.tab-flag.is-audio.is-muted')).toBeTruthy();
+    expect(node.querySelector('.tab-flag').title).toBe('点击取消静音');
+  });
+
+  it('TB-32: 地址栏 AI 按钮默认 DeepSeek，竖排浮框与地址栏同一悬停区，点击发送输入内容', async () => {
+    const { window, doc, sent, handlers } = h;
+    await flush();
+    const btn = doc.getElementById('aiBtn');
+    const card = doc.getElementById('aiCard');
+    const wrap = doc.getElementById('aiWrap');
+    const intent = doc.getElementById('intent');
+    const addr = doc.getElementById('addr');
+
+    const logo = btn.querySelector('.ai-logo img');
+    expect(logo).toBeTruthy();
+    expect(logo.getAttribute('src')).toContain('assets/ai-deepseek.svg');
+    expect(btn.getAttribute('aria-label')).toContain('DeepSeek');
+    const deep = card.querySelector('.ai-opt[data-ai="deepseek"]');
+    const db = card.querySelector('.ai-opt[data-ai="doubao"]');
+    expect(card.querySelectorAll('.ai-opt').length).toBe(2);
+    expect(deep.classList.contains('is-on')).toBe(true);
+    expect(deep.querySelector('.ai-logo img').getAttribute('src')).toContain('assets/ai-deepseek.svg');
+    expect(db.querySelector('.ai-logo img').getAttribute('src')).toContain('assets/ai-doubao.png');
+    expect(db.textContent).toContain('豆包');
+
+    // 悬停按钮展开竖排浮框：临时加高标签栏视图
+    wrap.dispatchEvent(new window.MouseEvent('mouseenter'));
+    expect(wrap.classList.contains('is-open')).toBe(true);
+    expect(sent).toContainEqual(['tabbar:menu', { open: true, height: 190 }]);
+
+    // 鼠标移进地址栏/选项区域不会关闭；离开整个悬停区后延时收回
+    intent.dispatchEvent(new window.MouseEvent('mouseenter'));
+    intent.dispatchEvent(new window.MouseEvent('mouseleave'));
+    intent.dispatchEvent(new window.MouseEvent('mouseenter'));
+    await new Promise((r) => setTimeout(r, 220));
+    expect(wrap.classList.contains('is-open')).toBe(true);
+    intent.dispatchEvent(new window.MouseEvent('mouseleave'));
+    await new Promise((r) => setTimeout(r, 240));
+    expect(wrap.classList.contains('is-open')).toBe(false);
+    expect(sent).toContainEqual(['tabbar:menu', { open: false }]);
+
+    // 点击选项切换默认平台，不触发发送
+    sent.length = 0;
+    db.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['ai:set-default', 'doubao']);
+    expect(sent.some((s) => s[0] === 'ai:ask')).toBe(false);
+    expect(btn.getAttribute('aria-label')).toContain('豆包');
+    expect(db.classList.contains('is-on')).toBe(true);
+    expect(deep.classList.contains('is-on')).toBe(false);
+
+    // 主进程推回默认值后，地址栏 logo 跟着变
+    handlers['ai:state']({}, { default: 'deepseek' });
+    expect(btn.getAttribute('aria-label')).toContain('DeepSeek');
+
+    handlers['nav:state']({}, { tab: 1, url: 'https://www.baidu.com/', canBack: false, canForward: false, loading: false, status: '' });
+    sent.length = 0;
+    btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['ai:ask', { text: '' }]);   // 没输入时不能把当前页 URL 当问题
+
+    sent.length = 0;
+    addr.focus();
+    addr.value = '帮我写个周报';
+    addr.dispatchEvent(new window.Event('input', { bubbles: true }));
+    btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['ai:ask', { text: '帮我写个周报' }]);
+
+    // 按按钮不让地址栏先失焦（否则草稿会被 blur 重置）
+    const md = new window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    btn.dispatchEvent(md);
+    expect(md.defaultPrevented).toBe(true);
+
+    expect(HTML).toMatch(/\.ai-card\s*\{[^}]*flex-direction:\s*column/);
+    expect(HTML).toMatch(/\.ai-wrap\.is-open\s+\.ai-pop\s*\{[^}]*opacity:\s*1/);
+    expect(HTML).toMatch(/\.ai-opt\.is-on/);
+    expect(HTML).toMatch(/\.ai-logo img\s*\{[^}]*object-fit:\s*contain/);
+  });
+
+  it('TB-33: 右侧亮/暗切换按钮点击发 theme:set，主进程回推后更新状态与提示', () => {
+    const { window, doc, sent, handlers } = h;
+    const btn = doc.getElementById('themeBtn');
+    expect(btn).toBeTruthy();
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.title).toContain('深色');
+
+    sent.length = 0;
+    btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['theme:set', 'dark']);
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.title).toContain('浅色');
+
+    handlers['theme:state']({}, { theme: 'light' });
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.title).toContain('深色');
+
+    btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['theme:set', 'dark']);
+  });
+
+  it('TB-34: 标签/标签组样式尺寸按设计稿校准，失去焦点时 chrome 收敛', () => {
+    const { doc, handlers } = h;
+    expect(HTML).toMatch(/\.tab\s*\{[^}]*height:\s*32px;\s*min-width:\s*0;\s*max-width:\s*180px/);
+    expect(HTML).toMatch(/\.tab\s*\{[^}]*padding:\s*0 10px 0 6px[^}]*font-size:\s*13px; font-weight:\s*500/);
+    expect(HTML).toMatch(/\.tab-title\s*\{[^}]*height:\s*32px;\s*line-height:\s*32px/);
+    expect(HTML).toMatch(/\.tab\.active\s*\{[^}]*font-weight:\s*600/);
+    expect(HTML).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{[\s\S]*?\.tab\.active:not\(\.in-group\)/);
+    expect(HTML).toMatch(/#tabs\s*\{[^}]*gap:\s*3px/);
+    expect(HTML).toMatch(/#tabs-row\s*\{[^}]*height:\s*42px/);
+    expect(HTML).toMatch(/\.group-box\s*\{[^}]*height:\s*32px[^}]*border-radius:\s*9px/);
+    expect(HTML).toMatch(/\.group-box\.is-active\s*\{[^}]*var\(--ink\) 13%/);
+    expect(HTML).toMatch(/const FALLBACK_COLORS = \['#7c6cf0', '#e0a33e', '#3fb6a8', '#e06c75', '#5aa9e6'\]/);
+    expect(HTML).toMatch(/\.group-pill\s*\{[^}]*height:\s*28px[^}]*border-radius:\s*7px/);
+    expect(HTML).toMatch(/\.tab\.in-group\s*\{[^}]*height:\s*28px[^}]*border-radius:\s*7px/);
+    expect(HTML).toMatch(/\.tab\.in-group\.active\s*\{[^}]*var\(--g-act-bg\)/);
+    expect(typeof handlers['window:focus']).toBe('function');
+    const root = doc.documentElement;
+    handlers['window:focus']({}, false);
+    expect(root.classList.contains('is-blurred')).toBe(true);
+    handlers['window:focus']({}, true);
+    expect(root.classList.contains('is-blurred')).toBe(false);
   });
 
   it('TB-23: 页面获得焦点时取消地址栏选中并恢复当前地址；Escape 取消编辑', () => {

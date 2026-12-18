@@ -1,7 +1,7 @@
 // main/group_panel.js — 标签组浮层的生命周期。
 //
 // 为什么是独立视图而不是标签栏里的一段 DOM：
-// 标签栏视图固定 74px 高（36 标签行 + 38 工具栏），往下弹的内容会被视图自己的
+// 标签栏视图固定 86px 高（42 标签行 + 44 工具栏），往下弹的内容会被视图自己的
 // 边界裁掉；要让标签栏"长高"就得把页面视图往下推 —— 那正是本项目历史上闪烁/
 // 几何脱节的来源（见 SPEC 渲染三宗罪）。所以浮层单独占一块矩形，压在页面之上，
 // 收起来时 setVisible(false)，全程不碰页面视图的几何。
@@ -15,7 +15,7 @@
 // 几何/开关这类判据全部走 shared/group_panel.cjs（纯函数，可单测），这里只做边。
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createView, attach, detach, raise } from './view_layer.js';
+import { createView, attach, detach, raise, childrenOf } from './view_layer.js';
 import groupPanel from '../shared/group_panel.cjs';
 import viewLiveness from '../shared/view_liveness.cjs';
 
@@ -25,7 +25,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 鼠标离开面板后等一小会儿再收。不加这段，从 pill 移到面板、或从面板移回 pill
 // 时中间那一瞬的 mouseleave 会把面板闪掉（两个视图之间的过界必然产生一次 leave）。
 const LEAVE_GRACE_MS = 220;
-const PANEL_BORDER_RADIUS = 8;
+const PANEL_BORDER_RADIUS = 12;
 
 /**
  * @param {object} deps
@@ -95,10 +95,15 @@ export function createGroupPanel(deps) {
       // 圆角必须施加在原生 View 上，而不只是 HTML body。
       // WebContentsView 继承 Electron.View；setBorderRadius 会裁剪原生表面本身。
       // 只用 CSS border-radius 会留下矩形 native surface，透明背景也不能代替原生裁剪。
-      view.setBackgroundColor('#202021');
+      // 背景色跟随当前主题（不能写死暗色）：首帧/重新显示时原生表面会先露出来，
+      // 写死深色会在浅色主题里闪一下黑块。
+      const bg = typeof deps.getPanelBackground === 'function' ? deps.getPanelBackground() : '#FDFCFA';
+      view.setBackgroundColor(bg);
       view.setBorderRadius(PANEL_BORDER_RADIUS);
       nativeBorderRadiusApplied = true;
       attach(win, view);
+      // 预创建时保持隐藏，等 show() 排好 bounds 再显示
+      try { if (typeof view.setVisible === 'function') view.setVisible(false); } catch { /* 旧内核忽略 */ }
       view.webContents.loadFile(path.join(__dirname, '../renderer/group_panel.html'));
       // 第一次打开时视图还在加载，push() 必然落空 —— 加载完补一次，
       // 否则用户看到的是一个"空的深色方块"，且要等下一次内容变化才会有东西。
@@ -224,6 +229,18 @@ export function createGroupPanel(deps) {
     await Promise.all([worker(), worker()]);
   }
 
+  /** 内容区（屏幕坐标系，已扣掉窗口外阴影边距；测试桩无 __frameInset 时边距为 0）。 */
+  function contentBoundsOf(win) {
+    const raw = win.getContentBounds();
+    const m = typeof win.__frameInset === 'function' ? (Number(win.__frameInset()) || 0) : 0;
+    return {
+      x: (raw.x || 0) + m,
+      y: (raw.y || 0) + m,
+      width: Math.max(0, raw.width - m * 2),
+      height: Math.max(0, raw.height - m * 2),
+    };
+  }
+
   function place(size) {
     if (!view) return;
     const next = { x: size.x, y: size.y, width: size.width, height: size.height };
@@ -244,7 +261,7 @@ export function createGroupPanel(deps) {
     if (win) {
       let alreadyTop = false;
       try {
-        const children = win.contentView && win.contentView.children;
+        const children = childrenOf(win);
         alreadyTop = Array.isArray(children) && children.length > 0 &&
           children[children.length - 1] === view;
       } catch { /* 旧内核或窗口销毁中：按未置顶处理 */ }
@@ -269,7 +286,7 @@ export function createGroupPanel(deps) {
     if (!win) return null;
     let bounds = null;
     try { bounds = view.getBounds(); } catch { return null; }
-    const content = win.getContentBounds();
+    const content = contentBoundsOf(win);
     const fit = groupPanel.fitHeight({
       content_h: m.content_h,
       max_h: content.height - groupPanel.TOP - groupPanel.EDGE,
@@ -308,7 +325,7 @@ export function createGroupPanel(deps) {
     const v = ensureView();
     if (!v) return false;
 
-    const bounds = win.getContentBounds();
+    const bounds = contentBoundsOf(win);
     place(groupPanel.panelSize({
       mode,
       anchorLeft,
@@ -361,7 +378,7 @@ export function createGroupPanel(deps) {
     if (!win) return false;
     try {
       const point = getCursorScreenPoint();
-      const content = win.getContentBounds();
+      const content = contentBoundsOf(win);
       const bounds = view.getBounds();
       if (!point || !content || !bounds) return false;
       const x = Number(point.x) - Number(content.x || 0);
@@ -409,7 +426,7 @@ export function createGroupPanel(deps) {
     // 每轮都重摆一次：位置/宽度可能因为窗口变化而不同（宽度是策略，不是布局），
     // 顺手 raise 一下（有页面被 setActive 提上来时会盖住面板）。高度仍用上次
     // 拟合结果，渲染层测量后会自己纠正。
-    const bounds = win.getContentBounds();
+    const bounds = contentBoundsOf(win);
     place(groupPanel.panelSize({
       mode,
       anchorLeft,
@@ -537,7 +554,13 @@ export function createGroupPanel(deps) {
     }
   }
 
+  /** 启动后提前把面板视图和 HTML 载好，第一次悬停/点击时不再等加载。 */
+  function preload() {
+    try { ensureView(); } catch { /* 预热失败等 show() 再建 */ }
+  }
+
   return {
+    preload,
     show,
     hide,
     refresh,

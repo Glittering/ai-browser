@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>通知</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body { font-family: var(--font-ui); color: var(--ink); -webkit-font-smoothing: antialiased; user-select: none; }
+  .notices {
+    display: flex; flex-direction: column; gap: 8px;
+    width: 300px; padding-top: 6px; pointer-events: none;
+  }
+  .notice {
+    pointer-events: auto; display: flex; align-items: flex-start; gap: 10px;
+    padding: 12px; border-radius: 12px;
+    background: var(--solid-strong); border: 1px solid var(--line);
+    box-shadow: 0 18px 40px -22px rgba(0, 0, 0, .4);
+    opacity: 0; transform: translateY(-6px);
+    transition: opacity .2s ease, transform .25s cubic-bezier(.2, 0, 0, 1);
+  }
+  .notice.is-on { opacity: 1; transform: none; }
+  .notice.has-path { cursor: pointer; }
+  .notice-ico {
+    flex: 0 0 auto; width: 28px; height: 28px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink-2);
+  }
+  .notice-ico svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .notice-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .notice-txt b { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+  .notice-txt span { font-size: 11.5px; line-height: 1.5; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .notice.is-info .notice-txt span { white-space: normal; }
+  .notice-x {
+    flex: 0 0 auto; width: 18px; height: 18px; border: 0; background: transparent; padding: 0;
+    border-radius: 5px; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-3); cursor: pointer; transition: background .15s ease, color .15s ease;
+  }
+  .notice-x:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+  .notice-x svg { width: 8px; height: 8px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+</style>
+</head>
+<body>
+<div class="notices" id="notices" aria-live="polite"></div>
+<script>
+let ipcRenderer = null;
+try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 预览 */ }
+const noticesEl = document.getElementById('notices');
+const live = [];
+
+function reportHeight() {
+  const h = noticesEl.children.length ? Math.ceil(noticesEl.getBoundingClientRect().height) : 0;
+  try { if (ipcRenderer) ipcRenderer.send('notices:height', h); } catch (_) {}
+}
+
+function removeNotice(item) {
+  if (!item || item.gone) return;
+  item.gone = true;
+  clearTimeout(item.timer);
+  const idx = live.indexOf(item);
+  if (idx !== -1) live.splice(idx, 1);
+  item.el.classList.remove('is-on');
+  setTimeout(() => {
+    item.el.remove();
+    reportHeight();
+  }, 260);
+}
+
+function addNotice(data) {
+  if (!data || typeof data !== 'object') return;
+  const kind = data.kind || 'download';
+  const icon = kind === 'info'
+    ? '<circle cx="8" cy="8" r="5.6"/><path d="M8 7.2v3.4"/><circle cx="8" cy="4.8" r=".7" fill="currentColor" stroke="none"/>'
+    : '<path d="M8 2.6v7.2"/><path d="M4.8 6.6 8 9.8l3.2-3.2"/><path d="M2.8 12.6h10.4"/>';
+  const el = document.createElement('div');
+  el.className = 'notice' + (data.path ? ' has-path' : '') + (kind === 'info' ? ' is-info' : '');
+  el.innerHTML = '<span class="notice-ico"><svg viewBox="0 0 16 16" aria-hidden="true">' + icon + '</svg></span>' +
+    '<span class="notice-txt"><b></b><span></span></span>' +
+    '<button class="notice-x" title="关闭通知" aria-label="关闭通知"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 2.2 7.8 7.8 M7.8 2.2 2.2 7.8"/></svg></button>';
+  el.querySelector('.notice-txt b').textContent = data.title || (kind === 'download' ? '下载完成' : '提示');
+  el.querySelector('.notice-txt span').textContent = data.desc || '';
+  noticesEl.appendChild(el);
+  const item = { el, timer: 0, gone: false };
+  live.push(item);
+  el.querySelector('.notice-x').addEventListener('click', (e) => {
+    e.stopPropagation();
+    removeNotice(item);
+    reportHeight();
+  });
+  el.addEventListener('click', () => {
+    if (data.path) {
+      try { if (ipcRenderer) ipcRenderer.send('dl:reveal', data.path); } catch (_) {}
+    }
+  });
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!item.gone) el.classList.add('is-on');
+  }));
+  const duration = Number(data.duration) > 0 ? Math.min(Number(data.duration), 20000) : 4600;
+  item.timer = setTimeout(() => {
+    removeNotice(item);
+    reportHeight();
+  }, duration);
+  while (live.length > 3) removeNotice(live[0]);
+  reportHeight();
+}
+
+if (ipcRenderer) {
+  ipcRenderer.on('notice:download', (_e, data) => addNotice(data));
+  ipcRenderer.on('notice:show', (_e, data) => addNotice(data));
+}
+reportHeight();
+</script>
+</body>
+</html>

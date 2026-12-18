@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>下载</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
 <!--
   download.html — 「下载结果」页。
 
@@ -24,55 +25,57 @@
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; }
   body {
-    background: #1e1e1e;
-    color: #d4d4d4;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+    background: var(--page);
+    color: var(--ink-2);
+    font-family: var(--font-ui);
     font-size: 13px;
     display: flex; align-items: center; justify-content: center;
     padding: 40px 24px;
+    -webkit-font-smoothing: antialiased;
   }
   .card {
     display: flex; gap: 20px; align-items: flex-start;
     max-width: 760px; width: 100%;
   }
   .thumb {
-    flex: none; width: 132px; height: 132px; border-radius: 8px;
-    background: #252526; border: 1px solid #3a3a3a;
+    flex: none; width: 132px; height: 132px; border-radius: 14px;
+    background: var(--card); border: 1px solid var(--line);
     display: flex; align-items: center; justify-content: center;
     overflow: hidden; position: relative;
   }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .thumb .glyph { font-size: 34px; font-weight: 700; color: #6b6b6b; letter-spacing: 0.5px; }
+  .thumb .glyph { font-family: var(--font-mono); font-size: 28px; font-weight: 700; color: var(--ink-3); letter-spacing: 0.5px; }
   .body { flex: 1; min-width: 0; }
-  h1 { font-size: 15px; font-weight: 600; color: #e8e8e8; margin-bottom: 6px; }
-  h1 .state { color: #4ec9b0; font-weight: 500; }
+  h1 { font-family: var(--font-serif); font-size: 20px; font-weight: 600; color: var(--ink); margin-bottom: 8px; letter-spacing: -.01em; }
+  h1 .state { color: var(--ok); font-weight: 500; font-size: 13px; font-family: var(--font-ui); }
   .name {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px; color: #9cdcfd; word-break: break-all;
+    font-family: var(--font-mono);
+    font-size: 12px; color: var(--ink-2); word-break: break-all;
     margin-bottom: 10px; line-height: 1.5;
   }
-  .meta { color: #858585; font-size: 12px; line-height: 1.9; margin-bottom: 16px; }
+  .meta { color: var(--ink-3); font-size: 12px; line-height: 1.9; margin-bottom: 16px; }
   .meta code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #b5b5b5; word-break: break-all;
+    font-family: var(--font-mono);
+    color: var(--ink-2); word-break: break-all;
   }
   .bar {
-    height: 4px; background: #333; border-radius: 2px; overflow: hidden;
+    height: 4px; background: color-mix(in srgb, var(--ink) 10%, transparent); border-radius: 999px; overflow: hidden;
     margin-bottom: 14px; display: none;
   }
   .bar.on { display: block; }
-  .bar > i { display: block; height: 100%; width: 0; background: #0e639c; transition: width .2s; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--tint); transition: width .2s; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   button {
-    background: #0e639c; color: #fff; border: none; border-radius: 4px;
-    padding: 7px 16px; font-size: 12px; cursor: pointer; font-family: inherit;
+    height: 34px; background: var(--ink); color: var(--page); border: 1px solid var(--ink);
+    border-radius: 10px; padding: 0 16px; font-size: 12.5px; cursor: pointer; font-family: inherit;
+    font-weight: 500; transition: opacity .15s ease, background .15s ease;
   }
-  button:hover { background: #1177bb; }
-  button.ghost { background: #3a3d41; }
-  button.ghost:hover { background: #4a4d51; }
+  button:hover { opacity: .88; }
+  button.ghost { background: transparent; color: var(--ink-2); border-color: var(--line); }
+  button.ghost:hover { opacity: 1; background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
   .url {
-    margin-top: 16px; color: #6a6a6a; font-size: 11px; line-height: 1.6;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    margin-top: 16px; color: var(--ink-3); font-size: 11px; line-height: 1.6;
+    font-family: var(--font-mono);
     word-break: break-all; max-height: 34px; overflow: hidden;
   }
 </style>

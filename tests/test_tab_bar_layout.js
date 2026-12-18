@@ -39,6 +39,14 @@ describe('TBL 归组与顺序', () => {
     expect(v.items.map((i) => (i.type === 'group' ? i.id : 'tab'))).toEqual(['agent:b', 'tab', 'agent:a']);
   });
 
+  it('TBL-2b 块顺序与侧栏一致：组后面新建的人页仍排在组后面，不会被挪到组前', () => {
+    // [h1, group a, h2] —— 侧栏显示 h1 → 组 → h2，标签条也必须是同一顺序
+    const tabs = [human(1, { active: true }), agent(2, 'agent:a'), human(3)];
+    const v = L.build(tabs, L.empty());
+    expect(v.items.map((i) => (i.type === 'group' ? 'group:' + i.id : 'tab:' + i.tab.id)))
+      .toEqual(['tab:1', 'group:agent:a', 'tab:3']);
+  });
+
   it('TBL-3 面板开着也不会把整组摊进标签条（摊开会把标签条挤满，正是要修的问题）', () => {
     const tabs = [human(1, { active: true }), agent(2, 'agent:a'), agent(3, 'agent:a')];
     const v = L.build(tabs, { open: 'agent:a', mode: 'list' });

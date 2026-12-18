@@ -3,21 +3,23 @@
 <head>
 <meta charset="utf-8">
 <title>主进程异常</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
 <style>
   /* 横幅只有 34px 高：所有尺寸都按"一行文字"设计，任何换行都会被裁掉，
-    所以主进程那边已经把消息压成一行（shared/error_banner.cjs）。 */
+     所以主进程那边已经把消息压成一行（shared/error_banner.cjs）。 */
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; overflow: hidden; }
   body {
     display: flex; align-items: center; gap: 10px;
     padding: 0 8px 0 12px;
-    background: #7f1d1d;
+    background: color-mix(in srgb, var(--danger) 86%, #000);
     color: #fff;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+    font-family: var(--font-ui);
     font-size: 12px;
     user-select: none;
     cursor: default;
-    border-top: 1px solid #b91c1c;
+    border-top: 1px solid color-mix(in srgb, var(--danger) 55%, #fff);
+    -webkit-font-smoothing: antialiased;
   }
   #icon { font-size: 13px; flex: none; opacity: 0.95; }
   #title { font-weight: 600; flex: none; letter-spacing: 0.2px; }
@@ -25,30 +27,31 @@
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: #fee2e2;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: rgba(255, 255, 255, .86);
+    font-family: var(--font-mono);
     font-size: 11.5px;
   }
   #count {
     display: none;
     flex: none;
-    background: #fff; color: #7f1d1d;
+    background: #fff; color: color-mix(in srgb, var(--danger) 80%, #000);
     border-radius: 8px; padding: 0 6px;
     font-size: 10.5px; font-weight: 700; line-height: 16px;
   }
   #log {
     flex: 0 1 auto; max-width: 34%;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: #fca5a5; font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: rgba(255, 255, 255, .68); font-size: 11px;
+    font-family: var(--font-mono);
   }
   #close {
     flex: none;
-    background: transparent; border: 1px solid #fca5a5; color: #fee2e2;
-    border-radius: 4px; width: 20px; height: 20px; line-height: 1;
+    background: transparent; border: 1px solid rgba(255, 255, 255, .45); color: rgba(255, 255, 255, .9);
+    border-radius: 6px; width: 20px; height: 20px; line-height: 1;
     cursor: pointer; font-size: 13px; font-family: inherit;
+    transition: background .15s ease, color .15s ease;
   }
-  #close:hover { background: #b91c1c; color: #fff; }
+  #close:hover { background: rgba(255, 255, 255, .18); color: #fff; }
 </style>
 </head>
 <body>

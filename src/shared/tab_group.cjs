@@ -21,7 +21,7 @@ const HUMAN_GROUP = 'human';
 const DEFAULT_LIMIT = 8;
 
 /** 组色板。只用于标签栏上那个小圆点，不承载语义。 */
-const COLORS = ['#7c6cf0', '#3fb6a8', '#e0a33e', '#e06c75', '#5aa9e6', '#c678dd'];
+const COLORS = ['#7c6cf0', '#e0a33e', '#3fb6a8', '#e06c75', '#5aa9e6'];
 
 function groupIdForSession(sessionId) {
   return sessionId ? 'agent:' + sessionId : HUMAN_GROUP;

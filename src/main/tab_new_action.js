@@ -32,6 +32,27 @@
  * @param {string} [deps.startUrl]                新页打开的地址
  * @returns {{ ok: boolean, private?: boolean, group?: string, tab?: number, error?: string }}
  */
+/**
+ * 新标签应该插在哪个标签之后：选中/激活标签所在的「块」之后。
+ * 激活的是人的一页 → 就在它后面；激活的是组里的一页 → 插在该组第一页之后
+ * （标签栏与侧栏都把整组当一个块，这样新页才会出现在整组后面，而不是钻到组里面）。
+ */
+function insertionAnchor(pm) {
+  try {
+    const active = pm && pm.activeTab;
+    if (!Number.isInteger(active)) return null;
+    if (!pm.tabs || typeof pm.tabs.has !== 'function' || !pm.tabs.has(active)) return null;
+    const gid = typeof pm.groupOfTab === 'function' ? pm.groupOfTab(active) : null;
+    if (!gid || gid === 'human' || typeof pm.tabs.keys !== 'function') return active;
+    for (const id of pm.tabs.keys()) {
+      if (pm.groupOfTab(id) === gid) return id;
+    }
+    return active;
+  } catch (_) {
+    return null;
+  }
+}
+
 export function handleTabNew(deps, opts) {
   const d = deps || {};
   const pm = d.pageManager;
@@ -40,9 +61,11 @@ export function handleTabNew(deps, opts) {
   // 显式点名要进哪一组（pill 上的「＋」、浮层上的「＋」走这条）。
   // 空串/非字符串一律当"没点名"——**不**去猜"大概是想进当前组"。
   const explicit = opts && typeof opts.group === 'string' && opts.group ? opts.group : null;
+  const anchor = insertionAnchor(pm);
+  const insertOpts = anchor === null ? {} : { insertAfterTabId: anchor };
   try {
     if (isPrivate) {
-      pm.newPrivateTab(d.startUrl);
+      pm.newPrivateTab(d.startUrl, insertOpts);
       return { ok: true, private: true };
     }
     if (explicit) {
@@ -57,7 +80,7 @@ export function handleTabNew(deps, opts) {
       return { ok: true, group: explicit, tab };
     }
     // 标签栏的「+」：永远是普通页（公共池），不管当前看的是哪一组。
-    pm.newTab(d.startUrl);
+    pm.newTab(d.startUrl, insertOpts);
     return { ok: true };
   } catch (e) {
     // 池到顶之类的错误不能静默：人点了按钮，必须有回执。

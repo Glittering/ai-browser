@@ -7,7 +7,7 @@
 
 export function createApplicationMenuTemplate({
   platform = process.platform,
-  appName = 'AI Browser',
+  appName = 'BFace',
   onToggleDevTools = () => {},
   onSetDevToolsMode = () => {},
   actions = {},

@@ -61,7 +61,7 @@ describe('buildBannerPayload()', () => {
   });
 
   it('BN-9: title 稳定（渲染侧把它当标签，不与正文重复）', () => {
-    expect(buildBannerPayload({ detail: 'boom' }).title).toBe('AI Browser 主进程异常');
+    expect(buildBannerPayload({ detail: 'boom' }).title).toBe('BFace 主进程异常');
   });
 
   it('BN-10: 入参为 null/undefined 不抛（崩溃路径里再抛一次就彻底没了）', () => {

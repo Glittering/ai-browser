@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/build_dmg.cjs — 把 AI Browser 打成 macOS .app，再压成 .dmg。
+// scripts/build_dmg.cjs — 把 BFace 打成 macOS .app，再压成 .dmg。
 //
 // # 为什么用 @electron/packager + hdiutil，而不是 electron-builder
 //
@@ -45,7 +45,7 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
 
-const APP_NAME = 'AI Browser';
+const APP_NAME = 'BFace';
 const OUT_DIR = path.join(root, 'dist');
 
 function parseArgs(argv) {
@@ -277,7 +277,7 @@ function build(packager, args) {
     // 不要直接改 png。
   })
     .then((paths) => {
-      // packager 返回的是外层目录（<out>/AI Browser-darwin-arm64/），
+      // packager 返回的是外层目录（<out>/BFace-darwin-arm64/），
       // 真正的 .app 在它里面。dmg 用外层目录当源（会带 LICENSE /
       // LICENSES.chromium.html，和 macOS 分发惯例一致），但改图标必须
       // 精确落到 .app 上 —— 之前把外层目录当 bundle，cp 直接 ENOENT。

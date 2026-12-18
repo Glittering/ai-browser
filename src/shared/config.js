@@ -37,8 +37,8 @@ export const config = {
   identityEnabled: identityUtil.isEnabledByDefault(process.env.AI_BROWSER_IDENTITY),
   userAgent: identity.userAgent,
   // Height of the in-app tab strip below the window title bar.
-  // 36px = tab row, 38px = toolbar row (address bar + back/forward/reload/stop).
-  tabBarHeight: 36 + 38,
+  // 42px = tab row, 44px = toolbar row (address bar + back/forward/reload/stop).
+  tabBarHeight: 42 + 44,
   // The session every tab view uses. **Must stay a single source of
   // truth**: session-level hooks (will-download, permission requests) are
   // installed on `session.fromPartition(viewPartition)`. Hooking

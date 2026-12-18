@@ -4,9 +4,9 @@
 // 为什么单独一份而不是复用 build_dmg.cjs：后者整条链路都是 macOS 专属
 // （ditto / sips / iconutil / PlistBuddy / *.app / *.dmg），在 Windows 上
 // 没有可用的等价物。这里只复用它的**打包语义**（name / IGNORE 黑名单 /
-// prune / asar），把平台换成 win32/x64，产物是带 AI Browser.exe 的便携目录。
+// prune / asar），把平台换成 win32/x64，产物是带 BFace.exe 的便携目录。
 //
-// 产出：dist/AI Browser-win32-x64/AI Browser.exe
+// 产出：dist/BFace-win32-x64/BFace.exe
 // 用法：node scripts/build_win.cjs
 //
 // 注意：Windows 版可执行文件的图标需要 .ico。build/icon.ico 由
@@ -21,7 +21,7 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
 
-const APP_NAME = 'AI Browser';
+const APP_NAME = 'BFace';
 const OUT_DIR = path.join(root, 'dist');
 
 // 与 build_dmg.cjs 完全一致的黑名单：测试/文档/构建产物/Electron 发行版/图标母版

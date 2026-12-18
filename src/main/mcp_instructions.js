@@ -1,6 +1,6 @@
 // MCP InitializeResult instructions: keep the always-injected contract short and actionable.
 export const MCP_INSTRUCTIONS = [
-  'AI Browser is a real, visible browser; the user can watch and take over.',
+  'BFace is a real, visible browser; the user can watch and take over.',
   'Use for website work: open a page, read, click, fill a form, log in, publish, upload/download, or access signed-in data.',
   'Prefer it to headless for JS-rendered/signed-in pages, and to desktop-automation / computer-use for page work.',
   'Loop: browse_navigate -> browse_get_tree {subset:"interactive"} -> browse_act {action,target,based_on}. based_on blocks stale actions; reread when stale. success:true means the action was dispatched, not done; verify with browse_diff.',

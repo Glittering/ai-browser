@@ -138,3 +138,37 @@ describe('tab:new 进已有组（TN-6..）', () => {
     expect(pm.calls[0].kind).toBe('private');
   });
 });
+
+// 2026-12-18：点「+」新开的一页必须插在选中/激活标签（或激活组）的后面，而不是永远追加到末尾。
+describe('tab:new 插入位置（TN-12..）', () => {
+  function makeOrderedPm(order, groups, activeTab) {
+    const calls = [];
+    const tabs = new Map(order.map((id) => [id, {}]));
+    return {
+      calls,
+      tabs,
+      activeTab,
+      groupOfTab: (id) => groups[id] || 'human',
+      newTab: (url, opts) => { calls.push({ kind: 'plain', url, opts }); return 99; },
+      newPrivateTab: (url, opts) => { calls.push({ kind: 'private', url, opts }); return 100; },
+    };
+  }
+
+  it('TN-12 激活的是普通页：插在那一页后面', () => {
+    const pm = makeOrderedPm([1, 2, 3], {}, 2);
+    handleTabNew({ pageManager: pm, startUrl: 'about:blank' });
+    expect(pm.calls[0].opts).toEqual({ insertAfterTabId: 2 });
+  });
+
+  it('TN-13 激活的是组里的一页：插在整组块后面（锚点取该组第一页）', () => {
+    const pm = makeOrderedPm([1, 2, 3, 4], { 2: 'agent:a', 3: 'agent:a' }, 3);
+    handleTabNew({ pageManager: pm, startUrl: 'about:blank' });
+    expect(pm.calls[0].opts).toEqual({ insertAfterTabId: 2 });
+  });
+
+  it('TN-14 「+无痕」同样插在激活标签后面', () => {
+    const pm = makeOrderedPm([1, 2, 3], {}, 2);
+    handleTabNew({ pageManager: pm, startUrl: 'about:blank' }, { private: true });
+    expect(pm.calls[0]).toMatchObject({ kind: 'private', opts: { insertAfterTabId: 2 } });
+  });
+});

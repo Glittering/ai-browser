@@ -19,7 +19,7 @@ const pkg = require('../package.json');
 const HELP = `ai-browser ${pkg.version}
 
 Usage:
-  ai-browser [start]          Launch the visible AI Browser window
+  ai-browser [start]          Launch the visible BFace window
   ai-browser mcp              Run the MCP stdio server (17 browse_* tools)
   ai-browser skill [list|install|print]
                               Install the bundled agent skills into your client

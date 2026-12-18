@@ -497,7 +497,7 @@ if (!releaseAssets.length) {
 
       const progPath = `/tmp/aib-upload-${name}.log`;
       console.log(`    → ${name}（${(size / 1024 / 1024).toFixed(1)} MB，进度见 ${progPath}）`);
-      // 单引号包裹 + 内部单引号转义：文件名里有空格（AI Browser），必须引住。
+      // 单引号包裹 + 内部单引号转义：文件名里有空格（BFace），必须引住。
       const q = (x) => `'${String(x).replace(/'/g, `'\\''`)}'`;
       lines.push([
         'curl', '-sS', '-X', 'POST',
@@ -679,7 +679,7 @@ if (args.includes('--no-install')) {
     // %APPDATA%\ai-browser，不动登录态。
     const ins = spawnSync(setup, ['/S'], { cwd: ROOT, timeout: 180000 });
     if (ins.status === 0) {
-      ok(`已安装：${path.join(process.env.LOCALAPPDATA || '%LOCALAPPDATA%', 'Programs', 'AI Browser')}`);
+      ok(`已安装：${path.join(process.env.LOCALAPPDATA || '%LOCALAPPDATA%', 'Programs', 'BFace')}`);
       mark('安装');
     } else {
       fail(`安装失败（Setup.exe 退出码 ${ins.status}）`);
@@ -737,10 +737,10 @@ if (args.includes('--no-install')) {
   } else {
     fail(`已安装的 App 验收失败（PASS=${tally[0] || '?'} FAIL=${tally[1] || '?'}）—— 桌面上那个包的行为和源码不一致：`);
     console.log((vrOut.split('\n').filter((l) => /FAIL \||ERR|失败明细/.test(l)).slice(0, 12)).map((l) => '    ' + l).join('\n'));
-    warn('补救：npm run verify:app  （默认验 /Applications/AI Browser.app，可用 AIB_APP= 指定）');
+    warn('补救：npm run verify:app  （默认验 /Applications/BFace.app，可用 AIB_APP= 指定）');
   }
 } else if (process.platform === 'win32') {
-  const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'AI Browser', 'AI Browser.exe');
+  const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'BFace', 'BFace.exe');
   if (!fs.existsSync(exe)) {
     fail(`找不到已安装的 App：${exe}`);
     warn(`补救：手工运行 dist/installer/AI-Browser-${to}-win32-x64-Setup.exe 后再验收`);

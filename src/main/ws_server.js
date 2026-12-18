@@ -149,7 +149,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
   // 由 index.js 据此弹横幅。**不主动退出**：端口冲突可能是临时的（另一个实例
   // 正在关），窗口留着比直接消失更好，但状态必须如实说出来。
   ready.then(() => {
-    console.log(`AI Browser WS server listening on ws://${bound.address}:${bound.port}`);
+    console.log(`BFace WS server listening on ws://${bound.address}:${bound.port}`);
   }).catch((err) => {
     const e = err instanceof Error ? err : new Error(String(err));
     listenError = e;

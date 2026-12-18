@@ -691,8 +691,8 @@ describe('初始下载接管（不依赖 loading.html）', () => {
 });
 
 describe('首次真实导航的状态机出口（newTab → beginNav）', () => {
-  // freshWindow 的内容区是 1280×800，减去标签栏 74 → 整号视图是 {0,74,1280,726}。
-  const FULL = { x: 0, y: 74, width: 1280, height: 726 };
+  // freshWindow 的内容区是 1280×800，减去标签栏 86 → 整号视图是 {0,86,1280,714}。
+  const FULL = { x: 0, y: 86, width: 1280, height: 714 };
   // 默认路径不再经过占位页：newTab 直接发真实导航。loading / pending 由
   // beginNav 写、由三个出口清 —— 只有一处状态机，失败一次不能永久卡住
   // （2026-11-02：状态机停在 'loading'，pendingNavUrl 的闸门跟着失效）。
@@ -705,8 +705,8 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
 
   it('PM-31 几何只有一个出口：窗口缩小浮层跟着夹，放大不把它撑回去', () => {
     const tid = pm.newTab('https://a.example/', { popupRect: { x: 300, y: 200, width: 420, height: 520 } });
-    pm._layoutAllViews({ width: 500, height: 600 });   // 内容区 500×526
-    expect(pm.tabs.get(tid).getBounds(), '浮层不许跑到窗口外面去').toEqual({ x: 80, y: 80, width: 420, height: 520 });
+    pm._layoutAllViews({ width: 500, height: 600 });   // 内容区 500×516
+    expect(pm.tabs.get(tid).getBounds(), '浮层不许跑到窗口外面去').toEqual({ x: 80, y: 86, width: 420, height: 514 });
     pm._layoutAllViews({ width: 1280, height: 800 });
     expect(pm.tabs.get(tid).getBounds(), '可用区变大不等于站点重新请求过尺寸').toEqual({ x: 300, y: 200, width: 420, height: 520 });
     // 对照：普通 tab 永远铺满
@@ -716,14 +716,14 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
   });
 
   it('PM-32 布局审计的反查也问同一份判据：浮层被"纠正"回整屏才算坏，占小格子不算坏', () => {
-    const popup = pm.newTab('https://a.example/', { popupRect: { x: 10, y: 84, width: 300, height: 200 } });
+    const popup = pm.newTab('https://a.example/', { popupRect: { x: 10, y: 86, width: 300, height: 200 } });
     const normal = pm.newTab('https://b.example/', { show: false });
     expect(pm._layoutIsBad(popup, pm.tabs.get(popup).getBounds()), '正合请求 → 不该报').toBe(false);
     expect(pm._layoutIsBad(popup, FULL), '浮层被摆成整屏 → 正是这条审计要看见的形态').toBe(true);
     expect(pm._layoutIsBad(normal, FULL), '普通页铺满是对的').toBe(false);
-    expect(pm._layoutIsBad(normal, { x: 0, y: 74, width: 640, height: 726 }), '普通页缩一半是错的（历史 bug）').toBe(true);
+    expect(pm._layoutIsBad(normal, { x: 0, y: 86, width: 640, height: 714 }), '普通页缩一半是错的（历史 bug）').toBe(true);
     // 白屏自检里"该占多大"问的是同一个函数：判据分叉 = 每个弹窗都被记成 layout_mismatch
-    expect(pm._expectedBounds(popup)).toEqual({ x: 10, y: 84, width: 300, height: 200 });
+    expect(pm._expectedBounds(popup)).toEqual({ x: 10, y: 86, width: 300, height: 200 });
     expect(pm._expectedBounds(normal)).toEqual(FULL);
     expect(pm._expectedBounds(null)).toEqual(FULL);   // null = "可用区"本身，不是某个 tab
   });
@@ -931,14 +931,14 @@ describe('首次真实导航的状态机出口（newTab → beginNav）', () => 
 
   it('PM-35 listTabs 把浮层的矩形报出去（agent 按整屏点这一页会打空）', () => {
     const normal = pm.newTab('https://a.example/');
-    const popup = pm.newTab('https://b.example/', { show: false, popupRect: { x: 10, y: 84, width: 300, height: 200 } });
+    const popup = pm.newTab('https://b.example/', { show: false, popupRect: { x: 10, y: 86, width: 300, height: 200 } });
     const byId = new Map(pm.listTabs().map((t) => [t.id, t]));
     expect(byId.get(normal).popup, '普通 tab 不该带 popup 字段（省 token，也不制造噪音）').toBeUndefined();
-    expect(byId.get(popup).popup).toEqual({ x: 10, y: 84, width: 300, height: 200 });
+    expect(byId.get(popup).popup).toEqual({ x: 10, y: 86, width: 300, height: 200 });
   });
 
   it('PM-36 关弹窗后矩形跟着消失：下一个 tab 不许继承浮层尺寸', () => {
-    const tid = pm.newTab('https://a.example/', { popupRect: { x: 10, y: 84, width: 300, height: 200 } });
+    const tid = pm.newTab('https://a.example/', { popupRect: { x: 10, y: 86, width: 300, height: 200 } });
     pm.closeTab(tid);
     expect(pm._popupRects.has(tid)).toBe(false);
     const next = pm.newTab('https://b.example/');
@@ -1175,6 +1175,52 @@ describe('后台标签页静音：agent 的后台页不出声，人的页照旧'
     const byId = new Map(pm.listTabs().map((t) => [t.id, t]));
     expect(byId.get(bg).muted).toBe(true);
     expect(byId.get(1).muted, '没静音的页不该带这个字段').toBeUndefined();
+  });
+
+  it('PM-45 人点音频标记：手动静音压过"人眼前永远有声"，再点恢复', () => {
+    const a = pm.newTab('https://a.example/');
+    expect(pm.listTabs().find((t) => t.id === a).muted).toBeUndefined();
+    expect(pm.toggleTabMute(a)).toEqual({ ok: true, muted: true });
+    expect(pm.tabs.get(a).webContents.isMuted()).toBe(true);
+    let row = pm.listTabs().find((t) => t.id === a);
+    expect(row.muted).toBe(true);
+    expect(row.user_muted).toBe(true);
+    pm.setActive(a);   // 重新激活 / 全表重算不能把手动静音冲掉
+    expect(pm.tabs.get(a).webContents.isMuted()).toBe(true);
+    expect(pm.toggleTabMute(a)).toEqual({ ok: true, muted: false });
+    expect(pm.tabs.get(a).webContents.isMuted()).toBe(false);
+    row = pm.listTabs().find((t) => t.id === a);
+    expect(row.muted).toBeUndefined();
+    expect(row.user_muted).toBeUndefined();
+    expect(pm.toggleTabMute(999)).toMatchObject({ ok: false });
+  });
+
+  it('PM-46 后台被自动静音的 agent 页，人点一下也能取消静音（手选压过自动判据）', () => {
+    pm.newTab('https://human.example/');
+    const bg = pm.newTab('https://a.example/', { show: false, group: agentGroup('s1') });
+    expect(pm.tabs.get(bg).webContents.isMuted()).toBe(true);
+    expect(pm.toggleTabMute(bg)).toEqual({ ok: true, muted: false });
+    expect(pm.tabs.get(bg).webContents.isMuted()).toBe(false);
+    pm.setActive(1);
+    pm.setActive(bg);
+    pm.setActive(1);
+    expect(pm.tabs.get(bg).webContents.isMuted(), '切页重算不能把人选的取消静音按回去').toBe(false);
+    expect(pm.toggleTabMute(bg)).toEqual({ ok: true, muted: true });
+    expect(pm.tabs.get(bg).webContents.isMuted()).toBe(true);
+  });
+
+  it('PM-47 listTabs 报 loading / audible 供标签栏画加载圈与音频标记', () => {
+    const tid = pm.newTab('https://media.example/');
+    const wc = pm.tabs.get(tid).webContents;
+    pm._tabNavState.set(tid, 'ready');
+    wc.loading = false;
+    expect(pm.listTabs().find((t) => t.id === tid).loading).toBeUndefined();
+    wc.loading = true;
+    expect(pm.listTabs().find((t) => t.id === tid).loading).toBe(true);
+    wc.loading = false;
+    expect(pm.listTabs().find((t) => t.id === tid).audible).toBeUndefined();
+    wc.isCurrentlyAudible = () => true;
+    expect(pm.listTabs().find((t) => t.id === tid).audible).toBe(true);
   });
 });
 
@@ -2239,6 +2285,22 @@ describe('同组开页（newTabInGroup）', () => {
     const id = pm.newTabInGroup('human', 'https://example.com');
     expect(pm.groupOfTab(id)).toBe('human');
     expect(ensured.length, '人的页不该建池').toBe(0);
+  });
+
+  it('PM-PRIV-7: 组内新增插在当前选中页后面；当前页不在该组才追加到组尾', () => {
+    const ensured = [];
+    pm.setSessionPool(poolOf(ensured));
+    const a = pm.newPrivateTab('https://example.com/a');
+    const gid = pm.groupOfTab(a);
+    const b = pm.newTabInGroup(gid, 'https://example.com/b'); // active=a → 排在 a 后
+    const human = pm.newTab('https://human.example/');
+    pm.setActive(a);
+    const d = pm.newTabInGroup(gid, 'https://example.com/d'); // active=a → 排在 a 后（b 前）
+    const groupIds = () => [...pm.tabs.keys()].filter((id) => pm.groupOfTab(id) === gid);
+    expect(groupIds()).toEqual([a, d, b]);
+    pm.setActive(human);
+    const e = pm.newTabInGroup(gid, 'https://example.com/e'); // active 不在组里 → 组尾
+    expect(groupIds()).toEqual([a, d, b, e]);
   });
 });
 

@@ -10,7 +10,7 @@
 //
 // 与 build_win.cjs 同构：复用 build_dmg.cjs 的打包语义（name / IGNORE 黑名单 /
 // prune / asar），只换平台。产出：
-//   dist/AI Browser-linux-x64/           可执行目录
+//   dist/BFace-linux-x64/           可执行目录
 //   dist/AI-Browser-<version>-linux-x64.tar.gz
 //
 // ⚠️ 本机是 macOS，只能**交叉打包**，无法运行验证。所以这里额外做两件
@@ -24,7 +24,7 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
 
-const APP_NAME = 'AI Browser';
+const APP_NAME = 'BFace';
 const OUT_DIR = path.join(root, 'dist');
 
 // 与 build_dmg.cjs / build_win.cjs 完全一致的黑名单（见那两处的长注释：
@@ -122,7 +122,7 @@ function build(packager) {
     require('./verify_asar.cjs').assertAsarDeps(out);
 
     // 解包后怎么跑，写在包里 —— 这个产物没有安装器，用户需要知道两句：
-    // ① 直接跑 ./AI Browser；② chrome-sandbox 没有 setuid root 时要加 --no-sandbox。
+    // ① 直接跑 ./BFace；② chrome-sandbox 没有 setuid root 时要加 --no-sandbox。
     fs.writeFileSync(path.join(out, 'README-linux.txt'), [
       `${APP_NAME} ${pkg.version} (linux-x64)`,
       '',

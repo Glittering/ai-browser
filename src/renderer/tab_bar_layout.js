@@ -80,24 +80,21 @@
     const active = list0.find((t) => t.active);
     const activeGroup = active ? (active.group || HUMAN) : null;
 
-    const order = [];
-    const byGroup = new Map();
+    // 排序单位是「块」：人的每一页是一块，每个标签组整体是一块。
+    // 块的位置 = 组里第一页出现的位置；组内其余页不再单独占位。
+    // 侧栏（sidebar.html loadTabs）用的是同一条规则 —— 两个视图必须给出同一顺序，
+    // 否则"新建的标签到底排在组前还是组后"会各说各话（用户 2026-12-18 报的就是这个）。
+    const items = [];
+    const seenGroups = new Set();
     for (const t of list0) {
       const g = t.group || HUMAN;
-      if (!byGroup.has(g)) {
-        byGroup.set(g, []);
-        order.push(g);
-      }
-      byGroup.get(g).push(t);
-    }
-
-    const items = [];
-    for (const g of order) {
-      const list = byGroup.get(g);
       if (g === HUMAN) {
-        for (const tab of list) items.push({ type: 'tab', tab: tab });
+        items.push({ type: 'tab', tab: t });
         continue;
       }
+      if (seenGroups.has(g)) continue;
+      seenGroups.add(g);
+      const list = list0.filter((x) => (x.group || HUMAN) === g);
       const head = list[0];
       items.push({
         type: 'group',

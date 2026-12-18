@@ -523,7 +523,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case 'browse_quit': {
       // Fire and forget — the WS server closes before we'd get the response.
       try { await wsClient.call('ui.quit', {}); } catch (e) {}
-      return { content: [{ type: 'text', text: 'AI Browser shutting down' }] };
+      return { content: [{ type: 'text', text: 'BFace shutting down' }] };
     }
 
     default:
@@ -567,7 +567,7 @@ async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
     // stderr is for logging only; stdout is the MCP protocol
-    console.error('AI Browser MCP server started (stdio, lazy Electron)');
+    console.error('BFace MCP server started (stdio, lazy Electron)');
   }
 }
 

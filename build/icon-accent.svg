@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!--
+    BFace · 双面 图标母版（橙版 / app 图标）
+    橙色圆角方块 + 纸白模块化 B（竖胶囊 + 上下两瓣，留缝）；
+    固定两色，无投影、无描边、无渐变。
+  -->
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="#FF7A45"/>
+  <g transform="translate(171 154.5) scale(11)">
+    <path fill="#FAF8F4" d="M15 8H19A5 5 0 0 1 24 13V51A5 5 0 0 1 19 56H15A5 5 0 0 1 10 51V13A5 5 0 0 1 15 8ZM34 8H38A11 11 0 0 1 38 30H34A5 5 0 0 1 29 25V13A5 5 0 0 1 34 8ZM34 35H41A11 11 0 0 1 41 57H34A5 5 0 0 1 29 52V40A5 5 0 0 1 34 35Z"/>
+  </g>
+</svg>

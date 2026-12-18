@@ -290,7 +290,7 @@ export async function startMcpHttpTransport({ createServer, env = process.env })
 
     if (!bearerTokenMatches(req.headers.authorization, token)) {
       writeJson(res, 401, { error: 'unauthorized' }, {
-        'WWW-Authenticate': 'Bearer realm="AI Browser MCP"',
+        'WWW-Authenticate': 'Bearer realm="BFace MCP"',
       });
       return;
     }

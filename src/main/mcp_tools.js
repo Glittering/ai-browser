@@ -412,7 +412,7 @@ export const MCP_TOOLS = [
   {
     name: 'browse_quit',
     title: 'Quit browser',
-    description: 'Gracefully shut down the AI Browser (releases resources).',
+    description: 'Gracefully shut down BFace (releases resources).',
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {} }
   }

@@ -70,7 +70,7 @@ let asarPath = null;
     process.exit(1);
   }
   if (platform === 'darwin') {
-    appPath = path.join(distDir, appDirName, 'AI Browser.app');
+    appPath = path.join(distDir, appDirName, 'BFace.app');
     asarPath = path.join(appPath, 'Contents', 'Resources', 'app.asar');
   } else {
     asarPath = path.join(distDir, appDirName, 'resources', 'app.asar');
@@ -88,11 +88,11 @@ if (!fs.existsSync(asarPath)) {
 {
   const label = platform === 'darwin' ? '主可执行文件' : '可执行文件';
   const bin = platform === 'darwin'
-    ? path.join(appPath, 'Contents', 'MacOS', 'AI Browser')
+    ? path.join(appPath, 'Contents', 'MacOS', 'BFace')
     : path.join(
       distDir,
       fs.readdirSync(distDir).find((n) => n.endsWith(`-${platform}-${arch}`)),
-      platform === 'win32' ? 'AI Browser.exe' : 'AI Browser',
+      platform === 'win32' ? 'BFace.exe' : 'BFace',
     );
   if (!fs.existsSync(bin)) {
     problems.push(`${label}不存在：${path.relative(ROOT, bin)}`);

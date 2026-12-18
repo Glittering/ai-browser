@@ -43,7 +43,7 @@ describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
     const a = GP.panelSize({ mode: 'list', anchorLeft: 100, windowWidth: 1200, windowHeight: 800 });
     expect(a.width).toBe(GP.LIST_W);
     expect(a.y).toBe(GP.TOP);
-    expect(a.y).toBe(36);                 // 不是 74：中间不能隔一条工具栏
+    expect(a.y).toBe(40);                 // 不是 84：中间不能隔一条工具栏
     expect(a.x).toBe(100);
     expect(a.max_h).toBe(800 - GP.TOP - GP.EDGE);
   });

@@ -113,12 +113,12 @@ describe('标签组浮层的关闭仲裁', () => {
     expect(h.view.setVisible).toHaveBeenLastCalledWith(false);
   });
 
-  it('原生 WebContentsView 本身设置 8px 圆角裁剪', () => {
+  it('原生 WebContentsView 本身设置 12px 圆角裁剪', () => {
     const h = makeHarness();
     h.panel.show({ group: 'agent:a', mode: 'list', anchorLeft: 20 });
-    expect(h.view.setBackgroundColor).toHaveBeenCalledWith('#202021');
-    expect(h.view.setBorderRadius).toHaveBeenCalledWith(8);
-    expect(h.panel.state().native_border_radius).toBe(8);
+    expect(h.view.setBackgroundColor).toHaveBeenCalledWith('#FDFCFA');
+    expect(h.view.setBorderRadius).toHaveBeenCalledWith(12);
+    expect(h.panel.state().native_border_radius).toBe(12);
   });
 
   it('refresh 的几何没有变化时不重复 setBounds 或重排原生视图层级', () => {

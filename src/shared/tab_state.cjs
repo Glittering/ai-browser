@@ -37,12 +37,14 @@ const PER_TAB = [
   { field: '_openedTabs' },          // 键 = 发起 window.open 的那个 tab
   { field: '_popupRects' },          // 这一页是浮层时它请求的矩形；漏清 = 新 tab 继承弹窗尺寸
   { field: '_mutedTabs' },           // Set：被我们按住声音的页；漏清 = 新 tab 生下来就"没声音"，而没人按住过它
+  { field: '_muteOverrides' },       // Map<tabId, boolean>：人点标签上的音频标记留下的手动静音/取消静音
   { field: '_tabHasDraft' },         // 这一页有没提交的输入（淘汰保护）；漏清 = 新 tab 永远挤不掉
   // ---- 导航状态机 ----
   { field: '_tabNavState' },
   { field: '_pendingNavUrl' },       // 键 = tab，值 = 正在打开（还没 commit）的地址
   { field: '_initialNavigationTabs' }, // 首次主文档尚未提交；下载接管资格随 tab 清理
   { field: '_lastMainUrl' },         // 键 = tab，值 = 上一次主框架导航的 URL（记验证码墙现场用）；漏清 = 新 tab 的"上一页"是上一任的
+  { field: '_tabFavicon' },          // 键 = tab，值 = 站点图标 URL；漏清 = 新 tab 顶着上一任的图标
   { field: '_failedNav' },           // 键 = tab，值 = 刚失败过的地址集合（返回时跳过）；漏清 = 新 tab 会莫名跳过某个网址
   { field: '_httpFallbackTried' },    // 键 = tab，值 = 已降级过的 https 地址；漏清 = 新 tab 对同一地址不再尝试 http
   // ---- 浏览器级对话框 ----

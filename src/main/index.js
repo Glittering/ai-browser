@@ -1,7 +1,7 @@
 // main/index.js — Electron entry v5 (multi-tab, real UI)
 // One process, one WS server, multiple tabs with real tab bar.
-import { app, BrowserWindow, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage, Menu, clipboard } from 'electron';
-import { createView, attach, detach, raise } from './view_layer.js';
+import { app, BrowserWindow, View, ipcMain, net, session, dialog, screen, powerMonitor, shell, nativeImage, Menu, clipboard, nativeTheme } from 'electron';
+import { createView, attach, detach, raise, setContentRoot } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,8 +20,16 @@ import { VERSION } from '../shared/version.js';
 import updateUtil from '../shared/update_check.cjs';
 import { createUpdateChecker, UPDATE_START_DELAY_MS } from './update_checker.js';
 import mediaDoc from '../shared/media_doc.cjs';
+import bookmarksUtil from '../shared/bookmarks.cjs';
+import { createBookmarkStore } from './bookmark_store.js';
+import aiProviders from '../shared/ai_providers.cjs';
+import { createAiStore } from './ai_store.js';
+import { createThemeStore } from './theme_store.js';
+import { askAi } from './ai_ask.js';
 import { parseWatchdogTargets, isWatchdogEnabled, decideWatchdogAction, pruneRestartLog, WATCHDOG_FAIL_LIMIT } from '../shared/watchdog.js';
 import { wrapSetActive } from '../shared/tab_hooks.js';
+import addressInput from '../shared/address_input.cjs';
+const { normalizeUrlInput } = addressInput;
 import { initErrorLog, recordError, markShutdown, getLogPath, recordDiag, flightBegin, flightEnd } from './error_log.js';
 import errorBanner from '../shared/error_banner.cjs';
 // .cjs 一律默认导入：ESM 从 .cjs 做具名导入依赖 cjs-module-lexer 静态识别，
@@ -44,7 +52,7 @@ const __dirname = path.dirname(__filename);
 // `app.getName()`，而它读的是 package.json 的 name —— 用户在标题栏、Mission
 // Control、窗口切换器里看到的是 `@glittering0717/ai-browser`（npm 包名）。
 // 产品名必须是我们自己声明的常量。
-const APP_DISPLAY_NAME = 'AI Browser';
+const APP_DISPLAY_NAME = 'BFace';
 
 // CRITICAL: set userData BEFORE app.whenReady — session/cookie storage
 // is initialized during ready, so setting it after loses persistence.
@@ -177,7 +185,7 @@ function showNativeFatalDialog(detail) {
     + detail
     + '\n\n已写入日志：\n' + (getLogPath() || '(日志未就绪)');
   if (!app.isReady()) {
-    try { dialog.showErrorBox('AI Browser 主进程异常（启动阶段）', body); } catch {}
+    try { dialog.showErrorBox('BFace 主进程异常（启动阶段）', body); } catch {}
     return;
   }
   setTimeout(() => {
@@ -188,8 +196,8 @@ function showNativeFatalDialog(detail) {
     try {
       const p = dialog.showMessageBox({
         type: 'error',
-        title: 'AI Browser 主进程异常',
-        message: 'AI Browser 主进程异常',
+        title: 'BFace 主进程异常',
+        message: 'BFace 主进程异常',
         detail: body,
         buttons: ['好'],
         noLink: true,
@@ -226,15 +234,23 @@ function createTabBarView() {
   const view = createView({
     webPreferences: { contextIsolation: false, nodeIntegration: true },
   });
+  // 菜单展开时标签栏视图会临时变高，气泡之外的区域需要透明露出页面。
+  try { view.setBackgroundColor('#00000000'); } catch {}
   bindTextEditingContextMenu({ webContents: view.webContents, Menu, window: mainWindow });
   attach(mainWindow, view);
   try {
-    const cb = mainWindow.getContentBounds();
+    const cb = innerContentBounds();
     view.setBounds({ x: 0, y: 0, width: cb.width, height: TAB_BAR_HEIGHT });
   } catch {
     view.setBounds({ x: 0, y: 0, width: 1280, height: TAB_BAR_HEIGHT });
   }
   view.webContents.loadFile(path.join(__dirname, '../renderer/tab_bar.html'));
+  view.webContents.on('did-finish-load', () => {
+    sendChromeFullscreenState();
+    try {
+      view.webContents.send('window:focus', !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()));
+    } catch (_) { /* 窗口正在销毁 */ }
+  });
 
   // 渲染进程真的死了（killed/crashed）时主动报一声并触发自愈，而不是等 1.5s 轮询。
   // clean-exit 也要管：标签栏是常驻视图，"正常退出"对它就是不该发生的丢失。
@@ -277,6 +293,7 @@ function ensureTabBarAlive(force = false) {
     try { detach(mainWindow, tabBarView); } catch {}
   }
   try {
+    tabBarMenuHeight = 0;
     tabBarView = createTabBarView();
     tabBarRebuildAt = now;
     tabBarRebuildCount++;
@@ -299,14 +316,33 @@ function layoutWithBanner() {
   // 几何变了，浮层贴的位置就失效了（它按 pill 当时的 left 定位）。
   // 与其让它挂在错误的坐标上，不如收起 —— 鼠标还在 pill 上，重新悬停就出来了。
   try { if (groupPanel) groupPanel.hide(); } catch (_) { /* 面板正在销毁 */ }
+  applyFrameLayout();
   let b;
-  try { b = mainWindow.getContentBounds(); } catch { return; }
+  try { b = innerContentBounds(); } catch { return; }
   // ⚠️ 不能裸写 tabBarView.webContents.isDestroyed()：webContents 在 close/destroy
   // 后会变成 undefined，那样会抛 "Cannot read properties of undefined" 击穿主进程
   // （2026-10-30 白屏事故的 22 次崩溃，全在这条链上）。统一走 isAlive。
   if (isAlive(tabBarView)) {
-    tabBarView.setBounds({ x: 0, y: 0, width: b.width, height: TAB_BAR_HEIGHT });
+    if (htmlFsTabId !== null) {
+      if (htmlFsHeaderShown) {
+        try { tabBarView.setVisible(true); } catch (_) {}
+        tabBarView.setBounds({
+          x: 0, y: 0, width: b.width,
+          height: Math.min(b.height, TAB_BAR_HEIGHT),
+        });
+      } else if (!htmlFsHideTimer) {
+        try { tabBarView.setVisible(false); } catch (_) {}
+      }
+    } else {
+      try { tabBarView.setVisible(true); } catch (_) {}
+      tabBarView.setBounds({
+        x: 0, y: 0, width: b.width,
+        height: Math.min(b.height, TAB_BAR_HEIGHT + (tabBarMenuHeight || 0)),
+      });
+    }
   }
+  layoutSidebar();
+  layoutNotices();
   const inset = errorBannerView ? ERROR_BANNER_HEIGHT : 0;
   if (pageManager) pageManager._bottomInset = inset;
   if (isAlive(errorBannerView)) {
@@ -318,6 +354,426 @@ function layoutWithBanner() {
     });
   }
   if (pageManager) pageManager._layoutAllViews(b);
+}
+
+// ---- 视频/页面 HTML 全屏：头部自动隐藏 ----
+// 全屏时页面铺满整个窗口（page_manager._htmlFullscreen），头部改成一个浮在上面的
+// 自动隐藏层：默认滑出去，鼠标移到屏幕最顶部滑下来，移开再滑上去。
+const HTML_FS_HOT_ZONE = 4;      // 顶部热区高度（px）
+const HTML_FS_SLIDE_MS = 260;    // 与 tab_bar.html 的 #canopy transition 时长对齐
+
+function sendChromeFullscreenState() {
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  try {
+    tabBarView.webContents.send('chrome:fullscreen', {
+      active: htmlFsTabId !== null,
+      shown: htmlFsHeaderShown,
+    });
+  } catch (_) { /* 标签栏正在重建 */ }
+}
+
+function stopHtmlFsPoll() {
+  if (htmlFsPoll) { clearInterval(htmlFsPoll); htmlFsPoll = null; }
+}
+
+function showHtmlFsHeader() {
+  if (htmlFsTabId === null || htmlFsHeaderShown) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  htmlFsHeaderShown = true;
+  if (htmlFsHideTimer) { clearTimeout(htmlFsHideTimer); htmlFsHideTimer = null; }
+  let b;
+  try { b = innerContentBounds(); } catch { return; }
+  const view = ensureTabBarAlive(false);
+  if (isAlive(view)) {
+    try { view.setVisible(true); } catch (_) {}
+    try { view.setBounds({ x: 0, y: 0, width: b.width, height: Math.min(b.height, TAB_BAR_HEIGHT) }); } catch (_) {}
+    try { raise(mainWindow, view); } catch (_) {}
+  }
+  sendChromeFullscreenState();
+}
+
+function hideHtmlFsHeader() {
+  if (htmlFsTabId === null || !htmlFsHeaderShown) return;
+  htmlFsHeaderShown = false;
+  sendChromeFullscreenState();
+  if (htmlFsHideTimer) clearTimeout(htmlFsHideTimer);
+  htmlFsHideTimer = setTimeout(() => {
+    htmlFsHideTimer = null;
+    if (htmlFsTabId === null || htmlFsHeaderShown) return;
+    if (isAlive(tabBarView)) {
+      try { tabBarView.setVisible(false); } catch (_) {}
+    }
+  }, HTML_FS_SLIDE_MS);
+  if (htmlFsHideTimer && typeof htmlFsHideTimer.unref === 'function') htmlFsHideTimer.unref();
+}
+
+function htmlFsPollTick() {
+  if (htmlFsTabId === null || !mainWindow || mainWindow.isDestroyed()) { stopHtmlFsPoll(); return; }
+  let b, p;
+  try {
+    b = innerScreenBounds();
+    p = screen.getCursorScreenPoint();
+  } catch { return; }
+  const x = p.x - b.x;
+  const y = p.y - b.y;
+  const inX = x >= 0 && x < b.width;
+  if (!htmlFsHeaderShown) {
+    if (inX && y >= 0 && y <= HTML_FS_HOT_ZONE) showHtmlFsHeader();
+  } else if (!inX || y < 0 || y > TAB_BAR_HEIGHT) {
+    hideHtmlFsHeader();
+  }
+}
+
+function startHtmlFsPoll() {
+  if (htmlFsPoll) return;
+  htmlFsPoll = setInterval(htmlFsPollTick, 40);
+  if (htmlFsPoll && typeof htmlFsPoll.unref === 'function') htmlFsPoll.unref();
+}
+
+function enterHtmlFullscreen(tabId) {
+  if (!mainWindow || mainWindow.isDestroyed() || !pageManager) return;
+  if (htmlFsTabId === tabId) return;
+  htmlFsTabId = tabId;
+  pageManager._htmlFullscreen = true;
+  htmlFsHeaderShown = false;
+  if (htmlFsHideTimer) { clearTimeout(htmlFsHideTimer); htmlFsHideTimer = null; }
+  try { if (groupPanel) groupPanel.hide(); } catch (_) {}
+  if (sidebarOpen) { try { setSidebarOpen(false); } catch (_) {} }
+  let b;
+  try { b = innerContentBounds(); } catch { return; }
+  // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画。
+  if (isAlive(tabBarView)) {
+    try { tabBarView.setVisible(true); } catch (_) {}
+    try {
+      tabBarView.setBounds({ x: 0, y: 0, width: b.width, height: Math.min(b.height, TAB_BAR_HEIGHT) });
+    } catch (_) {}
+  }
+  try { pageManager._layoutAllViews(b); } catch (_) {}
+  try { pageManager.afterGeometryChange(); } catch (_) {}
+  if (isAlive(tabBarView)) { try { raise(mainWindow, tabBarView); } catch (_) {} }
+  sendChromeFullscreenState();
+  // 滑出动画结束后隐藏视图，鼠标事件重新落回全屏页面
+  htmlFsHideTimer = setTimeout(() => {
+    htmlFsHideTimer = null;
+    if (htmlFsTabId === null || htmlFsHeaderShown) return;
+    if (isAlive(tabBarView)) { try { tabBarView.setVisible(false); } catch (_) {} }
+  }, HTML_FS_SLIDE_MS);
+  if (htmlFsHideTimer && typeof htmlFsHideTimer.unref === 'function') htmlFsHideTimer.unref();
+  startHtmlFsPoll();
+}
+
+function leaveHtmlFullscreen() {
+  if (htmlFsTabId === null) return;
+  htmlFsTabId = null;
+  htmlFsHeaderShown = false;
+  stopHtmlFsPoll();
+  if (htmlFsHideTimer) { clearTimeout(htmlFsHideTimer); htmlFsHideTimer = null; }
+  if (pageManager) pageManager._htmlFullscreen = false;
+  if (isAlive(tabBarView)) { try { tabBarView.setVisible(true); } catch (_) {} }
+  sendChromeFullscreenState();
+  layoutWithBanner();
+  try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
+  if (sidebarOpen && isAlive(sidebarView)) {
+    try { raise(mainWindow, sidebarView); } catch (_) {}
+  }
+}
+
+function onHtmlFullscreenChange(tabId, entering) {
+  if (entering) {
+    if (pageManager && tabId !== pageManager.activeTab) return;
+    enterHtmlFullscreen(tabId);
+  } else if (htmlFsTabId === tabId) {
+    leaveHtmlFullscreen();
+  }
+}
+
+// ---- 左侧收藏夹 / 侧栏视图（browser-art .sidebar）----
+function layoutSidebar() {
+  if (!sidebarOpen || !isAlive(sidebarView) || !mainWindow || mainWindow.isDestroyed()) return;
+  let b;
+  try { b = innerContentBounds(); } catch { return; }
+  // 视图铺满整窗：左侧 264px 是侧栏本体，其余透明区域用来接「点侧栏外收起」。
+  // 面板自身仍是 264px（见 sidebar.html），不会挡住整页的可视内容。
+  sidebarView.setBounds({
+    x: 0, y: 0,
+    width: b.width,
+    height: b.height,
+  });
+}
+
+function clearSidebarReclaim() {
+  if (sidebarReclaimTimer) { clearTimeout(sidebarReclaimTimer); sidebarReclaimTimer = null; }
+}
+
+function scheduleSidebarReclaim() {
+  clearSidebarReclaim();
+  sidebarReclaimTimer = setTimeout(() => {
+    sidebarReclaimTimer = null;
+    if (sidebarOpen || !isAlive(sidebarView)) return;
+    try { detach(mainWindow, sidebarView); } catch {}
+    try { sidebarView.webContents.close(); } catch {}
+    sidebarView = null;
+  }, VIEW_RECLAIM_MS);
+  if (typeof sidebarReclaimTimer.unref === 'function') sidebarReclaimTimer.unref();
+}
+
+function clearGroupReclaim() {
+  if (groupReclaimTimer) { clearTimeout(groupReclaimTimer); groupReclaimTimer = null; }
+}
+
+function scheduleGroupReclaim() {
+  clearGroupReclaim();
+  if (!groupPanel || groupPanel.isVisible()) return;
+  groupReclaimTimer = setTimeout(() => {
+    groupReclaimTimer = null;
+    try {
+      if (!groupPanel || groupPanel.isVisible()) return;
+      groupPanel.destroy();
+    } catch (_) {}
+  }, VIEW_RECLAIM_MS);
+  if (typeof groupReclaimTimer.unref === 'function') groupReclaimTimer.unref();
+}
+
+function ensureSidebarView() {
+  if (isAlive(sidebarView)) return sidebarView;
+  if (sidebarView) {
+    try { detach(mainWindow, sidebarView); } catch {}
+    sidebarView = null;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const view = createView({
+    webPreferences: { contextIsolation: false, nodeIntegration: true },
+  });
+  sidebarView = view;
+  try { view.setBackgroundColor('#00000000'); } catch {}
+  view.webContents.on('did-finish-load', () => {
+    if (!isAlive(view)) return;
+    try { view.webContents.send('sidebar:state', { open: sidebarOpen }); } catch {}
+    try { view.webContents.send('sidebar:refresh'); } catch {}
+  });
+  view.webContents.loadFile(path.join(__dirname, '../renderer/sidebar.html'));
+  return view;
+}
+
+/** 鼠标移到侧栏按钮上时提前建好并隐藏挂载：首次点击就直接滑出，不闪空档。 */
+function prepareSidebar() {
+  clearSidebarReclaim();
+  const view = ensureSidebarView();
+  if (!view || !mainWindow || mainWindow.isDestroyed()) return view;
+  try { attach(mainWindow, view); } catch {}
+  try { view.setVisible(false); } catch {}
+  if (!sidebarOpen) scheduleSidebarReclaim();
+  return view;
+}
+
+function pushSidebarStateToTabBar() {
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  try { tabBarView.webContents.send('sidebar:state', { open: sidebarOpen }); } catch {}
+}
+
+function setSidebarOpen(open) {
+  const next = !!open;
+  if (sidebarHideTimer) { clearTimeout(sidebarHideTimer); sidebarHideTimer = null; }
+  clearSidebarReclaim();
+  if (next) {
+    sidebarOpen = true;
+    const view = ensureSidebarView();
+    if (view && mainWindow && !mainWindow.isDestroyed()) {
+      try { attach(mainWindow, view); } catch {}
+      try { raise(mainWindow, view); } catch {}
+      layoutSidebar();
+      try { view.setVisible(true); } catch {}
+      try {
+        if (!view.webContents.isLoading()) {
+          view.webContents.send('sidebar:state', { open: true });
+          view.webContents.send('sidebar:refresh');
+        }
+      } catch {}
+    }
+  } else {
+    sidebarOpen = false;
+    if (isAlive(sidebarView)) {
+      try { sidebarView.webContents.send('sidebar:state', { open: false }); } catch {}
+    }
+    sidebarHideTimer = setTimeout(() => {
+      sidebarHideTimer = null;
+      if (sidebarOpen || !isAlive(sidebarView)) return;
+      try { sidebarView.setVisible(false); } catch {}
+      scheduleSidebarReclaim();
+    }, 320);
+    if (typeof sidebarHideTimer.unref === 'function') sidebarHideTimer.unref();
+  }
+  pushSidebarStateToTabBar();
+}
+
+// ---- 下载完成通知（browser-art .notices：右上角浮层，带进出动画）----
+function humanFileSize(n) {
+  const v0 = Number(n);
+  if (!Number.isFinite(v0) || v0 <= 0) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = v0, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+  return (i === 0 ? Math.round(v) : (v >= 100 ? v.toFixed(0) : v.toFixed(1))) + u[i];
+}
+
+function formatDownloadNotice(dl, dir) {
+  let folder = '';
+  try { folder = path.basename(String(dir || (pageManager && pageManager.downloadMonitor.baseDir) || '')); } catch { folder = ''; }
+  if (!folder || /^(downloads?|下载)$/i.test(folder)) folder = '下载';
+  const name = String(dl && dl.filename || '文件');
+  const size = humanFileSize(dl && dl.total_bytes);
+  return {
+    title: '下载完成',
+    desc: name + (size ? ' · ' + size : '') + ' · 已保存到「' + folder + '」',
+    path: String(dl && dl.path || ''),
+  };
+}
+
+function layoutNotices() {
+  if (!isAlive(noticesView) || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!noticesHeight) {
+    try { noticesView.setVisible(false); } catch {}
+    return;
+  }
+  let b;
+  try { b = innerContentBounds(); } catch { return; }
+  const w = Math.max(0, Math.min(300, b.width - 28));
+  noticesView.setBounds({ x: b.width - 14 - w, y: 88, width: w, height: noticesHeight });
+  try { noticesView.setVisible(true); } catch {}
+}
+
+function ensureNoticesView() {
+  if (isAlive(noticesView)) return noticesView;
+  if (noticesView) {
+    try { detach(mainWindow, noticesView); } catch {}
+    noticesView = null;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const view = createView({
+    webPreferences: { contextIsolation: false, nodeIntegration: true },
+  });
+  noticesView = view;
+  noticesReady = false;
+  try { view.setBackgroundColor('#00000000'); } catch {}
+  view.webContents.on('did-finish-load', () => {
+    if (!isAlive(view)) return;
+    noticesReady = true;
+    const queue = pendingNotices;
+    pendingNotices = [];
+    for (const item of queue) {
+      if (!item || !item.channel) continue;
+      try { view.webContents.send(item.channel, item.payload); } catch {}
+    }
+    layoutNotices();
+  });
+  view.webContents.loadFile(path.join(__dirname, '../renderer/notices.html'));
+  try { attach(mainWindow, view); } catch {}
+  return view;
+}
+
+function pushNotice(channel, payload) {
+  if (!payload) return;
+  const view = ensureNoticesView();
+  if (!view) return;
+  try { raise(mainWindow, view); } catch {}
+  if (noticesReady) {
+    try { view.webContents.send(channel, payload); } catch {}
+  } else {
+    pendingNotices.push({ channel, payload });
+  }
+}
+
+function showDownloadNotice(payload) {
+  pushNotice('notice:download', payload);
+}
+
+function showToast(payload) {
+  if (!payload) return;
+  pushNotice('notice:show', { kind: 'info', duration: 6000, ...payload });
+}
+
+// ---- 收藏夹（主进程唯一真相）----
+function currentBookmarkPage() {
+  if (!pageManager) return null;
+  const wc = activeWebContents();
+  if (!wc) return null;
+  let committed = '';
+  try { committed = wc.getURL(); } catch {}
+  let pending = '';
+  try { pending = pageManager.pendingNavUrl ? (pageManager.pendingNavUrl(pageManager.activeTab) || '') : ''; } catch {}
+  const url = pending || committed;
+  const canonical = bookmarksUtil.canonicalUrl(url);
+  if (!canonical) return null;
+  let title = '';
+  if (!pending || pending === committed) {
+    try { title = wc.getTitle(); } catch {}
+  }
+  let favicon = '';
+  try { favicon = pageManager.faviconOf(pageManager.activeTab); } catch {}
+  return { url: canonical, title: bookmarksUtil.normalizeTitle(title, canonical), favicon };
+}
+
+function bookmarksPayload() {
+  const page = currentBookmarkPage();
+  const activeUrl = page ? page.url : '';
+  const list = bookmarkStore ? bookmarkStore.list() : [];
+  return {
+    bookmarks: list,
+    activeUrl,
+    bookmarked: !!(bookmarkStore && activeUrl && bookmarkStore.has(activeUrl)),
+  };
+}
+
+function pushBookmarksState(force = false) {
+  const payload = bookmarksPayload();
+  const sig = payload.activeUrl + '|' + (payload.bookmarked ? '1' : '0') + '|' +
+    payload.bookmarks.map((b) => b.url + '\n' + b.title).join('\n');
+  if (!force && sig === lastBookmarksSig) return;
+  lastBookmarksSig = sig;
+  if (isAlive(tabBarView) && frameAlive(tabBarView)) {
+    try { tabBarView.webContents.send('bookmarks:state', payload); } catch {}
+  }
+  if (isAlive(sidebarView) && frameAlive(sidebarView)) {
+    try { sidebarView.webContents.send('bookmarks:state', payload); } catch {}
+  }
+}
+
+// ---- 地址栏 AI 搜索：默认平台的主进程唯一真相 ----
+function aiStatePayload() {
+  return { default: aiStore ? aiStore.getDefault() : aiProviders.DEFAULT_AI_ID };
+}
+
+function pushAiState() {
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  try { tabBarView.webContents.send('ai:state', aiStatePayload()); } catch (_) { /* 标签栏正在重建 */ }
+}
+
+// ---- 界面主题：亮/暗切换，主进程持有唯一真相（nativeTheme.themeSource 统管所有界面页）----
+function themeStatePayload() {
+  return { theme: nativeTheme.shouldUseDarkColors ? 'dark' : 'light' };
+}
+
+function pageBgColor() {
+  return nativeTheme.shouldUseDarkColors ? '#0F0F13' : '#FAF8F4';
+}
+
+// 窗口 1px 外圈颜色：无边框窗口拿不到 DWM 的焦点阴影变化，用描边明暗补上焦点反馈。
+function windowBorderColor(focused) {
+  if (nativeTheme.shouldUseDarkColors) return focused ? '#4A4A54' : '#28282F';
+  return focused ? '#BDB8B0' : '#E2DDD6';
+}
+
+let lastWindowFocused = true;
+
+function applyWindowBorder(focused) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.setBackgroundColor(windowBorderColor(focused)); } catch (_) {}
+}
+
+function pushThemeState() {
+  applyWindowBorder(lastWindowFocused);
+  if (!isAlive(tabBarView) || !frameAlive(tabBarView)) return;
+  try { tabBarView.webContents.send('theme:state', themeStatePayload()); } catch (_) { /* 标签栏正在重建 */ }
 }
 
 function ensureErrorBanner() {
@@ -422,7 +878,7 @@ function reportFatalInner(detail) {
     });
     try {
       dialog.showErrorBox(
-        'AI Browser 主进程异常（启动阶段）',
+        'BFace 主进程异常（启动阶段）',
         p.detail + '\n\n已写入日志：\n' + (p.log_path || '(日志未就绪)')
       );
     } catch {}
@@ -550,6 +1006,61 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 const PORT = config.wsPort;
 const TAB_BAR_HEIGHT = config.tabBarHeight;
+// 不透明无边框窗口：去掉原生标题栏，圆角/外阴影直接用系统（Win10 方角 + 系统外框阴影，
+// Win11 由 roundedCorners 额外拿到系统圆角）。不再使用透明窗口和自绘圆角/阴影：
+// 省掉整窗 alpha 合成、整窗阴影层与页面圆角裁剪，GPU/内存回到旧简单版水平。
+// 无边框窗口 DWM 阴影不随焦点变化，也不画窗口描边；这里留 1px 不透明外圈（窗口底色，
+// 随焦点/主题变色）当可见描边，防止浅色界面和白背景融在一起，同样零额外合成开销。
+const FRAME_INSET = 1;
+const WINDOW_RADIUS = 0;
+let contentRoot = null;
+
+function frameInset() {
+  if (!mainWindow || mainWindow.isDestroyed()) return 0;
+  try { if (mainWindow.isMaximized() || mainWindow.isFullScreen()) return 0; } catch (_) {}
+  return FRAME_INSET;
+}
+
+/** 子视图坐标系下的内容区（已扣掉窗口外阴影边距）。 */
+function innerContentBounds() {
+  let raw;
+  try { raw = mainWindow.getContentBounds(); } catch { return { x: 0, y: 0, width: 1280, height: 800 }; }
+  const m = frameInset();
+  return {
+    x: 0, y: 0,
+    width: Math.max(0, raw.width - m * 2),
+    height: Math.max(0, raw.height - m * 2),
+  };
+}
+
+/** 屏幕坐标系下的内容区（用于光标位置判定、标签屏幕坐标）。 */
+function innerScreenBounds() {
+  let raw;
+  try { raw = mainWindow.getContentBounds(); } catch { return { x: 0, y: 0, width: 1280, height: 800 }; }
+  const m = frameInset();
+  return {
+    x: raw.x + m, y: raw.y + m,
+    width: Math.max(0, raw.width - m * 2),
+    height: Math.max(0, raw.height - m * 2),
+  };
+}
+
+/** 内容根容器缩进 frameInset()（1px 外圈露出窗口底色作描边；最大化/全屏时为 0）。 */
+function applyFrameLayout() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  let raw;
+  try { raw = mainWindow.getContentBounds(); } catch { return; }
+  const m = frameInset();
+  if (contentRoot) {
+    try {
+      contentRoot.setBounds({
+        x: m, y: m,
+        width: Math.max(0, raw.width - m * 2),
+        height: Math.max(0, raw.height - m * 2),
+      });
+    } catch (_) {}
+  }
+}
 
 // Network watchdog tuning (#5). We only need the NetworkService to round-trip,
 // not any specific host — so we probe MULTIPLE hosts concurrently and treat the
@@ -570,6 +1081,27 @@ let mainWindow = null;
 let wsServer = null;
 let tabBarView = null;
 let groupPanel = null;
+let sidebarView = null;
+let sidebarOpen = false;
+let sidebarHideTimer = null;
+let sidebarReclaimTimer = null;
+let groupReclaimTimer = null;
+const VIEW_RECLAIM_MS = 30000; // 隐藏/仅预热的浮层闲置 30s 后回收渲染进程，下次悬停再建
+let tabBarMenuHeight = 0;
+let htmlFsTabId = null;
+let htmlFsHeaderShown = false;
+let htmlFsPoll = null;
+let htmlFsHideTimer = null;
+let bookmarkStore = null;
+let lastBookmarksSig = '';
+let aiStore = null;
+let aiAskRun = 0;
+let themeStore = null;
+let noticesView = null;
+let noticesReady = false;
+let noticesHeight = 0;
+let pendingNotices = [];
+const notifiedDownloads = new Set();
 let pageManager = null;
 let profilePool = null;
 let tabRefreshInterval = null;
@@ -622,7 +1154,7 @@ if (gotLock) {
     user_data: config.userDataDir,
     note: '另一个实例持有单实例锁，本进程退出（避免两个进程共享同一 Chromium profile 并抢同一端口）',
   });
-  console.error('[index] another AI Browser instance is already running — quitting');
+  console.error('[index] another BFace instance is already running — quitting');
   app.quit();
 }
 
@@ -730,8 +1262,8 @@ function applyAppIcon() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
+    width: 1280 + FRAME_INSET * 2,
+    height: 800 + FRAME_INSET * 2,
     // 见文件头 APP_DISPLAY_NAME：不显式给 title 会显示成 npm 包名。
     // 真实显示值由 updateWindowTitle() 按当前标签页覆盖。
     title: APP_DISPLAY_NAME,
@@ -741,30 +1273,56 @@ function createWindow() {
     // 先不显示：如何显示由 showInitialWindow() 按焦点策略决定 —— 窗口必须真实可见
     // （产品承诺人可随时介入），但被 agent 拉起时不该把用户正在做的事打断。
     show: false,
+    // 不透明无边框窗口：去掉原生标题栏，保留系统外框阴影与缩放/贴靠；
+    // Win10 为方角，Win11 由 roundedCorners 自动拿到系统圆角（均为系统原生绘制，零合成开销）。
+    frame: false,
+    roundedCorners: true,
+    transparent: false,
+    hasShadow: true,
+    backgroundColor: windowBorderColor(true),
+    autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
 
+  mainWindow.__frameInset = frameInset;
   // 窗口标题统一由 updateWindowTitle() 控制（当前标签页标题 + 产品名）。
-  // 主窗口自己的 webContents 不加载页面，但 renderer 重启的瞬间可能出现空
-  // document.title，Electron 会拿它把标题清成空字符串 —— 这里直接掐断。
   mainWindow.webContents.on('page-title-updated', (e) => { e.preventDefault(); });
+
+  // 界面视图根容器：铺满整个窗口，子视图坐标仍从 0 开始
+  contentRoot = new View();
+  setContentRoot(mainWindow, contentRoot);
+  try { mainWindow.contentView.addChildView(contentRoot); } catch (_) {}
 
   // Tab bar — needs nodeIntegration for ipcRenderer
   tabBarView = createTabBarView();
+  applyFrameLayout();
 
   // Init PageManager
   pageManager = PageManager.getInstance(mainWindow);
+  applyFrameLayout();
+  // 收藏夹：JSON 持久化在 userData 下，主进程持有唯一真相。
+  bookmarkStore = createBookmarkStore(path.join(config.userDataDir, 'bookmarks.json'));
+  lastBookmarksSig = '';
+  aiStore = createAiStore(path.join(config.userDataDir, 'ai_default.json'));
   // 进度明细只推给下载管理页；工具栏徽标只在活动任务数量变化时刷新。
   let activeDownloadCount = pageManager.downloadMonitor.activeCount();
-  pageManager.onDownloadChange = () => {
+  pageManager.onDownloadChange = (change) => {
     const nextCount = pageManager.downloadMonitor.activeCount();
     if (nextCount !== activeDownloadCount) {
       activeDownloadCount = nextCount;
       pushNavState();
     }
+    try {
+      const dl = change && change.type === 'download' ? change.download : null;
+      if (dl && dl.state === 'completed' && dl.id && !notifiedDownloads.has(dl.id)) {
+        notifiedDownloads.add(dl.id);
+        if (notifiedDownloads.size > 500) notifiedDownloads.delete(notifiedDownloads.values().next().value);
+        showDownloadNotice(formatDownloadNotice(dl, change.dir));
+      }
+    } catch (_) { /* 通知失败不影响下载本身 */ }
   };
   // Chrome UI 只订阅两个浏览器交互边界：页面重新获得键盘焦点、真实标签创建完成。
   // 不等轮询发现新 tab；页面 focus 也负责把地址栏编辑态交还给页面。
@@ -779,6 +1337,14 @@ function createWindow() {
     const view = pageManager.tabs.get(tabId);
     if (view && view.webContents) {
       const wc = view.webContents;
+      wc.on('enter-html-full-screen', () => onHtmlFullscreenChange(tabId, true));
+      wc.on('leave-html-full-screen', () => onHtmlFullscreenChange(tabId, false));
+      wc.once('destroyed', () => { if (htmlFsTabId === tabId) leaveHtmlFullscreen(); });
+      // 标签栏右侧的加载圈 / 音频标记：主进程事件一到就立刻刷新，不等 1.5s 轮询。
+      const refreshTabChrome = () => { try { refreshTabBar(); } catch (_) {} };
+      wc.on('did-start-loading', refreshTabChrome);
+      wc.on('did-stop-loading', refreshTabChrome);
+      wc.on('audio-state-changed', refreshTabChrome);
       bindPageContextMenu({
         webContents: wc,
         Menu,
@@ -940,10 +1506,14 @@ function createWindow() {
     getWindow: () => mainWindow,
     getPageManager: () => pageManager,
     getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+    // 原生表面底色跟主题走，避免浅色主题下首次/重开时闪黑
+    getPanelBackground: () => (nativeTheme.shouldUseDarkColors ? '#1A1A20' : '#FDFCFA'),
     // 状态回推给标签栏 —— pill 的高亮必须跟着**真实**状态走
     // （Esc、鼠标移出、组被回收都会改它，标签栏自己是猜不到这些的）。
-    onState: () => pushPanelState(),
+    onState: () => { pushPanelState(); scheduleGroupReclaim(); },
   });
+  // 标签组面板与侧栏都改为按需创建（见 group:prepare / sidebar:prepare）：
+  // 启动时不再常驻 2 个隐藏渲染进程，首次悬停到 pill / 侧栏按钮时再预热。
   // 调试口（ui.panel_debug）。浮层挂在悬停上，e2e 没法"把鼠标移过去" ——
   // 没有这个口就永远只能靠人手点，等于这块 UI 没有自动化验证。
   // 它不是 MCP 工具，agent 的工具表里看不到它。
@@ -965,8 +1535,8 @@ function createWindow() {
         + "return JSON.stringify(o);})()";
       let pills = [];
       try { pills = JSON.parse(await tabBarView.webContents.executeJavaScript(src)); } catch { pills = []; }
-      let c = { x: 0, y: 0 };
-      try { c = mainWindow.getContentBounds(); } catch { /* 窗口正在销毁 */ }
+      let c = { x: 0, y: 0, width: 0, height: 0 };
+      try { c = innerScreenBounds(); } catch { /* 窗口正在销毁 */ }
       return {
         ok: true,
         content: c,
@@ -980,15 +1550,11 @@ function createWindow() {
 
   // Create first tab.
   //
-  // 默认页用 baidu.com：国内可达、无登录墙、重定向链短。但注意它**不是**必须的 ——
-  // 用户报"打开 ai-browser 白屏"时，我们实测过两种独立成因（见 showInitialWindow
-  // 的注释），跟默认页选谁无关；换成 about:blank 只会把"加载失败的白屏"变成
-  // "空白页的白屏"，问题更大（连错误提示都没有）。
-  //
-  // 可由 AI_BROWSER_START_URL 覆盖；设为空字符串则开空白页。
+  // 默认页用空白页：底色按系统亮/暗切换（见 preload/bridge.cjs 的空白页样式），
+  // 比固定首页更安静自然；需要默认首页时用 AI_BROWSER_START_URL 覆盖。
   const START_URL = process.env.AI_BROWSER_START_URL !== undefined
     ? (process.env.AI_BROWSER_START_URL || null)
-    : 'https://www.baidu.com';
+    : null;
   // 关掉最后一页时补出来的那一页开在哪（判据见 page_manager._ensureOneTab）。
   // 与启动页同一个地址：人在"全关完了"的时候预期看到的是浏览器默认首页。
   pageManager.homeUrl = START_URL;
@@ -1072,6 +1638,18 @@ function createWindow() {
     refreshTabBar();
   });
   ipcMain.handle('tab:list', () => pageManager.listTabs());
+  // 点标签上的音频标记：静音 / 取消静音这一页。
+  ipcMain.on('tab:toggle-mute', (_e, tabId) => {
+    if (!pageManager || !Number.isInteger(tabId)) return;
+    const r = pageManager.toggleTabMute(tabId);
+    if (r && r.ok) refreshTabBar();
+  });
+  // 长按拖拽调整标签/标签组位置：顺序写回主进程，标签栏与侧栏共用同一份排序
+  ipcMain.on('tab:reorder', (_e, spec) => {
+    if (!pageManager) return;
+    const r = pageManager.reorderBlocks(spec);
+    if (r && r.ok) refreshTabBar();
+  });
 
   // === 版本号与在线更新 ===
   // 版本号唯一来源是 shared/version.js；标签栏只展示主进程给的值。
@@ -1230,6 +1808,129 @@ function createWindow() {
     refreshTabBar();
   });
 
+  // 无边框窗口的窗口三键（由 tab_bar 的 .caption / .traffic 发出）。
+  // 只受理标签栏自己的 renderer，站点页面调不动窗口控制。
+  const isTabBarSender = (event) => {
+    try { return isAlive(tabBarView) && event.sender === tabBarView.webContents; } catch { return false; }
+  };
+  ipcMain.on('window:minimize', (event) => {
+    if (!isTabBarSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.minimize();
+  });
+  ipcMain.on('window:toggle-maximize', (event) => {
+    if (!isTabBarSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  ipcMain.on('window:close', (event) => {
+    if (!isTabBarSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.close();
+  });
+
+  // 左侧收藏夹/侧栏开合 + 右侧更多菜单（菜单展开时临时加高标签栏视图）
+  ipcMain.on('sidebar:toggle', (event) => {
+    if (!isTabBarSender(event)) return;
+    setSidebarOpen(!sidebarOpen);
+  });
+  ipcMain.on('sidebar:close', (event) => {
+    try {
+      if (isAlive(sidebarView) && event.sender === sidebarView.webContents) setSidebarOpen(false);
+    } catch {}
+  });
+  // 悬停预热：不打开，只提前把视图建好挂好，点击时直接滑出。
+  ipcMain.on('sidebar:prepare', (event) => {
+    if (!isTabBarSender(event)) return;
+    try { prepareSidebar(); } catch (_) {}
+  });
+  ipcMain.on('group:prepare', (event) => {
+    if (!isTabBarSender(event)) return;
+    try {
+      if (groupPanel) { groupPanel.preload(); scheduleGroupReclaim(); }
+    } catch (_) {}
+  });
+  ipcMain.handle('sidebar:get-state', () => ({ open: sidebarOpen }));
+  ipcMain.handle('chrome:fullscreen-state', () => ({
+    active: htmlFsTabId !== null,
+    shown: htmlFsHeaderShown,
+  }));
+
+  // 收藏夹
+  ipcMain.handle('bookmarks:list', () => bookmarksPayload());
+  ipcMain.on('bookmarks:toggle', (event) => {
+    if (!isTabBarSender(event) || !bookmarkStore) return;
+    const page = currentBookmarkPage();
+    if (!page) return;
+    bookmarkStore.toggle(page);
+    lastBookmarksSig = '';
+    pushBookmarksState(true);
+  });
+  ipcMain.on('bookmarks:remove', (event, url) => {
+    try {
+      if (!bookmarkStore || !isAlive(sidebarView) || event.sender !== sidebarView.webContents) return;
+    } catch { return; }
+    bookmarkStore.remove(url);
+    lastBookmarksSig = '';
+    pushBookmarksState(true);
+  });
+  ipcMain.on('bookmarks:open', (event, url) => {
+    try {
+      if (!isAlive(sidebarView) || event.sender !== sidebarView.webContents) return;
+    } catch { return; }
+    const target = bookmarksUtil.canonicalUrl(url);
+    if (!target || !pageManager) return;
+    pageManager.navigate(target, pageManager.activeTab).catch(() => {});
+  });
+
+  // === 地址栏 AI 搜索 ===
+  ipcMain.handle('ai:state', () => aiStatePayload());
+  ipcMain.on('ai:set-default', (event, id) => {
+    if (!isTabBarSender(event) || !aiStore) return;
+    aiStore.setDefault(String(id || ''));
+    pushAiState();
+  });
+  ipcMain.handle('theme:state', () => themeStatePayload());
+  ipcMain.on('theme:set', (event, next) => {
+    if (!isTabBarSender(event) || !themeStore) return;
+    const saved = themeStore.setTheme(next);
+    try { nativeTheme.themeSource = saved || 'system'; } catch (_) { /* 系统不支持时忽略 */ }
+    pushThemeState();
+  });
+  ipcMain.on('ai:ask', (event, payload) => {
+    if (!isTabBarSender(event) || !pageManager || !aiStore) return;
+    const provider = aiProviders.getAiProvider(aiStore.getDefault());
+    if (!provider) return;
+    const text = payload && typeof payload === 'object' ? payload.text : payload;
+    const run = ++aiAskRun;
+    askAi({
+      pageManager,
+      provider,
+      text,
+      tabId: pageManager.activeTab,
+      notify: (msg) => {
+        notifyTabBar('', msg);
+        showToast({ title: 'AI 搜索', desc: msg });
+      },
+      shouldContinue: () => run === aiAskRun,
+    }).catch((e) => {
+      try { console.error('[index] ai ask failed:', (e && e.message) || e); } catch (_) { /* 日志失败不影响主流程 */ }
+    });
+  });
+  ipcMain.on('tabbar:menu', (event, payload) => {
+    if (!isTabBarSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    const open = !!(payload && payload.open);
+    tabBarMenuHeight = open ? Math.max(0, Math.min(360, Number(payload && payload.height) || 230)) : 0;
+    let b;
+    try { b = innerContentBounds(); } catch { return; }
+    if (isAlive(tabBarView)) {
+      // 加高后的视图会盖到页面上，必须同时置顶，否则气泡被页面视图压住看不见。
+      if (open) { try { raise(mainWindow, tabBarView); } catch {} }
+      tabBarView.setBounds({
+        x: 0, y: 0, width: b.width,
+        height: Math.min(b.height, TAB_BAR_HEIGHT + tabBarMenuHeight),
+      });
+    }
+  });
+
   // === 下载结果页（renderer/download.html）===
   //
   // ⚠️ `__ai_browser__.dl` 挂在每个标签页的 window 上（含站点页面），所以这里
@@ -1301,8 +2002,17 @@ function createWindow() {
     if (!isChromeSender(event) || !knownDownload(p)) return;
     try { if (fs.existsSync(p)) shell.openPath(p).catch(() => {}); } catch (_) { /* ignore */ }
   });
+  ipcMain.on('notices:height', (event, h) => {
+    let ok = false;
+    try { ok = isAlive(noticesView) && event.sender === noticesView.webContents; } catch (_) { ok = false; }
+    if (!ok) return;
+    noticesHeight = Math.max(0, Math.min(600, Math.round(Number(h) || 0)));
+    layoutNotices();
+  });
   ipcMain.on('dl:reveal', (event, p) => {
-    if (!isChromeSender(event) || !knownDownload(p)) return;
+    let fromNotices = false;
+    try { fromNotices = isAlive(noticesView) && event.sender === noticesView.webContents; } catch (_) { fromNotices = false; }
+    if (!(isChromeSender(event) || fromNotices) || !knownDownload(p)) return;
     try { if (fs.existsSync(p)) shell.showItemInFolder(p); } catch (_) { /* ignore */ }
   });
 
@@ -1329,6 +2039,8 @@ function createWindow() {
   mainWindow.on('resize', () => {
     layoutWithBanner();
   });
+  mainWindow.on('maximize', () => layoutWithBanner());
+  mainWindow.on('unmaximize', () => layoutWithBanner());
   // 注：resize 的重绘（repaintActiveSoon）在下面"几何变化"一段里统一绑定 ——
   // 那里能看到 repaintActive 的定义。
 
@@ -1358,9 +2070,22 @@ function createWindow() {
   mainWindow.on('show', repaintActive);
   mainWindow.on('restore', repaintActive);
   mainWindow.on('focus', repaintActive);
+  // 窗口焦点态同步给标签栏与 1px 描边：失焦时 chrome 收敛、描边变浅，当前选中窗口更直观。
+  const pushWindowFocus = (focused) => {
+    lastWindowFocused = focused;
+    applyWindowBorder(focused);
+    if (isAlive(tabBarView) && frameAlive(tabBarView)) {
+      try { tabBarView.webContents.send('window:focus', focused); } catch (_) { /* 标签栏正在重建 */ }
+    }
+  };
+  mainWindow.on('focus', () => pushWindowFocus(true));
+  mainWindow.on('blur', () => pushWindowFocus(false));
   // 窗口失去焦点（人切去别的 app）：浮层是"临时看一眼"的东西，留着只会挡住
   // 回来时的页面。它不影响 agent —— agent 从不让这个浮层打开。
-  mainWindow.on('blur', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} });
+  mainWindow.on('blur', () => {
+    try { if (groupPanel) groupPanel.hide(); } catch (_) {}
+    scheduleGroupReclaim();
+  });
 
   // === 几何变化 → 必须让 surface 重新栅格化 ===
   //
@@ -1732,7 +2457,7 @@ function StartNetworkWatchdog() {
     // 把"上次是崩溃"这条最关键的诊断线索污染掉）+ 广播。
     appendRestartLedger();
     recordError('watchdog_relaunch', { fail_streak: failStreak, restarts_in_window: readRestartLedger().length });
-    console.error('[index] NetworkService wedged — relaunching AI Browser');
+    console.error('[index] NetworkService wedged — relaunching BFace');
     failStreak = 0; // prevent double-relaunch in flight
     if (pageManager) { try { pageManager._broadcast('network_wedged', { reason: 'network service unreachable' }); } catch (e) {} }
     try { markShutdown('watchdog_relaunch'); } catch (_) { /* 写不下去也要重启 */ }
@@ -1758,6 +2483,13 @@ function refreshTabBar() {
     /* 视图在这几毫秒内又失效：交给下一轮 ensureTabBarAlive */
   } finally {
     flightEnd(flight);
+  }
+  // 侧栏开着时保持在页面之上，并同步真实标签列表。
+  if (sidebarOpen && isAlive(sidebarView)) {
+    try {
+      raise(mainWindow, sidebarView);
+      sidebarView.webContents.send('sidebar:refresh');
+    } catch (_) { /* 侧栏正在销毁 */ }
   }
   // 浮层跟着同一条链对齐：组被回收要收起，新开一页要补进列表，被页面视图
   // 盖住了要重新置顶。它自己不会知道这些。
@@ -1841,7 +2573,11 @@ function updateWindowTitle() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const wc = activeWebContents();
   let pageTitle = '';
-  try { pageTitle = wc ? String(wc.getTitle() || '').trim() : ''; } catch (_) { pageTitle = ''; }
+  try {
+    // 空白新标签页不把 "about:blank" 显示到窗口标题上
+    const blank = wc && wc.getURL() === 'about:blank';
+    pageTitle = wc && !blank ? String(wc.getTitle() || '').trim() : '';
+  } catch (_) { pageTitle = ''; }
   const next = pageTitle && pageTitle !== APP_DISPLAY_NAME
     ? `${pageTitle} — ${APP_DISPLAY_NAME}`
     : APP_DISPLAY_NAME;
@@ -1860,7 +2596,7 @@ function updateWindowTitle() {
 function buildNavState() {
   const wc = activeWebContents();
   if (!wc) {
-    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null, pending_url: null, active_downloads: pageManager ? pageManager.downloadMonitor.activeCount() : 0 };
+    return { tab: null, url: '', canBack: false, canForward: false, loading: false, status: '', media_doc: null, download: null, pending_url: null, bookmarked: false, active_downloads: pageManager ? pageManager.downloadMonitor.activeCount() : 0 };
   }
   const tab = pageManager.activeTab;
   // 加载窗口期显示**请求中的地址**，避免地址栏闪回上一页（判据在
@@ -1884,6 +2620,7 @@ function buildNavState() {
     // 页面里发起的下载（导出 CSV、点附件…）完成后的回执。下载结果页本身就在
     // 展示文件，再弹一条是重复信息，所以那里不显示。
     download: recentDownloadOf(tab, url),
+    bookmarked: !!(bookmarkStore && url && bookmarkStore.has(url)),
     active_downloads: pageManager.downloadMonitor.activeCount(),
   };
 }
@@ -1935,6 +2672,11 @@ function pushNavState() {
   // 标题先更新：它不依赖 tabBarView 是否存活（横幅/崩溃场景下 tabBarView
   // 可能已被销毁，但窗口标题仍应反映真实页面）。
   updateWindowTitle();
+  pushBookmarksState(false);
+  // 页面切导航时页面视图会被重新置顶；全高侧栏开着时要保持压在最上面。
+  if (sidebarOpen && !tabBarMenuHeight && isAlive(sidebarView) && mainWindow && !mainWindow.isDestroyed()) {
+    try { raise(mainWindow, sidebarView); } catch (_) {}
+  }
   // ⚠️ 这里曾经裸写 `tabBarView.webContents.isDestroyed()`：tabBarView 悬空时
   // （webContents 变 undefined）就抛异常，而本函数被 setInterval 每 1.5s 无条件
   // 调用 —— 于是每 1.5s 崩一次，累计 22 次 uncaught_exception（2026-10-30 白屏事故）。
@@ -1959,21 +2701,11 @@ function pushNavState() {
   finally { flightEnd(flight); }
 }
 
-/**
- * 把用户输入解析成可加载的 URL。
- * 只做最小处理：带协议的直接用；否则按 https 猜；纯查询词不进这里
- * （地址栏输入什么就打开什么，不做搜索跳转 —— 那会替用户做决定）。
- */
-function normalizeUrlInput(input) {
-  const s = String(input || '').trim();
-  if (!s) return null;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return s;          // http:// https:// file:// …
-  if (/^(about|file|data):/i.test(s)) return s;
-  if (/^localhost(:\d+)?(\/|$)/i.test(s)) return 'http://' + s;
-  return 'https://' + s;
-}
-
 app.whenReady().then(() => {
+  // 界面主题必须在创建任何视图前生效，否则首帧会按系统主题闪一下
+  themeStore = createThemeStore(path.join(config.userDataDir, 'theme.json'));
+  try { nativeTheme.themeSource = themeStore.getTheme() || 'system'; } catch (_) { /* 个别平台不支持 */ }
+  try { nativeTheme.on('updated', () => pushThemeState()); } catch (_) { /* 仅用于同步按钮标题 */ }
   applyAppIcon();
   // macOS 的"关于"面板默认可能显示 Electron 自己的版本；显式以 shared/version.js
   // 为准，并把运行时三件套一起展示，排查问题时一眼可见。
@@ -2206,6 +2938,18 @@ function _finishCleanup() {
     try { groupPanel.destroy(); } catch { /* 视图可能已随窗口销毁 */ }
     groupPanel = null;
   }
+  if (sidebarHideTimer) { clearTimeout(sidebarHideTimer); sidebarHideTimer = null; }
+  if (isAlive(sidebarView)) {
+    try { sidebarView.webContents.close(); } catch { /* 视图可能已随窗口销毁 */ }
+  }
+  sidebarView = null;
+  if (isAlive(noticesView)) {
+    try { noticesView.webContents.close(); } catch { /* 视图可能已随窗口销毁 */ }
+  }
+  noticesView = null;
+  noticesReady = false;
+  noticesHeight = 0;
+  pendingNotices = [];
   if (pageManager) {
     try { pageManager.close(); } catch (e) { console.error('[index] pageManager.close error:', e.message); }
     pageManager = null;

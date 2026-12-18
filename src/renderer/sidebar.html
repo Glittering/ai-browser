@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>收藏夹</title>
+<link rel="stylesheet" href="../shared/ui_tokens.css">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body {
+    font-family: var(--font-ui);
+    font-size: 13px;
+    color: var(--ink-2);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .sidebar {
+    position: absolute; top: 0; bottom: 0; left: 0;
+    width: 264px; height: 100%;
+    padding: 102px 12px 18px;
+    display: flex; flex-direction: column; gap: 16px;
+    background: color-mix(in srgb, var(--tint) 5%, var(--solid-strong));
+    border-right: 1px solid var(--line);
+    /* 不要外投影：视图本身只有侧栏宽度，投影会在滑入时先露出灰色残影 */
+    transform: translateX(-102%);
+    transition: transform .32s cubic-bezier(.2, .8, .2, 1), background .3s ease;
+    will-change: transform;
+    overflow: hidden;
+  }
+  .sidebar.is-open { transform: translateX(0); }
+  .side-top { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 4px 0 8px; }
+  .side-brand {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-family: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+    font-style: italic; font-weight: 600; font-size: 17px; color: var(--ink);
+  }
+  .side-brand .app-icon { width: 18px; height: 18px; flex: 0 0 auto; display: block; }
+  .side-close {
+    width: 24px; height: 24px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-2); background: transparent; border: 0; cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .side-close:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+  .side-close svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+  .side-seg {
+    flex: none; display: flex; gap: 2px; padding: 0 4px 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .side-seg button {
+    height: 28px; padding: 0 10px; border-radius: 8px; border: 0; background: transparent;
+    font-size: 12.5px; color: var(--ink-3); cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .side-seg button:hover { color: var(--ink-2); }
+  .side-seg button.is-on {
+    color: var(--ink); font-weight: 600;
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+  .side-list {
+    list-style: none; margin: 0; padding: 0; min-height: 0;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  /* 列表项不参与压缩：内容再多也不能把每行挤扁 */
+  .side-list > * { flex: 0 0 auto; }
+  .side-gbox > * { flex: 0 0 auto; }
+  /* 两个页签共用同一块剩余高度，各自独立滚动 */
+  #sideTabs, #sideBookmarks {
+    flex: 1 1 auto; min-height: 0;
+    overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  }
+  #sideTabs[hidden], #sideBookmarks[hidden] { display: none; }
+  #sideTabs::-webkit-scrollbar,
+  #sideBookmarks::-webkit-scrollbar { width: 6px; }
+  #sideTabs::-webkit-scrollbar-track,
+  #sideBookmarks::-webkit-scrollbar-track { background: transparent; }
+  #sideTabs::-webkit-scrollbar-thumb,
+  #sideBookmarks::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: 999px;
+  }
+  #sideTabs::-webkit-scrollbar-thumb:hover,
+  #sideBookmarks::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--ink) 28%, transparent); }
+  .side-gbox {
+    display: flex; flex-direction: column; gap: 2px;
+    margin: 6px 0 2px; padding: 4px; border-radius: 12px;
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+  }
+  .side-ghead {
+    display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 6px;
+    font-size: 11.5px; letter-spacing: .04em; color: var(--ink-2);
+  }
+  .side-ghead .g-mark {
+    flex: 0 0 auto; width: 14px; height: 14px; border-radius: 4px; background: transparent;
+    border: 1px solid color-mix(in srgb, var(--g, #FF7A45) 55%, var(--line));
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: var(--font-mono); font-weight: 600; line-height: 1; font-size: 8px;
+    color: color-mix(in srgb, var(--g, #FF7A45) 72%, var(--ink));
+  }
+  html[data-platform="win"] .side-ghead .g-mark { border-radius: 3px; }
+  .side-ghead .g-label {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 11.5px; color: var(--ink-2); max-width: none;
+  }
+  .side-ghead .side-count { flex: none; font-size: 11px; color: var(--ink-3); letter-spacing: 0; }
+  .side-item {
+    display: flex; align-items: center; gap: 10px;
+    height: 34px; padding: 0 8px; border-radius: 10px;
+    color: var(--ink-2); font-size: 13px; white-space: nowrap;
+    cursor: pointer; transition: background .18s ease, color .18s ease;
+  }
+  .side-item:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
+  .side-item.is-active {
+    background: color-mix(in srgb, var(--tint) 13%, transparent);
+    color: var(--ink); font-weight: 500;
+  }
+  .fav {
+    position: relative; flex: 0 0 auto; width: 14px; height: 14px; border-radius: 4px;
+    background: linear-gradient(135deg, var(--f1, #888), var(--f2, #555));
+    box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .15);
+    display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  .fav.has-img { background: transparent; box-shadow: none; }
+  .fav.has-img .fav-l { display: none; }
+  .fav img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .fav-l { font: 600 8px/1 var(--font-mono); color: #fff; letter-spacing: 0; user-select: none; }
+  html[data-platform="win"] .fav { border-radius: 3px; }
+  .side-item .tab-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .side-x {
+    flex: 0 0 auto; width: 22px; height: 22px; padding: 0; margin-right: -4px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 6px; background: transparent; color: var(--ink-3);
+    cursor: pointer; opacity: 0;
+    transition: opacity .12s ease, background .12s ease, color .12s ease;
+  }
+  .side-item:hover .side-x, .side-item:focus-within .side-x { opacity: 1; }
+  .side-x:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); color: var(--ink); }
+  .side-x svg { width: 8px; height: 8px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+  .side-empty { padding: 4px 10px 6px; font-size: 12px; line-height: 1.6; color: var(--ink-3); white-space: normal; }
+</style>
+</head>
+<body>
+<aside class="sidebar" id="sidebar">
+  <div class="side-top">
+    <span class="side-brand"><svg class="app-icon" viewBox="0 0 64 64" aria-hidden="true"><path fill="#FF7A45" d="M15 8H19A5 5 0 0 1 24 13V51A5 5 0 0 1 19 56H15A5 5 0 0 1 10 51V13A5 5 0 0 1 15 8ZM34 8H38A11 11 0 0 1 38 30H34A5 5 0 0 1 29 25V13A5 5 0 0 1 34 8ZM34 35H41A11 11 0 0 1 41 57H34A5 5 0 0 1 29 52V40A5 5 0 0 1 34 35Z"/></svg>BFace</span>
+    <button class="side-close" id="sideClose" title="关闭侧栏" aria-label="关闭侧栏">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2l-8 8"/></svg>
+    </button>
+  </div>
+  <div class="side-seg" id="sideSeg" role="tablist" aria-label="侧栏内容">
+    <button type="button" data-side="bookmarks" class="is-on" role="tab" aria-selected="true">书签</button>
+    <button type="button" data-side="tabs" role="tab" aria-selected="false">标签页</button>
+  </div>
+  <ul class="side-list" id="sideBookmarks"></ul>
+  <div class="side-list" id="sideTabs" hidden></div>
+</aside>
+<script>
+let ipcRenderer = null;
+try {
+  ({ ipcRenderer } = require('electron'));
+  if (typeof process !== 'undefined' && process.platform === 'win32') {
+    document.documentElement.dataset.platform = 'win';
+  }
+} catch (e) { /* 非 Electron 预览 */ }
+function send(ch, payload) { try { ipcRenderer.send(ch, payload); } catch (e) {} }
+function invoke(ch, payload) {
+  return ipcRenderer ? ipcRenderer.invoke(ch, payload) : Promise.reject(new Error('no ipc'));
+}
+
+const sideEl = document.getElementById('sidebar');
+const segEl = document.getElementById('sideSeg');
+const tabsEl = document.getElementById('sideTabs');
+const bookmarksEl = document.getElementById('sideBookmarks');
+
+let sideTab = 'bookmarks';
+function setSideTab(t) {
+  sideTab = t === 'tabs' ? 'tabs' : 'bookmarks';
+  segEl.querySelectorAll('button[data-side]').forEach((b) => {
+    const on = b.dataset.side === sideTab;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  bookmarksEl.hidden = sideTab !== 'bookmarks';
+  tabsEl.hidden = sideTab !== 'tabs';
+}
+segEl.addEventListener('click', (e) => {
+  const b = e.target.closest ? e.target.closest('button[data-side]') : null;
+  if (b) setSideTab(b.dataset.side);
+});
+setSideTab('bookmarks');
+
+// 点侧栏以外的任意位置收起（视图是整窗宽度的透明层，透明区域的事件落在 body 上）
+document.addEventListener('pointerdown', (e) => {
+  if (e.target && e.target.closest && e.target.closest('.sidebar')) return;
+  send('sidebar:close');
+});
+
+const FAV_PALETTES = [
+  ['#FF9A62', '#FF5E3A'], ['#6AA6FF', '#1F6FEB'], ['#4CD08F', '#0F8A57'],
+  ['#A78BFA', '#6D4AE0'], ['#FF7AB0', '#D6336C'], ['#5B8CFF', '#1F4FD8'],
+];
+function favFor(tab) {
+  const s = String((tab && (tab.url || tab.title)) || (tab && tab.id) || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return FAV_PALETTES[h % FAV_PALETTES.length];
+}
+function favLetter(item) {
+  try {
+    const u = new URL(String((item && item.url) || ''));
+    const host = u.hostname.replace(/^www\./i, '');
+    if (host) return host.charAt(0).toUpperCase();
+  } catch (_) { /* 非 http 地址走标题首字 */ }
+  const s = String((item && item.title) || '').trim();
+  return (s.charAt(0) || '·').toUpperCase();
+}
+
+function createFavEl(item) {
+  const fav = favFor(item);
+  const el = document.createElement('span');
+  el.className = 'fav';
+  el.style.setProperty('--f1', fav[0]);
+  el.style.setProperty('--f2', fav[1]);
+  const letter = document.createElement('span');
+  letter.className = 'fav-l';
+  letter.textContent = favLetter(item);
+  el.appendChild(letter);
+  const src = String((item && item.favicon) || '');
+  if (src) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('load', () => el.classList.add('has-img'));
+    img.addEventListener('error', () => { img.remove(); el.classList.remove('has-img'); });
+    img.src = src;
+    el.appendChild(img);
+  }
+  return el;
+}
+
+let loadSeq = 0;
+async function loadTabs() {
+  const seq = ++loadSeq;
+  let tabs = [];
+  try { tabs = await invoke('tab:list'); } catch (_) { tabs = []; }
+  if (seq !== loadSeq || !Array.isArray(tabs)) return;
+  tabsEl.textContent = '';
+  if (!tabs.length) {
+    const empty = document.createElement('div');
+    empty.className = 'side-empty';
+    empty.textContent = '暂无标签页';
+    tabsEl.appendChild(empty);
+    return;
+  }
+  const appendTab = (parent, t) => {
+    const li = document.createElement('div');
+    li.className = 'side-item' + (t.active ? ' is-active' : '');
+    li.dataset.id = String(t.id);
+    li.title = t.title || t.url || '';
+    li.appendChild(createFavEl(t));
+    const title = document.createElement('span');
+    title.className = 'tab-title';
+    title.textContent = (t.title || t.url || '新标签页').slice(0, 28);
+    li.appendChild(title);
+    parent.appendChild(li);
+  };
+  const seenGroups = new Set();
+  for (const t of tabs) {
+    const gid = t.group || 'human';
+    if (gid === 'human') {
+      appendTab(tabsEl, t);
+      continue;
+    }
+    if (seenGroups.has(gid)) continue;
+    seenGroups.add(gid);
+    const members = tabs.filter((x) => (x.group || 'human') === gid);
+    const box = document.createElement('div');
+    box.className = 'side-gbox';
+    box.style.setProperty('--g', t.group_color || '#7c6cf0');
+    const head = document.createElement('div');
+    head.className = 'side-ghead';
+    const mark = document.createElement('span');
+    mark.className = 'g-mark';
+    const num = document.createElement('span');
+    num.className = 'g-num';
+    num.textContent = String(members.length);
+    mark.appendChild(num);
+    const label = document.createElement('span');
+    label.className = 'g-label';
+    label.textContent = t.group_label || gid;
+    const count = document.createElement('span');
+    count.className = 'side-count';
+    count.textContent = members.length + ' 页';
+    head.appendChild(mark);
+    head.appendChild(label);
+    head.appendChild(count);
+    box.appendChild(head);
+    for (const m of members) appendTab(box, m);
+    tabsEl.appendChild(box);
+  }
+}
+
+let bookmarksState = { bookmarks: [], activeUrl: '', bookmarked: false };
+function renderBookmarks() {
+  const list = Array.isArray(bookmarksState.bookmarks) ? bookmarksState.bookmarks : [];
+  bookmarksEl.textContent = '';
+  if (!list.length) {
+    const empty = document.createElement('li');
+    empty.className = 'side-empty';
+    empty.textContent = '暂无收藏，点工具栏右侧 ☆ 收藏当前页';
+    bookmarksEl.appendChild(empty);
+    return;
+  }
+  for (const b of list) {
+    const active = !!bookmarksState.activeUrl && b.url === bookmarksState.activeUrl;
+    const li = document.createElement('li');
+    li.className = 'side-item' + (active ? ' is-active' : '');
+    li.dataset.url = b.url;
+    li.title = b.title || b.url;
+    li.appendChild(createFavEl(b));
+    const title = document.createElement('span');
+    title.className = 'tab-title';
+    title.textContent = String(b.title || b.url).slice(0, 40);
+    li.appendChild(title);
+    const x = document.createElement('button');
+    x.className = 'side-x';
+    x.dataset.url = b.url;
+    x.title = '移除收藏';
+    x.setAttribute('aria-label', '移除收藏');
+    x.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 2.2 7.8 7.8 M7.8 2.2 2.2 7.8"/></svg>';
+    li.appendChild(x);
+    bookmarksEl.appendChild(li);
+  }
+}
+async function loadBookmarks() {
+  try {
+    const st = await invoke('bookmarks:list');
+    if (st && typeof st === 'object') {
+      bookmarksState = st;
+      renderBookmarks();
+    }
+  } catch (_) { /* 预览环境没有主进程 */ }
+}
+
+document.getElementById('sideClose').addEventListener('click', () => send('sidebar:close'));
+tabsEl.addEventListener('click', (e) => {
+  const item = e.target.closest ? e.target.closest('.side-item') : null;
+  if (!item || !item.dataset.id) return;
+  send('tab:activate', parseInt(item.dataset.id, 10));
+  setTimeout(loadTabs, 140);
+});
+bookmarksEl.addEventListener('click', (e) => {
+  const x = e.target.closest ? e.target.closest('.side-x') : null;
+  if (x) {
+    e.stopPropagation();
+    send('bookmarks:remove', x.dataset.url);
+    return;
+  }
+  const item = e.target.closest ? e.target.closest('.side-item') : null;
+  if (item && item.dataset.url) send('bookmarks:open', item.dataset.url);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') send('sidebar:close');
+});
+if (ipcRenderer) {
+  ipcRenderer.on('sidebar:state', (_e, st) => {
+    const open = !!(st && st.open);
+    sideEl.classList.toggle('is-open', open);
+    if (open) { loadTabs(); loadBookmarks(); }
+  });
+  ipcRenderer.on('sidebar:refresh', () => loadTabs());
+  ipcRenderer.on('bookmarks:state', (_e, st) => {
+    if (st && typeof st === 'object') {
+      bookmarksState = st;
+      renderBookmarks();
+    }
+  });
+}
+loadTabs();
+loadBookmarks();
+</script>
+</body>
+</html>

@@ -32,13 +32,33 @@ export function createView(options) {
   return new WebContentsView(options);
 }
 
+/** win -> 承载所有界面视图的内容根（用于给窗口留出外阴影边距）。 */
+const contentRoots = new WeakMap();
+
+/** 注册窗口的内容根容器；未注册的窗口沿用 win.contentView（测试桩也是这条路）。 */
+export function setContentRoot(win, view) {
+  try {
+    if (win && view) contentRoots.set(win, view);
+  } catch (_) { /* 非对象窗口忽略 */ }
+}
+
 /** 取内容视图容器；窗口正在销毁时返回 null，调用方按"做不了"处理。 */
 function container(win) {
   try {
     if (!win || win.isDestroyed()) return null;
-    return win.contentView || null;
+    return contentRoots.get(win) || win.contentView || null;
   } catch (_) {
     return null;
+  }
+}
+
+/** 取内容根当前的子视图列表（越靠后越上层）。 */
+export function childrenOf(win) {
+  const cv = container(win);
+  try {
+    return (cv && cv.children) || [];
+  } catch (_) {
+    return [];
   }
 }
 

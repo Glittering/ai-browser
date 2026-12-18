@@ -2,11 +2,12 @@
 // One Electron process, one WS server, multiple tabs.
 // Agent routes via tab ID. Tab 0 is default.
 import { ipcMain, nativeImage, webContents, app } from 'electron';
-import { createView, attach, detach, raise, isAttached } from './view_layer.js';
+import { createView, attach, detach, raise, isAttached, childrenOf } from './view_layer.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from '../shared/config.js';
+import faviconUtil from '../shared/favicon.cjs';
 import identityUtil from '../shared/browser_identity.cjs';
 import acceptCh from '../shared/accept_ch.cjs';
 // 身份池：partition 由名字纯函数推导（见 shared/profile.cjs 顶部）。
@@ -66,6 +67,7 @@ const { acceptResult, eventFromTab } = ipcGuard;
 // "新增一个 per-tab Map 忘了清"会变成构建失败而不是半年后的一次泄漏。
 // 见 shared/tab_state.cjs 顶部与 docs/AUDIT-2026-10-30.md P1-2。
 import tabState from '../shared/tab_state.cjs';
+import tabOrder from '../shared/tab_order.cjs';
 import { diffValues, previewOf, safeByteLength, DEFAULT_SNAPSHOT_JS, DIFF_MAX_ENTRIES, evictOldest } from './snapshot_diff.js';
 import { withDeadline, actionDeadlineMs } from '../shared/deadline.js';
 import { DownloadMonitor } from './download_monitor.js';
@@ -255,6 +257,8 @@ class PageManager {
     this._clientHintAdded = 0;
     this._clientHintBridge = false;
     this.activeTab = null;
+    // HTML 全屏（视频全屏）时页面铺满整个窗口，头部改由外面做自动隐藏浮层。
+    this._htmlFullscreen = false;
     // 浏览器壳只通过这两个窄回调订阅可见交互；PageManager 不依赖标签栏视图。
     this.onPageFocus = null;
     this.onTabCreated = null;
@@ -338,6 +342,10 @@ class PageManager {
     // 给所有页各设一遍是纯浪费，而"没被按住"根本不需要记。判据在 shared/tab_audio.cjs。
     // 清理走 shared/tab_state.cjs 的 PER_TAB。
     this._mutedTabs = new Set();
+    // tabId -> boolean：人在标签栏点音频标记留下的手动静音（true）/ 取消静音（false）。
+    // 存在时压过 shared/tab_audio.cjs 的自动判据（否则人被自动静音的后台页点了"取消静音"
+    // 会被下一次 _syncMute 又按回去）。清理走 shared/tab_state.cjs 的 PER_TAB。
+    this._muteOverrides = new Map();
     // tabId -> 这一页有还没提交的内容（填了一半的表单 / 写了一半的私信）。
     // 存在的理由：**淘汰是整页关掉**，比 Chrome 的 discard 更狠 —— discard 至少留着
     // 表单，我们一关就全没。所以 Chrome"不许丢弃"清单里能落到本项目的几条都要落到这里。
@@ -409,6 +417,8 @@ class PageManager {
     // tabId -> 上一次主框架导航的 URL。只为"撞上验证码墙时把上一页记下来"存在：
     // 判据必须拿这一发对差（从哪来的、前面发了什么），只记一个验证页 URL 等于没记。
     this._lastMainUrl = new Map();
+    // tabId -> 站点图标 URL（由 page-favicon-updated 提供，已过滤合法协议）。
+    this._tabFavicon = new Map();
     // tabId -> Set<url>：这个 tab 上"刚加载失败过"的地址。返回时要跳过它们，
     // 否则会落回那条打不开的条目 → 重新请求 → 又失败（见 did-fail-load 与 back()）。
     this._failedNav = new Map();
@@ -1080,7 +1090,7 @@ class PageManager {
    *
    * 失败（池到顶）时把刚建的组撤掉 —— 否则标签栏上会挂一个 0 页的"无痕 N"。
    */
-  newPrivateTab(url) {
+  newPrivateTab(url, opts = {}) {
     const seq = (this._privateSeq += 1);
     // 无痕槽位由池分配/回收（SessionPool.acquireEphemeral）：关组清空后复用同一分区，
     // 避免每次开关都在 Electron 里新建一个永不释放的内存 Session（见 session_pool.js）。
@@ -1109,7 +1119,7 @@ class PageManager {
     };
     this._groups.set(id, g);
     try {
-      return this.newTab(url, { group: id, profile });
+      return this.newTab(url, { ...(opts || {}), group: id, profile });
     } catch (e) {
       this._groups.delete(id);
       try {
@@ -1147,7 +1157,19 @@ class PageManager {
       );
     }
     // 身份从组上读：无痕组是 `~private-N`，具名组是 a1，人的组没有身份（走公共池）。
-    return this.newTab(url, { group: groupId, profile: g.profile || undefined });
+    // 组内选中的一页就是落点：新页插在它后面（不是永远塞到组尾）；当前页不在这一组时
+    // 维持追加到组尾（组内最后一个位置）。
+    const active = this.activeTab;
+    const insertAfterTabId = Number.isInteger(active) &&
+      this.tabs.has(active) &&
+      this.groupOfTab(active) === groupId
+      ? active
+      : undefined;
+    return this.newTab(url, {
+      group: groupId,
+      profile: g.profile || undefined,
+      ...(insertAfterTabId === undefined ? {} : { insertAfterTabId }),
+    });
   }
 
   /**
@@ -1589,6 +1611,10 @@ class PageManager {
    * 改一处忘另一处必然漏（历史上就漏过 inset：新建 tab 走的是 _layoutView）。
    */
   _viewBounds(bounds) {
+    // 视频/页面 HTML 全屏时，页面盖住整个窗口（头部是浮在上面的自动隐藏层）。
+    if (this._htmlFullscreen) {
+      return { x: 0, y: 0, width: bounds.width, height: bounds.height };
+    }
     // `_bottomInset`：窗口底部被别的东西占掉的高度（目前只有主进程异常横幅）。
     const inset = this._bottomInset || 0;
     return {
@@ -1599,9 +1625,36 @@ class PageManager {
     };
   }
 
+  /** 窗口内容区（已扣掉外阴影边距；测试桩没有 __frameInset 时边距为 0）。 */
+  _windowContentBox() {
+    const raw = this.window.getContentBounds();
+    const m = typeof this.window.__frameInset === 'function' ? (Number(this.window.__frameInset()) || 0) : 0;
+    return {
+      x: 0, y: 0,
+      width: Math.max(0, raw.width - m * 2),
+      height: Math.max(0, raw.height - m * 2),
+    };
+  }
+
   /** 当前内容区（视图坐标系）。**整号**标签页该占的地方。 */
   _contentBox() {
-    return this._viewBounds(this.window.getContentBounds());
+    return this._viewBounds(this._windowContentBox());
+  }
+
+  /** 主进程按窗口（最大化/还原）更新圆角；所有页面视图与背板同步。 */
+  setFrameRadius(radius) {
+    this._frameRadius = Math.max(0, Number(radius) || 0);
+    for (const [, view] of this.tabs) this._applyFrameRadius(view);
+    this._applyFrameRadius(this._backdrop);
+  }
+
+  _applyFrameRadius(view) {
+    const r = this._frameRadius || 0;
+    if (!view || typeof view.setBorderRadius !== 'function') return;
+    if (view.__frameRadius === r) return;
+    // 圆角为 0 且从未设置过：跳过 setBorderRadius，避免给每个页面视图白建一层圆角裁剪。
+    if (r === 0 && view.__frameRadius === undefined) { view.__frameRadius = 0; return; }
+    try { view.setBorderRadius(r); view.__frameRadius = r; } catch (_) { /* 视图正在销毁 */ }
   }
 
   /**
@@ -1640,9 +1693,11 @@ class PageManager {
     // 不是任何一页的替代。几何仍只有 _viewBounds 一个公式（别在这里抄第二份）。
     if (this._backdrop) {
       try { this._backdrop.setBounds(box); } catch (_) { /* 窗口正在销毁 */ }
+      this._applyFrameRadius(this._backdrop);
     }
     for (const [id, view] of this.tabs) {
       view.setBounds(this._expectedBounds(id, box));
+      this._applyFrameRadius(view);
     }
   }
 
@@ -1659,6 +1714,7 @@ class PageManager {
     try {
       if (typeof this._backdrop.setBackgroundColor === 'function') this._backdrop.setBackgroundColor('#FFFFFF');
       this._backdrop.setBounds(this._contentBox());
+      this._applyFrameRadius(this._backdrop);
     } catch (_) { /* 老内核没有这个 API / 窗口正在销毁 */ }
     attach(this.window, this._backdrop);
     if (this.activeTab !== null) this._raiseView(this._getView(this.activeTab));
@@ -5072,6 +5128,27 @@ class PageManager {
   }
 
   /**
+   * 拖拽排序：按「块」重排标签条顺序（人的每页一块，每个组整体一块）。
+   * 判据在 shared/tab_order.cjs；写回 this.tabs Map 的顺序，标签栏和侧栏都读这一份。
+   */
+  reorderBlocks(spec) {
+    const entries = [];
+    for (const id of this.tabs.keys()) entries.push({ id, group: this.groupOfTab(id) });
+    const ordered = tabOrder.reorderIds(entries, spec);
+    if (!ordered) return { ok: false, error: 'bad_target' };
+    const next = new Map();
+    for (const id of ordered) {
+      const view = this.tabs.get(id);
+      if (view) next.set(id, view);
+    }
+    // 顺序结果必须与原集合完全一致，宁可不改也不能弄丢标签
+    if (next.size !== this.tabs.size) return { ok: false, error: 'order_mismatch' };
+    this.tabs.clear();
+    for (const [id, view] of next) this.tabs.set(id, view);
+    return { ok: true };
+  }
+
+  /**
    * 新建标签页。
    *
    * @param {string|null} url
@@ -5218,8 +5295,15 @@ class PageManager {
     // 主框架换了一份文档 = 页面上那份草稿已经不存在了（提交走了，或者人重新加载）。
     // 只认这一条，不认页内导航：SPA 发私信、发评论走的是 pushState，那时候草稿
     // 还在（或者刚变成"提交出去的内容"），跟着清等于保护从来没生效过。
+    view.webContents.on('page-favicon-updated', (_e, favicons) => {
+      const list = Array.isArray(favicons) ? favicons : [];
+      const icon = list.map((u) => faviconUtil.normalizeFavicon(u)).find(Boolean) || '';
+      if (icon) this._tabFavicon.set(tabId, icon);
+      else this._tabFavicon.delete(tabId);
+    });
     view.webContents.on('did-navigate', (_e, navUrl) => {
       this._initialNavigationTabs.delete(tabId);
+      this._tabFavicon.delete(tabId);
       this._setDraft(tabId, false);
       // 这一页现在真的打开了 → 从"失败名单"里划掉，下次返回可以落在它上面
       // （比如站点恢复了、用户点重试成功了）。
@@ -5926,6 +6010,10 @@ class PageManager {
   }
 
 
+  faviconOf(tabId) {
+    return this._tabFavicon.get(tabId) || '';
+  }
+
   listTabs() {
     const list = [];
     for (const [id, view] of this.tabs) {
@@ -5943,10 +6031,12 @@ class PageManager {
       // 无痕组单独标记：agent 和人看到 `private:true` 才知道"关掉它就没了"。
       const isPrivate = g.kind === 'private';
       const pending = this.pendingNavUrl(id);
+      const liveUrl = live ? view.webContents.getURL() : '';
       list.push({
         id,
-        url: live ? view.webContents.getURL() : '',
-        title: live ? view.webContents.getTitle() : '',
+        url: liveUrl,
+        title: live ? (liveUrl === 'about:blank' ? '新标签页' : view.webContents.getTitle()) : '',
+        ...(live && this._tabFavicon.get(id) ? { favicon: this._tabFavicon.get(id) } : {}),
         active: id === this.activeTab,
         // 归属：'human' = 人的页，'agent:<session>' = 某个 agent 的工作区。
         // agent 靠它判断"这一页是不是我的"，人靠它在标签栏归拢。
@@ -5980,6 +6070,15 @@ class PageManager {
         // 这一页被我们按住了声音。**必须说出来**：截图里视频在动、喇叭却没声，或者人
         // 反馈"这页没声音"，唯一的判据就是这个字段，不能靠猜。没静音时不给字段。
         ...(this._mutedTabs.has(id) ? { muted: true } : {}),
+        // 标签栏右侧的小标记：加载中 / 正在出声 / 人手动静音了它。
+        ...(live && (
+          state === 'pending' ||
+          state === 'loading' ||
+          (typeof view.webContents.isLoading === 'function' && view.webContents.isLoading())
+        ) ? { loading: true } : {}),
+        ...(live && typeof view.webContents.isCurrentlyAudible === 'function' &&
+          view.webContents.isCurrentlyAudible() ? { audible: true } : {}),
+        ...(this._muteOverrides.get(id) === true ? { user_muted: true } : {}),
       });
     }
     return list;
@@ -5998,6 +6097,7 @@ class PageManager {
         const flight = flightBegin('native:addChildView');
         try { attach(this.window, view); } finally { flightEnd(flight); }
       }
+      this._applyFrameRadius(view);
     } catch (_) { /* 窗口正在销毁 */ }
   }
 
@@ -6036,15 +6136,30 @@ class PageManager {
   _applyMute(tabId) {
     const view = this._getView(tabId);
     if (!isAlive(view)) return;
-    const mute = tabAudio.shouldMute({
-      tabId,
-      activeTab: this.activeTab,
-      group: this.groupOfTab(tabId),
-    });
+    const override = this._muteOverrides.get(tabId);
+    const mute = typeof override === 'boolean'
+      ? override
+      : tabAudio.shouldMute({
+        tabId,
+        activeTab: this.activeTab,
+        group: this.groupOfTab(tabId),
+      });
     if (this._mutedTabs.has(tabId) === mute) return;
     try { view.webContents.setAudioMuted(mute); } catch (_) { /* 视图正在销毁 */ }
     if (mute) this._mutedTabs.add(tabId);
     else this._mutedTabs.delete(tabId);
+  }
+
+  /**
+   * 人在标签栏点音频标记：切换这一页的静音状态，并记住这次手动选择。
+   * @returns {{ok:boolean, muted?:boolean, error?:string}}
+   */
+  toggleTabMute(tabId) {
+    if (!this.tabs.has(tabId)) return { ok: false, error: 'unknown_tab' };
+    const next = !this._mutedTabs.has(tabId);
+    this._muteOverrides.set(tabId, next);
+    this._applyMute(tabId);
+    return { ok: true, muted: this._mutedTabs.has(tabId) };
   }
 
   /**
@@ -6250,7 +6365,7 @@ class PageManager {
     const snapshot = () => {
       const out = { ok: true };
       try { out.bounds = this.window.getBounds(); } catch (_) { /* 窗口已销毁 */ }
-      try { out.content = this.window.getContentBounds(); } catch (_) { /* 窗口已销毁 */ }
+      try { out.content = this._windowContentBox(); } catch (_) { /* 窗口已销毁 */ }
       // hot_mode 是**当前档位**，soft/hard 两个数是**已经发生过几次**。
       // 报旧画面问题时先看档位，否则"没生效"和"没开"看起来一模一样。
       out.repaints = {
@@ -6266,7 +6381,7 @@ class PageManager {
       // 背板诊断：z 序错一层，页面加载期就会露出别人的标签页；没有这个字段，
       // "背板没生效"和"背板没画"在截图上长得一模一样。
       try {
-        const kids = this.window.contentView && this.window.contentView.children || [];
+        const kids = childrenOf(this.window);
         out.backdrop = {
           present: !!this._backdrop,
           attached: !!this._backdrop && kids.indexOf(this._backdrop) >= 0,
@@ -6302,6 +6417,7 @@ class PageManager {
   _layoutView(view) {
     // 弹窗按它请求的矩形，其余铺满 —— 判据只在 _expectedBounds 一处，别再抄第二份。
     view.setBounds(this._expectedBounds(this._tabIdForView(view)));
+    this._applyFrameRadius(view);
   }
 
   addSubscription(sessionId, events) {
