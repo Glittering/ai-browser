@@ -553,7 +553,7 @@ macOS 应用图标网格（Apple HIG / macOS 26+ Liquid Glass）：**1024×1024 
 
 | 产物 | 用途 | 内容占比 |
 |---|---|---|
-| `build/icon.svg` | 母版（1024 满出血，连续曲率 squircle，半径 25.78% 边长） | — |
+| `build/icon.svg` | 母版（1024 满出血，连续曲率 squircle，半径 22.37% 边长、smoothing 0.6） | — |
 | `build/icon.png`（1024，满出血） | Windows/Linux 窗口图标、`build/icon.ico` 的源 | 100% |
 | `build/icon-dock.png`（1024） | `dock.setIcon` 专用（1024 网格画布） | 80.5% ±1.5% |
 | `build/icon.icns`（10 档） | macOS bundle 图标 | 各档 ≈80.5%（小尺寸按 1px 取整放宽） |
