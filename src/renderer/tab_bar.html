@@ -70,6 +70,8 @@
      tabs-row 左侧留 90px 让开系统按钮（三键占 ~18..76px），标签位置与旧自绘版一致。 */
   html[data-platform="mac"] .traffic { display: none; }
   html[data-platform="mac"] #tabs-row { padding-left: 90px; }
+  /* 原生全屏：三色键只随系统标题栏带出现在上方预留条里，标签行不再需要给它们留 90px */
+  html.is-fullscreen.fs-native[data-platform="mac"] #tabs-row { padding-left: 20px; }
   html[data-platform="win"] .traffic { display: none; }
   html[data-platform="win"] .caption { display: flex; }
   /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。 */
@@ -1280,6 +1282,7 @@ function applyChromeFullscreen(st) {
   root.style.setProperty('--fs-inset', inset + 'px');
   root.classList.toggle('is-fullscreen', fs);
   root.classList.toggle('chrome-shown', shown);
+  root.classList.toggle('fs-native', fs && inset > 0);
   if (fs && !shown) leaveAddressEdit();
 }
 if (ipcRenderer) {

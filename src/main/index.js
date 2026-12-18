@@ -472,9 +472,14 @@ function fsPollTick() {
   const above = windowFullscreen ? Math.max(0, b.y - (d && d.bounds ? d.bounds.y : 0)) : 0;
   const top = fsBarInset();
   if (!fsHeaderShown) {
-    // 原生全屏里系统标题栏带占内容区顶部 top 那一段；光标进到带内（含屏幕顶的负 y）
-    // 就应滑下头部，等光标再落到 top+4 才出就慢了。
-    if (inX && y >= -above && y <= top + HTML_FS_HOT_ZONE) showFsHeader();
+    // 真正能唤出头部、也同时唤出系统标题栏带的热区只有屏幕最顶那一条：
+    // 内容区 y 0..1（含刘海安全区的负 y）。注意不是给系统带预留的 top 那 33px—
+    // 光标停在预留条中间（比如刚点完绿钮的 y≈47）系统带并不出现，头部也就不能自己弹出来。
+    // 进全屏先“上膛”：必须离开热区一次，之后再到顶边才算用户主动唤出。
+    const hotY = top > 0 ? 1 : HTML_FS_HOT_ZONE;
+    const inHot = inX && y >= -above && y <= hotY;
+    if (!inHot) fsRevealArmed = true;
+    else if (fsRevealArmed) showFsHeader();
   } else if (windowFullscreen && IS_MAC) {
     // 原生全屏：头部视图固定占内容区顶部（含给系统标题栏带的 inset 留空），完全跟随系统带
     // 会跳（系统带要光标降到屏幕顶 ~100px 以下才收），这里完全不追随——只有光标真正离开
@@ -495,6 +500,7 @@ function startFsPoll() {
 function enterFsOverlay() {
   if (!mainWindow || mainWindow.isDestroyed() || !pageManager) return;
   fsHeaderShown = false;
+  fsRevealArmed = false;
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
   try { if (groupPanel) groupPanel.hide(); } catch (_) {}
   if (sidebarOpen) { try { setSidebarOpen(false); } catch (_) {} }
@@ -523,6 +529,7 @@ function enterFsOverlay() {
 /** 退出全屏浮层布局（所有全屏来源都已结束时才调用）。 */
 function leaveFsOverlay() {
   fsHeaderShown = false;
+  fsRevealArmed = false;
   stopFsPoll();
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
   if (pageManager) pageManager._htmlFullscreen = false;
@@ -1158,6 +1165,7 @@ let tabBarMenuHeight = 0;
 let htmlFsTabId = null;       // 页面自己进入 HTML 全屏（视频等）的 tab
 let windowFullscreen = false; // 窗口在系统原生全屏 Space 里（macOS 绿钮 / F11）
 let fsHeaderShown = false;    // 全屏浮层头部当前是否滑下来
+let fsRevealArmed = false;    // 进入全屏后光标已离开顶部热区，到顶边才允许唤出头部
 let fsPoll = null;
 let fsHideTimer = null;
 let bookmarkStore = null;
