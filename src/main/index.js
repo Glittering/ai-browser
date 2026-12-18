@@ -757,8 +757,13 @@ function pageBgColor() {
   return nativeTheme.shouldUseDarkColors ? '#0F0F13' : '#FAF8F4';
 }
 
-// 窗口 1px 外圈颜色：无边框窗口拿不到 DWM 的焦点阴影变化，用描边明暗补上焦点反馈。
-function windowBorderColor(focused) {
+// macOS 系统自己画窗口圆角、阴影与失焦反馈，不需要也不该在窗口外圈再套人工描边。
+const IS_MAC = process.platform === 'darwin';
+
+// 窗口底色 = 描边色时：无边框窗口拿不到 DWM 的焦点阴影变化，用 1px 外圈描边明暗补上焦点反馈
+// （仅 Windows/Linux）。macOS 外圈不做描边，底色直接跟页面背景，避免深色界面外缘出现一圈亮线。
+function windowBackdropColor(focused) {
+  if (IS_MAC) return pageBgColor();
   if (nativeTheme.shouldUseDarkColors) return focused ? '#4A4A54' : '#28282F';
   return focused ? '#BDB8B0' : '#E2DDD6';
 }
@@ -767,7 +772,7 @@ let lastWindowFocused = true;
 
 function applyWindowBorder(focused) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  try { mainWindow.setBackgroundColor(windowBorderColor(focused)); } catch (_) {}
+  try { mainWindow.setBackgroundColor(windowBackdropColor(focused)); } catch (_) {}
 }
 
 function pushThemeState() {
@@ -1007,11 +1012,14 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 const PORT = config.wsPort;
 const TAB_BAR_HEIGHT = config.tabBarHeight;
 // 不透明无边框窗口：去掉原生标题栏，圆角/外阴影直接用系统（Win10 方角 + 系统外框阴影，
-// Win11 由 roundedCorners 额外拿到系统圆角）。不再使用透明窗口和自绘圆角/阴影：
-// 省掉整窗 alpha 合成、整窗阴影层与页面圆角裁剪，GPU/内存回到旧简单版水平。
-// 无边框窗口 DWM 阴影不随焦点变化，也不画窗口描边；这里留 1px 不透明外圈（窗口底色，
-// 随焦点/主题变色）当可见描边，防止浅色界面和白背景融在一起，同样零额外合成开销。
-const FRAME_INSET = 1;
+// Win11 由 roundedCorners 额外拿到系统圆角；macOS 由系统画圆角与阴影）。
+// 不再使用透明窗口和自绘圆角/阴影：省掉整窗 alpha 合成、整窗阴影层与页面圆角裁剪，
+// GPU/内存回到旧简单版水平。
+// Windows/Linux 无边框窗口 DWM 阴影不随焦点变化，也不画窗口描边；那里留 1px 不透明
+// 外圈（窗口底色，随焦点/主题变色）当可见描边，防止浅色界面和白背景融在一起，
+// 同样零额外合成开销。macOS 系统已提供清晰窗口边界与焦点反馈，外圈保持 0，
+// 否则深色界面四周会多出一圈亮线。
+const FRAME_INSET = IS_MAC ? 0 : 1;
 const WINDOW_RADIUS = 0;
 let contentRoot = null;
 
@@ -1279,7 +1287,7 @@ function createWindow() {
     roundedCorners: true,
     transparent: false,
     hasShadow: true,
-    backgroundColor: windowBorderColor(true),
+    backgroundColor: windowBackdropColor(true),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
