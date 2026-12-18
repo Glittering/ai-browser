@@ -263,7 +263,8 @@ function build(packager, args) {
     // 只打生产依赖：npm prune --production 会把 devDependencies（vitest、jsdom、
     // @electron/packager 自己）从安装包里剔掉。用户侧少一整套测试工具链。
     prune: true,
-    asar: true,
+    // 原生 .node 不能留在 asar 里加载：解包到 app.asar.unpacked（electron-mac-hide-fullscreen-titlebar 的预编译件）。
+    asar: { unpack: '**/*.node' },
     appBundleId: 'com.glittering.ai-browser',
     appCategoryType: 'public.app-categories.productivity',
     // 图标必须显式传 icon 选项。@electron/packager 的 mac.js copyIcon() 在

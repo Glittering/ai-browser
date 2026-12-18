@@ -37,8 +37,8 @@ export const config = {
   identityEnabled: identityUtil.isEnabledByDefault(process.env.AI_BROWSER_IDENTITY),
   userAgent: identity.userAgent,
   // Height of the in-app tab strip below the window title bar.
-  // 42px = tab row, 44px = toolbar row (address bar + back/forward/reload/stop).
-  tabBarHeight: 42 + 44,
+  // 40px = tab row（macOS 全屏 addon 要求 40/52 高，原生三色键对齐），44px = toolbar row。
+  tabBarHeight: 40 + 44,
   // The session every tab view uses. **Must stay a single source of
   // truth**: session-level hooks (will-download, permission requests) are
   // installed on `session.fromPartition(viewPartition)`. Hooking

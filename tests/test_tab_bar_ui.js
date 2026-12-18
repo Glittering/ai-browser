@@ -135,33 +135,22 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(addr.value).toBe('https://typed-by-user.example/');
   });
 
-  it('TB-29: 视频全屏时头部可隐藏/唤出；macOS 原生全屏只切 fs-native（头部常驻、标签左移）', () => {
+  it('TB-29: 视频全屏时头部可隐藏/唤出（class 驱动上下滑动；原生全屏头部常驻不走浮层）', () => {
     const { doc, handlers } = h;
     const root = doc.documentElement;
     expect(typeof handlers['chrome:fullscreen']).toBe('function');
-    handlers['chrome:fullscreen']({}, { active: true, shown: false, nativeFullscreen: false });
+    handlers['chrome:fullscreen']({}, { active: true, shown: false });
     expect(root.classList.contains('is-fullscreen')).toBe(true);
     expect(root.classList.contains('chrome-shown')).toBe(false);
-    expect(root.classList.contains('fs-native')).toBe(false);
-    handlers['chrome:fullscreen']({}, { active: true, shown: true, nativeFullscreen: false });
+    handlers['chrome:fullscreen']({}, { active: true, shown: true });
     expect(root.classList.contains('chrome-shown')).toBe(true);
-    // macOS 原生全屏：不是浮层（is-fullscreen=false），头部常驻，只加 fs-native 让标签行左移
-    handlers['chrome:fullscreen']({}, { active: false, shown: false, nativeFullscreen: true });
+    handlers['chrome:fullscreen']({}, { active: false, shown: false });
     expect(root.classList.contains('is-fullscreen')).toBe(false);
     expect(root.classList.contains('chrome-shown')).toBe(false);
-    expect(root.classList.contains('fs-native')).toBe(true);
-    handlers['chrome:fullscreen']({}, { active: false, shown: false, nativeFullscreen: false });
-    expect(root.classList.contains('is-fullscreen')).toBe(false);
-    expect(root.classList.contains('chrome-shown')).toBe(false);
-    expect(root.classList.contains('fs-native')).toBe(false);
-    // 浮层只做上下滑动（不再有给系统带预留的 inset 补偿）
+    // 浮层只做上下滑动（原生全屏靠 addon 收起系统标题栏带，不再有预留/左移补偿）
     expect(HTML).toContain('html.is-fullscreen #canopy { transform: translateY(-100%); }');
+    expect(HTML).not.toContain('fs-native');
     expect(HTML).not.toContain('--fs-inset');
-    // 原生全屏两行头部常驻固定：顶部 33px 留空（背景填满）给系统标题栏带，标签行下移 33px
-    expect(HTML).toMatch(/html\.fs-native\s+#canopy\s*\{[^}]*height:\s*calc\(86px \+ 33px\)/);
-    expect(HTML).toMatch(/html\.fs-native\s+#canopy\s*\{[^}]*padding-top:\s*33px/);
-    // 原生全屏三色键隐藏后，标签行不再留 90px，左移到 20px
-    expect(HTML).toMatch(/html\.fs-native\[data-platform="mac"\]\s+#tabs-row\s*\{[^}]*padding-left:\s*20px/);
     // 叉号在鼠标移入整个标签时就显示，不用精准移到图标上
     expect(HTML).toMatch(/\.tab:hover\s+\.tab-close\s*\{[^}]*opacity:\s*1/);
     expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);
@@ -336,7 +325,7 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(HTML).toMatch(/\.tab\.active\s*\{[^}]*font-weight:\s*600/);
     expect(HTML).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{[\s\S]*?\.tab\.active:not\(\.in-group\)/);
     expect(HTML).toMatch(/#tabs\s*\{[^}]*gap:\s*3px/);
-    expect(HTML).toMatch(/#tabs-row\s*\{[^}]*height:\s*42px/);
+    expect(HTML).toMatch(/#tabs-row\s*\{[^}]*height:\s*40px/);
     expect(HTML).toMatch(/\.group-box\s*\{[^}]*height:\s*32px[^}]*border-radius:\s*9px/);
     expect(HTML).toMatch(/\.group-box\.is-active\s*\{[^}]*var\(--ink\) 13%/);
     expect(HTML).toMatch(/const FALLBACK_COLORS = \['#7c6cf0', '#e0a33e', '#3fb6a8', '#e06c75', '#5aa9e6'\]/);
