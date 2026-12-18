@@ -26,15 +26,11 @@
   }
   /* 失去焦点时整条 chrome 略微收敛，配合系统边框/阴影让"当前选中窗口"更直观 */
   html.is-blurred #canopy { opacity: .9; }
-  /* 视频/页面进入全屏：头部默认收起，鼠标到屏幕顶部时滑下，移开后滑上。
-     原生全屏用 --fs-inset 在视图顶部预留系统标题栏带的高度（背景填满、内容下移），
-     头部位置固定，不随系统带出现/收起跳动。 */
-  html.is-fullscreen #canopy {
-    height: calc(86px + var(--fs-inset, 0px));
-    padding-top: var(--fs-inset, 0px);
-    transform: translateY(-100%);
-  }
+  /* 视频/页面全屏：头部默认收起，鼠标到屏幕顶部时滑下，移开后滑上 */
+  html.is-fullscreen #canopy { transform: translateY(-100%); }
   html.is-fullscreen.chrome-shown #canopy { transform: translateY(0); }
+  /* macOS 原生全屏：头部两行常驻固定；顶部 33px 留空（背景填满）给系统标题栏带盖在上面 */
+  html.fs-native #canopy { height: calc(86px + 33px); padding-top: 33px; }
   #tabs-row, #tabs, #toolbar { -webkit-app-region: drag; }
   button, input, .tab, .group-box, #new-tab, #new-private, #version, .intent,
   .ai-wrap, .ai-pop, .traffic i, .caption button, #menu-backdrop, .menu-pop {
@@ -70,8 +66,8 @@
      tabs-row 左侧留 90px 让开系统按钮（三键占 ~18..76px），标签位置与旧自绘版一致。 */
   html[data-platform="mac"] .traffic { display: none; }
   html[data-platform="mac"] #tabs-row { padding-left: 90px; }
-  /* 原生全屏：三色键只随系统标题栏带出现在上方预留条里，标签行不再需要给它们留 90px */
-  html.is-fullscreen.fs-native[data-platform="mac"] #tabs-row { padding-left: 20px; }
+  /* macOS 原生全屏：系统三色键已隐藏、头部常驻固定在顶部，标签行不再给三键留 90px，直接贴左 */
+  html.fs-native[data-platform="mac"] #tabs-row { padding-left: 20px; }
   html[data-platform="win"] .traffic { display: none; }
   html[data-platform="win"] .caption { display: flex; }
   /* 标签超过可视宽度时必须能横向滚动，否则后面的标签点不到、也关不掉。 */
@@ -1272,17 +1268,16 @@ let activeTab = null;
 if (ipcRenderer) ipcRenderer.on('nav:state', (_e, s) => applyNavState(s));
 if (ipcRenderer) ipcRenderer.on('nav:focus-address', () => { addrEl.focus(); addrEl.select(); });
 
-// ---- 视频/页面全屏时头部自动隐藏 ----
+// ---- 视频/页面全屏时头部自动隐藏（macOS 原生全屏不走浮层：头部常驻，只切 fs-native）----
 // 主进程负责鼠标位置判定（光标到屏幕顶部唤出、离开收起），这里只负责上下滑动动画。
 function applyChromeFullscreen(st) {
   const fs = !!(st && st.active);
   const shown = fs && st.shown !== false;
-  const inset = fs ? Math.max(0, Number(st.inset) || 0) : 0;
+  const native = !!(st && st.nativeFullscreen);
   const root = document.documentElement;
-  root.style.setProperty('--fs-inset', inset + 'px');
   root.classList.toggle('is-fullscreen', fs);
   root.classList.toggle('chrome-shown', shown);
-  root.classList.toggle('fs-native', fs && inset > 0);
+  root.classList.toggle('fs-native', native);
   if (fs && !shown) leaveAddressEdit();
 }
 if (ipcRenderer) {

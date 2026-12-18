@@ -259,6 +259,7 @@ class PageManager {
     this.activeTab = null;
     // HTML 全屏（视频全屏）时页面铺满整个窗口，头部改由外面做自动隐藏浮层。
     this._htmlFullscreen = false;
+    this._topInset = 0;   // 页面顶部额外让给 chrome 的高度（macOS 原生全屏给系统标题栏带留的 33px）
     // 浏览器壳只通过这两个窄回调订阅可见交互；PageManager 不依赖标签栏视图。
     this.onPageFocus = null;
     this.onTabCreated = null;
@@ -1616,12 +1617,14 @@ class PageManager {
       return { x: 0, y: 0, width: bounds.width, height: bounds.height };
     }
     // `_bottomInset`：窗口底部被别的东西占掉的高度（目前只有主进程异常横幅）。
+    // `_topInset`：头部顶部额外留空（macOS 原生全屏给系统标题栏带的 33px）。
     const inset = this._bottomInset || 0;
+    const topInset = this._topInset || 0;
     return {
       x: 0,
-      y: config.tabBarHeight,
+      y: config.tabBarHeight + topInset,
       width: bounds.width,
-      height: Math.max(0, bounds.height - config.tabBarHeight - inset),
+      height: Math.max(0, bounds.height - config.tabBarHeight - topInset - inset),
     };
   }
 

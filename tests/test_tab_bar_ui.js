@@ -135,29 +135,33 @@ describe('tab bar 渲染与滚动（jsdom）', () => {
     expect(addr.value).toBe('https://typed-by-user.example/');
   });
 
-  it('TB-29: 视频全屏时头部可隐藏/唤出（class 驱动上下滑动；原生全屏用 --fs-inset 给系统带留位）', () => {
+  it('TB-29: 视频全屏时头部可隐藏/唤出；macOS 原生全屏只切 fs-native（头部常驻、标签左移）', () => {
     const { doc, handlers } = h;
     const root = doc.documentElement;
     expect(typeof handlers['chrome:fullscreen']).toBe('function');
-    handlers['chrome:fullscreen']({}, { active: true, shown: false, inset: 0 });
+    handlers['chrome:fullscreen']({}, { active: true, shown: false, nativeFullscreen: false });
     expect(root.classList.contains('is-fullscreen')).toBe(true);
     expect(root.classList.contains('chrome-shown')).toBe(false);
     expect(root.classList.contains('fs-native')).toBe(false);
-    expect(root.style.getPropertyValue('--fs-inset')).toBe('0px');
-    handlers['chrome:fullscreen']({}, { active: true, shown: true, inset: 33 });
+    handlers['chrome:fullscreen']({}, { active: true, shown: true, nativeFullscreen: false });
     expect(root.classList.contains('chrome-shown')).toBe(true);
+    // macOS 原生全屏：不是浮层（is-fullscreen=false），头部常驻，只加 fs-native 让标签行左移
+    handlers['chrome:fullscreen']({}, { active: false, shown: false, nativeFullscreen: true });
+    expect(root.classList.contains('is-fullscreen')).toBe(false);
+    expect(root.classList.contains('chrome-shown')).toBe(false);
     expect(root.classList.contains('fs-native')).toBe(true);
-    expect(root.style.getPropertyValue('--fs-inset')).toBe('33px');
-    handlers['chrome:fullscreen']({}, { active: false, shown: false, inset: 0 });
+    handlers['chrome:fullscreen']({}, { active: false, shown: false, nativeFullscreen: false });
     expect(root.classList.contains('is-fullscreen')).toBe(false);
     expect(root.classList.contains('chrome-shown')).toBe(false);
     expect(root.classList.contains('fs-native')).toBe(false);
-    expect(root.style.getPropertyValue('--fs-inset')).toBe('0px');
-    // 原生全屏预留的 inset 只撑高视图并下移内容，头部视图本身固定贴顶、不靠 JS 改 y。
-    expect(HTML).toMatch(/html\.is-fullscreen\s+#canopy\s*\{[^}]*height:\s*calc\(86px \+ var\(--fs-inset/);
-    expect(HTML).toMatch(/html\.is-fullscreen\s+#canopy\s*\{[^}]*padding-top:\s*var\(--fs-inset/);
-    // 原生全屏三色键只随系统带在上面预留条里，标签行不再留 90px 空位、左移贴边。
-    expect(HTML).toMatch(/html\.is-fullscreen\.fs-native\[data-platform="mac"\]\s+#tabs-row\s*\{[^}]*padding-left:\s*20px/);
+    // 浮层只做上下滑动（不再有给系统带预留的 inset 补偿）
+    expect(HTML).toContain('html.is-fullscreen #canopy { transform: translateY(-100%); }');
+    expect(HTML).not.toContain('--fs-inset');
+    // 原生全屏两行头部常驻固定：顶部 33px 留空（背景填满）给系统标题栏带，标签行下移 33px
+    expect(HTML).toMatch(/html\.fs-native\s+#canopy\s*\{[^}]*height:\s*calc\(86px \+ 33px\)/);
+    expect(HTML).toMatch(/html\.fs-native\s+#canopy\s*\{[^}]*padding-top:\s*33px/);
+    // 原生全屏三色键隐藏后，标签行不再留 90px，左移到 20px
+    expect(HTML).toMatch(/html\.fs-native\[data-platform="mac"\]\s+#tabs-row\s*\{[^}]*padding-left:\s*20px/);
     // 叉号在鼠标移入整个标签时就显示，不用精准移到图标上
     expect(HTML).toMatch(/\.tab:hover\s+\.tab-close\s*\{[^}]*opacity:\s*1/);
     expect(HTML).not.toMatch(/\.tab-ico:hover\s+\.tab-close/);

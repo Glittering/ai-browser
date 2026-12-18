@@ -57,9 +57,10 @@ const IS_MAC = process.platform === 'darwin';
 // 自绘标签栏第一行高 42px；原生三色键 12px，居中需要 trafficLightPosition.y=14
 // （Electron/AppKit 该值是按钮 frame 左上角，圆点在 +6px 处；实测 x=18→首点中心 23.75px）。
 const MAC_TRAFFIC_LIGHT_POS = { x: 18, y: 14 };
-// 原生全屏里鼠标到顶部时，系统会在内容区顶部盖下一条自身标题栏带（三色键所在行，
-// 实测 32.5pt）。头部浮层必须让出这 33px 放下面，否则会被系统带整块盖住。
-const MAC_FS_TITLEBAR_H = 33;
+// macOS 原生全屏里悬停屏幕顶时系统会在内容区顶部盖下一条标题栏带（三色键所在行，实测 32.5pt）。
+// 三色键在进入全屏时隐藏，但系统带仍会露出；头部常驻并把顶部 33px 留空（背景填满），系统带
+// 就盖在这段留空上，标签行 + 工具栏两行固定不动、不自动隐藏。
+const MAC_NATIVE_FS_INSET = 33;
 
 // CRITICAL: set userData BEFORE app.whenReady — session/cookie storage
 // is initialized during ready, so setting it after loses persistence.
@@ -329,33 +330,24 @@ function layoutWithBanner() {
   // ⚠️ 不能裸写 tabBarView.webContents.isDestroyed()：webContents 在 close/destroy
   // 后会变成 undefined，那样会抛 "Cannot read properties of undefined" 击穿主进程
   // （2026-10-30 白屏事故的 22 次崩溃，全在这条链上）。统一走 isAlive。
-  const fsActive = isChromeFullscreen();
+  const fsActive = isChromeOverlay();
   if (isAlive(tabBarView)) {
     if (fsActive) {
       if (fsHeaderShown) {
         try { tabBarView.setVisible(true); } catch (_) {}
-        try {
-          tabBarView.setBounds({
-            x: 0, y: fsTop, width: b.width,
-            height: Math.min(Math.max(0, b.height - fsTop), TAB_BAR_HEIGHT),
-          });
-        } catch (_) {}
+        try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
       } else if (!fsHideTimer) {
         try { tabBarView.setVisible(false); } catch (_) {}
       } else {
         // 滑出动画正在进行：视图还得可见，但只占标签栏高度（菜单气泡不能留在全屏里）
-        try {
-          tabBarView.setBounds({
-            x: 0, y: fsTop, width: b.width,
-            height: Math.min(Math.max(0, b.height - fsTop), TAB_BAR_HEIGHT),
-          });
-        } catch (_) {}
+        try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
       }
     } else {
       try { tabBarView.setVisible(true); } catch (_) {}
+      const nativeInset = fsNativeInset();
       tabBarView.setBounds({
         x: 0, y: 0, width: b.width,
-        height: Math.min(b.height, TAB_BAR_HEIGHT + (tabBarMenuHeight || 0)),
+        height: Math.min(b.height, TAB_BAR_HEIGHT + nativeInset + (tabBarMenuHeight || 0)),
       });
     }
   }
@@ -372,45 +364,50 @@ function layoutWithBanner() {
     });
   }
   if (pageManager) {
-    // 页面几何也归这里定：全屏浮层（HTML 视频全屏或窗口原生全屏）时页面铺满整个内容区。
+    // 页面几何也归这里定：全屏浮层（HTML 视频全屏或非 macOS 窗口全屏）时页面铺满整个内容区；
+    // macOS 原生全屏头部常驻且顶部多留 fsNativeInset 给系统带，页面相应下移。
     pageManager._htmlFullscreen = fsActive;
+    pageManager._topInset = fsActive ? 0 : fsNativeInset();
     pageManager._layoutAllViews(b);
   }
 }
 
-// ---- 全屏浮层（页面 HTML 全屏 / 窗口原生全屏）：头部自动隐藏 ----
-// 两种全屏来源共用同一套界面行为：
+// ---- 全屏浮层（页面 HTML 全屏 / 非 macOS 窗口全屏）：头部自动隐藏 ----
+// macOS 原生全屏（独立 Space）不再走浮层：进入时调 setWindowButtonVisibility(false) 隐藏
+// 系统三色键（实测系统标题栏带和菜单栏也随之不再从顶部露出），标签栏 + 工具栏常驻固定在
+// 顶部，页面从头部下方开始，不自动隐藏、不跳。
+// 浮层模式只剩两种来源：
 //   · 页面 HTML 全屏（视频等）→ enterHtmlFullscreen
-//   · 窗口原生全屏（macOS 绿钮 / 菜单全屏，独立 Space）→ enterWindowFullscreen
-// 全屏时页面铺满整个内容区（page_manager._htmlFullscreen），标签栏变成一个浮在上面的
-// 自动隐藏层：默认滑出去，鼠标移到屏幕最顶部滑下来，移开再滑上去。
+//   · 非 macOS 的窗口全屏 → enterWindowFullscreen
+// 此模式下页面铺满整个内容区（page_manager._htmlFullscreen），标签栏浮在上面自动隐藏：
+// 默认滑出去，鼠标移到顶部滑下来，移开再滑上去。
 const HTML_FS_HOT_ZONE = 4;      // 顶部热区高度（px）
 const HTML_FS_SLIDE_MS = 260;    // 与 tab_bar.html 的 #canopy transition 时长对齐
 
-/** 当前是否处于全屏浮层态：任一全屏来源成立都算（两个来源是独立原因，不是两份状态）。 */
-function isChromeFullscreen() {
-  return windowFullscreen || htmlFsTabId !== null;
+/** 当前是否处于全屏浮层态（头部自动隐藏、页面铺满）。macOS 原生全屏常驻头部，不算。 */
+function isChromeOverlay() {
+  return htmlFsTabId !== null || (windowFullscreen && !IS_MAC);
 }
 
-/** 原生全屏时给系统标题栏带（三色键那一行）让出的顶部高度；其余情况为 0。 */
-function fsBarInset() {
-  return windowFullscreen && IS_MAC ? MAC_FS_TITLEBAR_H : 0;
+/** macOS 原生全屏头部顶部给系统标题栏带预留的高度；其它情况 0。 */
+function fsNativeInset() {
+  return windowFullscreen && IS_MAC ? MAC_NATIVE_FS_INSET : 0;
 }
 
-/**
- * 全屏浮层头部视图几何：视图贴内容区顶部，高度 = 头部 86 + inset。
- * 原生全屏里 inset 那 33px 由渲染层 padding-top 留空、视图背景填满：
- * 系统标题栏带出现时正好盖在这段留空上，头部位置始终不动（不跟系统带出现/收起跳动）。
- */
+/** 浮层头部视图几何：贴内容区顶部、只占标签栏高度。 */
 function fsHeaderBounds(b) {
   return {
     x: 0, y: 0, width: b.width,
-    height: Math.min(b.height, TAB_BAR_HEIGHT + fsBarInset()),
+    height: Math.min(b.height, TAB_BAR_HEIGHT),
   };
 }
 
 function fsChromeState() {
-  return { active: isChromeFullscreen(), shown: fsHeaderShown, inset: fsBarInset() };
+  return {
+    active: isChromeOverlay(),
+    shown: fsHeaderShown,
+    nativeFullscreen: windowFullscreen && IS_MAC,
+  };
 }
 
 function sendChromeFullscreenState() {
@@ -425,7 +422,7 @@ function stopFsPoll() {
 }
 
 function showFsHeader() {
-  if (!isChromeFullscreen() || fsHeaderShown) return;
+  if (!isChromeOverlay() || fsHeaderShown) return;
   if (!mainWindow || mainWindow.isDestroyed()) return;
   fsHeaderShown = true;
   if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
@@ -441,13 +438,13 @@ function showFsHeader() {
 }
 
 function hideFsHeader() {
-  if (!isChromeFullscreen() || !fsHeaderShown) return;
+  if (!isChromeOverlay() || !fsHeaderShown) return;
   fsHeaderShown = false;
   sendChromeFullscreenState();
   if (fsHideTimer) clearTimeout(fsHideTimer);
   fsHideTimer = setTimeout(() => {
     fsHideTimer = null;
-    if (!isChromeFullscreen() || fsHeaderShown) return;
+    if (!isChromeOverlay() || fsHeaderShown) return;
     if (isAlive(tabBarView)) {
       try { tabBarView.setVisible(false); } catch (_) {}
     }
@@ -456,7 +453,7 @@ function hideFsHeader() {
 }
 
 function fsPollTick() {
-  if (!isChromeFullscreen() || !mainWindow || mainWindow.isDestroyed()) { stopFsPoll(); return; }
+  if (!isChromeOverlay() || !mainWindow || mainWindow.isDestroyed()) { stopFsPoll(); return; }
   let b, p, d;
   try {
     b = innerScreenBounds();
@@ -466,25 +463,14 @@ function fsPollTick() {
   const x = p.x - b.x;
   const y = p.y - b.y;
   const inX = x >= 0 && x < b.width;
-  // 原生全屏在有刘海的 Mac 上内容区从菜单栏下方开始（y 比屏幕顶低 ~33px），
-  // 鼠标贴到屏幕最顶上时相对内容区的 y 是负数（落在安全区黑边里）：那里同样算
-  // 顶部热区，否则用户把鼠标甩到顶边反而不出头部，要再往下探 4px 才响应。
+  // 全屏（如原生全屏里的视频 HTML 全屏）内容区从屏幕顶下方安全区开始，光标贴屏幕最顶时
+  // 相对内容区 y 是负数：那里同样算顶部热区，否则鼠标甩到顶边反而不出头部。
   const above = windowFullscreen ? Math.max(0, b.y - (d && d.bounds ? d.bounds.y : 0)) : 0;
-  const top = fsBarInset();
   if (!fsHeaderShown) {
-    // 真正能唤出头部、也同时唤出系统标题栏带的热区只有屏幕最顶那一条：
-    // 内容区 y 0..1（含刘海安全区的负 y）。注意不是给系统带预留的 top 那 33px—
-    // 光标停在预留条中间（比如刚点完绿钮的 y≈47）系统带并不出现，头部也就不能自己弹出来。
-    // 进全屏先“上膛”：必须离开热区一次，之后再到顶边才算用户主动唤出。
-    const hotY = top > 0 ? 1 : HTML_FS_HOT_ZONE;
-    const inHot = inX && y >= -above && y <= hotY;
+    // 进浮层先“上膛”：必须离开热区一次，之后再到顶边才算用户主动唤出。
+    const inHot = inX && y >= -above && y <= HTML_FS_HOT_ZONE;
     if (!inHot) fsRevealArmed = true;
     else if (fsRevealArmed) showFsHeader();
-  } else if (windowFullscreen && IS_MAC) {
-    // 原生全屏：头部视图固定占内容区顶部（含给系统标题栏带的 inset 留空），完全跟随系统带
-    // 会跳（系统带要光标降到屏幕顶 ~100px 以下才收），这里完全不追随——只有光标真正离开
-    // 头部视图区域才收起，鼠标从顶部滑到标签/搜索框一路留在头部上，不跳也不消失。
-    if (!inX || y > TAB_BAR_HEIGHT + top) hideFsHeader();
   } else if (!inX || y > TAB_BAR_HEIGHT) {
     hideFsHeader();
   }
@@ -496,7 +482,7 @@ function startFsPoll() {
   if (fsPoll && typeof fsPoll.unref === 'function') fsPoll.unref();
 }
 
-/** 进入全屏浮层布局（两种全屏来源共用）：页面铺满，头部滑出并交给鼠标热区唤醒。 */
+/** 进入全屏浮层布局：页面铺满，头部滑出并交给鼠标热区唤醒。 */
 function enterFsOverlay() {
   if (!mainWindow || mainWindow.isDestroyed() || !pageManager) return;
   fsHeaderShown = false;
@@ -506,7 +492,7 @@ function enterFsOverlay() {
   if (sidebarOpen) { try { setSidebarOpen(false); } catch (_) {} }
   let b;
   try { b = innerContentBounds(); } catch { return; }
-  // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画（原生全屏预留系统标题栏带的高度）。
+  // 先把页面铺满整个窗口，再把头部放到最上层做滑出动画。
   if (isAlive(tabBarView)) {
     try { tabBarView.setVisible(true); } catch (_) {}
     try { tabBarView.setBounds(fsHeaderBounds(b)); } catch (_) {}
@@ -519,7 +505,7 @@ function enterFsOverlay() {
   // 滑出动画结束后隐藏视图，鼠标事件重新落回全屏页面
   fsHideTimer = setTimeout(() => {
     fsHideTimer = null;
-    if (!isChromeFullscreen() || fsHeaderShown) return;
+    if (!isChromeOverlay() || fsHeaderShown) return;
     if (isAlive(tabBarView)) { try { tabBarView.setVisible(false); } catch (_) {} }
   }, HTML_FS_SLIDE_MS);
   if (fsHideTimer && typeof fsHideTimer.unref === 'function') fsHideTimer.unref();
@@ -552,19 +538,39 @@ function enterHtmlFullscreen(tabId) {
 function leaveHtmlFullscreen() {
   if (htmlFsTabId === null) return;
   htmlFsTabId = null;
-  if (windowFullscreen) return; // 仍在原生全屏里：页面继续铺满，头部保持自动隐藏
+  // 非 macOS 仍在窗口全屏里：页面继续铺满，头部保持自动隐藏。
+  // macOS 原生全屏里退出视频全屏：回到常驻头部 + 页面从头部下方开始（nativeFullscreen 仍在）。
+  if (windowFullscreen && !IS_MAC) return;
   leaveFsOverlay();
 }
 
 function enterWindowFullscreen() {
   if (windowFullscreen) return;
   windowFullscreen = true;
+  if (IS_MAC) {
+    // 隐藏系统三色键：实测全屏里隐藏后系统标题栏带/菜单栏不再从顶部露出，
+    // 头部就是常驻固定两行（标签行 + 工具栏），不自动隐藏也不跳。
+    try { mainWindow.setWindowButtonVisibility(false); } catch (_) {}
+    sendChromeFullscreenState();
+    layoutWithBanner();
+    try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
+    return;
+  }
   enterFsOverlay();
 }
 
 function leaveWindowFullscreen() {
   if (!windowFullscreen) return;
   windowFullscreen = false;
+  if (IS_MAC) {
+    try { mainWindow.setWindowButtonVisibility(true); } catch (_) {}
+    sendChromeFullscreenState();
+    // 页面 HTML 全屏还在（视频）时 isChromeOverlay 仍为 true：布局仍走浮层；
+    // 否则回到普通窗口布局（头部 + 页面在下方）。
+    layoutWithBanner();
+    try { if (pageManager) pageManager.afterGeometryChange(); } catch (_) {}
+    return;
+  }
   if (htmlFsTabId !== null) {
     // 页面 HTML 全屏还在（视频）：保持浮层态，只把来源从窗口全屏换成页面全屏
     sendChromeFullscreenState();
@@ -2183,7 +2189,8 @@ function createWindow() {
     geomTimer = setTimeout(afterGeometry, ms);
   };
   mainWindow.on('resize', () => afterGeometrySoon(150));
-  // 窗口原生全屏（macOS 绿钮 / 菜单全屏 / 系统手势）：进入后头部自动隐藏，鼠标到顶部滑下。
+  // 窗口原生全屏（macOS 绿钮 / 菜单全屏 / 系统手势）：macOS 常驻固定两行头部（隐藏系统三色键），
+  // 非 macOS 仍用浮层（头部自动隐藏，鼠标到顶部滑下）。
   mainWindow.on('enter-full-screen', () => { enterWindowFullscreen(); afterGeometrySoon(120); });
   mainWindow.on('leave-full-screen', () => { leaveWindowFullscreen(); afterGeometrySoon(120); });
   const onDisplayChange = () => { try { layoutWithBanner(); } catch (e) {} afterGeometrySoon(80); };
