@@ -107,12 +107,12 @@ APP_PID=$!
 
 # Electron can appear without being the active X11 window on a fresh Openbox
 # session. Make its first visible top-level window the initial keyboard target
-# so the first real remote keypress is delivered to AI Browser, not Openbox.
+# so the first real remote keypress is delivered to BFace, not Openbox.
 # Users can switch focus to any other window normally after the desktop is live.
 electron_window=
 for _ in $(seq 1 240); do
   if ! kill -0 "$APP_PID" 2>/dev/null; then
-    echo "[docker] AI Browser exited before its main X11 window became visible" >&2
+    echo "[docker] BFace exited before its main X11 window became visible" >&2
     wait "$APP_PID" || exit $?
     exit 1
   fi
@@ -123,9 +123,9 @@ done
 if [ -n "$electron_window" ]; then
   xdotool windowraise "$electron_window" || true
   xdotool windowfocus --sync "$electron_window" || true
-  echo "[docker] focused AI Browser X11 window $electron_window"
+  echo "[docker] focused BFace X11 window $electron_window"
 else
-  echo "[docker] warning: AI Browser window not found for initial X11 focus" >&2
+  echo "[docker] warning: BFace window not found for initial X11 focus" >&2
 fi
 
 # The HTTP transport reuses the same MCP tool implementation as native stdio

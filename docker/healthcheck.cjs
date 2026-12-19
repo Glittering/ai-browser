@@ -55,13 +55,13 @@ function checkBrowserControl() {
       socket.destroy();
       resolve();
     });
-    socket.once('timeout', () => socket.destroy(new Error('AI Browser control WS timeout')));
+    socket.once('timeout', () => socket.destroy(new Error('BFace control WS timeout')));
     socket.once('error', reject);
   });
 }
 
 Promise.all([checkViewer(), checkMcpEndpoint(), checkBrowserControl()]).then(() => {
-  console.log('healthy: authenticated HTTPS Viewer + authenticated MCP endpoint + private AI Browser control listener');
+  console.log('healthy: authenticated HTTPS Viewer + authenticated MCP endpoint + private BFace control listener');
 }).catch((error) => {
   console.error(`unhealthy: ${error.message}`);
   process.exitCode = 1;

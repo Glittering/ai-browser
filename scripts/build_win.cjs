@@ -89,7 +89,7 @@ function build(packager) {
     icon: fs.existsSync(icoPath) ? icoPath : undefined,
     win32metadata: {
       CompanyName: 'Glittering',
-      FileDescription: APP_NAME,
+      FileDescription: `${APP_NAME}（双面）`,
       ProductName: APP_NAME,
     },
   }).then((paths) => {
@@ -109,7 +109,7 @@ function build(packager) {
     //     万一那一步失败，至少还有一个能用的 Windows 产物。
     // 用 ditto 而不是 zip：ditto 是系统自带，且能显式关掉资源分支与扩展属性
     // （--norsrc/--noextattr），不会把 ._xxx / __MACOSX 带进 Windows 用户的包。
-    const zipPath = path.join(OUT_DIR, `AI-Browser-${pkg.version}-win32-x64-portable.zip`);
+    const zipPath = path.join(OUT_DIR, `BFace-${pkg.version}-win32-x64-portable.zip`);
     const d = require('node:child_process').spawnSync('ditto', [
       '-c', '-k', '--norsrc', '--noextattr', '--keepParent', out, zipPath,
     ], { stdio: 'inherit' });

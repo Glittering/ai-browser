@@ -16,7 +16,7 @@
 //   - UA 写成纯 Chrome（`… Chrome/130.0.0.0 Safari/537.36`）、brands 带
 //     "Google Chrome" → Google 登录页判 `/v3/signin/rejected?rrk=46`；
 //   - 同上但 brands 只报 Chromium → 还是 rrk=46（UA 仍然"是 Chrome"）；
-//   - UA 里带上自家产品 token（`ai-browser/2.5.2 Chrome/130.0.0.0`）、brands 只报
+//   - UA 里带上自家产品 token（`BFace/2.5.2 Chrome/130.0.0.0`）、brands 只报
 //     Chromium → 直接进密码步（`/v3/signin/challenge/pwd`）。
 // 读法：Google 对"声称是 Chrome 的浏览器"要 Chrome 浏览器层的自证（`window.chrome`
 // 那几个 Gaia 绑定），Electron 壳给不出，于是拒绝；而一个**明说自己不是 Chrome** 的
@@ -31,7 +31,7 @@ function productToken() {
   try {
     const pkg = require('../../package.json');
     const v = pkg && pkg.version;
-    return v ? `ai-browser/${v}` : '';
+    return v ? `BFace/${v}` : '';
   } catch (_) {
     return '';
   }
@@ -132,7 +132,7 @@ function platformVersionOf(platform, release, systemVersion) {
  *   - brands / AI_BROWSER_BRANDS=chrome：**重新**声明 "Google Chrome" 品牌（旧形状）。
  *       默认不声明。这条存在的唯一用途是复现"冒名 Chrome"那一组对照实验 ——
  *       Google 登录在这个形状下必被拒（rrk=46），别在线上打开。
- *   - product / AI_BROWSER_PRODUCT_TOKEN：UA 里的产品 token（默认 ai-browser/<版本>）。
+ *   - product / AI_BROWSER_PRODUCT_TOKEN：UA 里的产品 token（默认 BFace/<版本>）。
  * @returns {{userAgent:string, metadata:object, chromeVersion:string, claimedVersion:string, chromeMajor:string, platform:string, brands_mode:string}}
  */
 function buildIdentity(opts = {}) {

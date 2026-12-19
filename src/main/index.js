@@ -353,9 +353,16 @@ function applyPageBox(b, panels) {
 // 否则横幅会被页面盖住（或反过来压住页面最后一行）。
 function layoutWithBanner() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  // 几何变了，浮层贴的位置就失效了（它按 pill 当时的 left 定位）。
-  // 与其让它挂在错误的坐标上，不如收起 —— 鼠标还在 pill 上，重新悬停就出来了。
-  try { if (groupPanel) groupPanel.hide(); } catch (_) { /* 面板正在销毁 */ }
+  // 几何变了：悬停浮层按触发元素当时的坐标定位，位置失效就该收起；
+  // page 层是内容区里的一页，跟着页面盒子重摆即可，不能因为窗口缩放被收掉。
+  let keepPage = false;
+  try {
+    if (groupPanel) {
+      groupPanel.hidePreview();
+      keepPage = !!(groupPanel.isPageMode && groupPanel.isPageMode());
+      if (!keepPage) groupPanel.hide();
+    }
+  } catch (_) { /* 面板正在销毁 */ }
   applyFrameLayout();
   let b;
   try { b = innerContentBounds(); } catch { return; }
@@ -409,6 +416,12 @@ function layoutWithBanner() {
     });
   }
   applyPageBox(b, panels);
+  if (keepPage && groupPanel) {
+    try { groupPanel.relayoutPage(); } catch (_) { /* 面板正在销毁 */ }
+    // page 形态在内容区置顶，但侧栏浮层 / 右上角通知仍应压在它之上。
+    if (isAlive(sidebarView) && sidebarVisible()) { try { raise(mainWindow, sidebarView); } catch (_) {} }
+    if (isAlive(noticesView) && noticesHeight) { try { raise(mainWindow, noticesView); } catch (_) {} }
+  }
   layoutChromeHandle();
 }
 
@@ -596,20 +609,11 @@ function uiPollTick() {
     }
   } else {
     sidebarEdgeDwell = 0;
-    // 悬浮侧栏里点开标签组预览后，光标会右移到侧栏外的预览栏里：预览栏开着时
-    // 它在面板矩形内同样算"还在侧栏上"，否则刚点开就因离开 292px 线被收掉。
-    let keepForRail = false;
-    if (sidebarPeek && groupPanel) {
-      try {
-        const st = groupPanel.state();
-        const pb = st && st.mode === 'rail' ? st.bounds : null;
-        if (pb && pb.width > 0 && pb.height > 0 &&
-            x >= pb.x && x < pb.x + pb.width && y >= pb.y && y < pb.y + pb.height) {
-          keepForRail = true;
-        }
-      } catch (_) { /* 面板正在销毁 */ }
-    }
-    if (!keepForRail && (x > SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80)) {
+    // 鼠标从侧栏行右移进单页预览面板时仍在"看侧栏"，不能把侧栏收掉
+    // （收掉会触发布局重排，顺带把正在看的预览也关了）。
+    let keepForPreview = false;
+    try { keepForPreview = !!(groupPanel && groupPanel.previewContainsPoint(p)); } catch (_) {}
+    if (!keepForPreview && (x > SIDEBAR_LEAVE_X || y < -80 || y > b.height + 80)) {
       try { setSidebarState({ peek: false }); } catch (_) {}
     }
   }
@@ -1820,11 +1824,24 @@ function createWindow() {
     getWindow: () => mainWindow,
     getPageManager: () => pageManager,
     getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+    // page 形态铺满页面盒子：几何唯一来源是主进程统一的卡片布局。
+    getPageBox: () => {
+      const b = innerContentBounds();
+      return currentPanels(b).page;
+    },
     // 原生表面底色跟主题走，避免浅色主题下首次/重开时闪黑
     getPanelBackground: () => (nativeTheme.shouldUseDarkColors ? '#1A1A20' : '#FDFCFA'),
     // 状态回推给标签栏 —— pill 的高亮必须跟着**真实**状态走
     // （Esc、鼠标移出、组被回收都会改它，标签栏自己是猜不到这些的）。
-    onState: () => { pushPanelState(); scheduleGroupReclaim(); },
+    onState: () => {
+      pushPanelState();
+      scheduleGroupReclaim();
+      // 悬浮侧栏与页面盒子重叠：视图刚打开/重摆置顶后，侧栏仍必须浮在它上面
+      // （否则点击侧栏组头打开页面，页面会把侧栏盖住）。
+      try {
+        if (sidebarVisible() && isAlive(sidebarView)) raise(mainWindow, sidebarView);
+      } catch (_) {}
+    },
   });
   // 标签组面板与侧栏都改为按需创建（见 group:prepare / sidebar:prepare）：
   // 启动时不再常驻 2 个隐藏渲染进程，首次悬停到 pill / 侧栏按钮时再预热。
@@ -2005,26 +2022,20 @@ function createWindow() {
   }, UPDATE_START_DELAY_MS);
   if (updateTimer && typeof updateTimer.unref === 'function') updateTimer.unref();
 
-  // === 标签组浮层 ===
+  // === 标签组视图 ===
   // 标签栏只说"哪一组、什么形态、贴在哪"，开不开由 groupPanel 自己按
-  // resolveAction 判（悬停同组不重置形态、点击同一形态是收起）。判据在
+  // resolveAction 判（悬停同组不重置、点击同一组是大页面开关）。判据在
   // shared/group_panel.cjs 里，单测钉住 —— 别在这里再写一份。
-  ipcMain.on('group:panel', (event, req) => {
+  ipcMain.on('group:panel', (_event, req) => {
+    if (!groupPanel) return;
+    groupPanel.show(req || {});
+  });
+  // 点击标签组（标签栏 pill 或侧栏组头）：打开/收起这一组的整页视图。
+  // 两个入口共用同一条通道：不再维护"宫格浮层"和"侧栏预览栏"两套。
+  ipcMain.on('group:page', (_event, req) => {
     if (!groupPanel) return;
     const r = req || {};
-    // 侧栏点击标签组：面板贴在侧栏卡片右侧、顶边与侧栏卡片对齐。
-    // 坐标由主进程按 sidebarView 的真实矩形换算，渲染层不需要知道侧栏在窗口哪。
-    if (isAlive(sidebarView) && event.sender === sidebarView.webContents) {
-      let sb;
-      try { sb = sidebarView.getBounds(); } catch { return; }
-      groupPanel.show({
-        ...r,
-        anchorLeft: sb.x + sb.width + PANEL_GAP,
-        anchorTop: sb.y,
-      });
-      return;
-    }
-    groupPanel.show(r);
+    groupPanel.show({ group: r.group, mode: 'page' });
   });
   // 侧栏标签悬停预览（单页）：挂在悬停行旁边；tab 为空表示收起。
   ipcMain.on('sidebar:tab-preview', (event, req) => {
@@ -2032,10 +2043,7 @@ function createWindow() {
     if (event && event.sender && event.sender !== sidebarView.webContents) return;
     const r = req || {};
     if (r.tab === null || r.tab === undefined) {
-      try {
-        const st = groupPanel.state();
-        if (st && st.mode === 'tab') groupPanel.hide();
-      } catch (_) {}
+      groupPanel.hidePreviewTab();
       return;
     }
     let sb;
@@ -2046,6 +2054,22 @@ function createWindow() {
       tab: Number(r.tab),
       anchorLeft: sb.x + sb.width + PANEL_GAP,
       anchorTop: Math.max(0, sb.y + rowTop - 6),
+    });
+  });
+  // 顶部标签栏的普通标签悬停预览：与侧栏共用同一套单页预览，只是锚点由标签栏给。
+  ipcMain.on('tab:preview', (event, req) => {
+    if (!groupPanel) return;
+    if (event && event.sender && isAlive(tabBarView) && event.sender !== tabBarView.webContents) return;
+    const r = req || {};
+    if (r.tab === null || r.tab === undefined) {
+      groupPanel.hidePreviewTab();
+      return;
+    }
+    groupPanel.show({
+      mode: 'tab',
+      tab: Number(r.tab),
+      anchorLeft: Number(r.anchorLeft) || 0,
+      anchorTop: Number(r.anchorTop) || 0,
     });
   });
   // 组名属于主进程元数据：标签栏、悬停列表和缩略图宫格都从这里读取同一个值。
@@ -2065,6 +2089,8 @@ function createWindow() {
   // 面板自己的进出：离开时给一段宽限期，期间 enter 能取消。
   ipcMain.on('gp:enter', () => { if (groupPanel) groupPanel.cancelHide(); });
   ipcMain.on('gp:leave', () => { if (groupPanel) groupPanel.scheduleHide(); });
+  // 大页面自己的关闭入口（Esc / 右上角 ×）：页面不随鼠标离开收起，只走显式关闭。
+  ipcMain.on('gp:page-close', () => { if (groupPanel) groupPanel.hidePage(); });
   ipcMain.on('gp:activate', (_e, tabId) => {
     if (groupPanel) groupPanel.hide();
     pageManager.setActive(tabId);
@@ -2086,7 +2112,7 @@ function createWindow() {
     try {
       const hooks = pageManager && pageManager._panelHooks;
       const st = hooks && typeof hooks.state === 'function' ? hooks.state() : null;
-      if (st && st.open === gid && typeof hooks.hide === 'function') hooks.hide();
+      if (st && (st.page === gid || st.open === gid) && typeof hooks.hide === 'function') hooks.hide();
     } catch (_) { /* 浮层状态读不到也要把页关掉 */ }
     let res = { closed: 0, tabs: [] };
     try {
@@ -2144,6 +2170,8 @@ function createWindow() {
   ipcMain.on('nav:go', (_e, input) => {
     const url = normalizeUrlInput(input);
     if (!url) return;
+    // 地址栏输入就是要看这一页：标签组大页面先收起，别盖住刚导航的结果。
+    try { if (groupPanel) groupPanel.hide(); } catch (_) {}
     // 走 pageManager.navigate 而不是裸 loadURL：裸的这条路上没有导航状态机
     // （list_tabs 会一直报 ready）、没有失败错误页、也没有导航完成后的重绘。
     // 地址栏是最常用的一条路，缺这三样的代价就是"有时白屏、说不清在干嘛"。
@@ -2152,9 +2180,9 @@ function createWindow() {
   // 返回走 PageManager.back()：它按历史条目逐个退，只跳过我们自己加载的
   // 错误页（那是展示层临时文档，不该成为"返回目标"）。
   // 裸 goBack() 会落到错误页或那条打不开的失败条目上，看起来"点了没反应"。
-  ipcMain.on('nav:back', () => { if (pageManager) pageManager.back(pageManager.activeTab); });
-  ipcMain.on('nav:forward', () => { const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goForward(); });
-  ipcMain.on('nav:reload', () => { const wc = activeWebContents(); if (wc) wc.reload(); });
+  ipcMain.on('nav:back', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} if (pageManager) pageManager.back(pageManager.activeTab); });
+  ipcMain.on('nav:forward', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} const wc = activeWebContents(); if (wc && wc.navigationHistory) wc.navigationHistory.goForward(); });
+  ipcMain.on('nav:reload', () => { try { if (groupPanel) groupPanel.hide(); } catch (_) {} const wc = activeWebContents(); if (wc) wc.reload(); });
   ipcMain.on('nav:stop', () => { const wc = activeWebContents(); if (wc) wc.stop(); });
   // 工具条上的「下载」：当前页是一份被救回来的图片/视频/PDF 时，存进下载目录。
   // 为什么不在页面里放按钮：站点页面的 DOM 我们不该改（会被 CSS 打架、被 CSP 拦、
@@ -2878,13 +2906,15 @@ function refreshTabBar() {
  * 把浮层的真实状态推给标签栏（哪个组的 pill 该亮）。
  * 面板关掉时也要推 —— 否则会出现"面板没了、pill 还亮着"。
  */
-/** 推给渲染层的面板状态瘦身：只留开关/形态/预览页（几何/统计只给调试口）。 */
+/** 推给渲染层的面板状态瘦身：悬停预览（open/mode/tab）与常驻页面（page）可同时存在。 */
 function panelStateSnapshot() {
-  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list', tab: null };
+  const s = groupPanel ? groupPanel.state() : { open: null, mode: 'list', tab: null, page: null };
+  const mode = s.mode === 'tab' ? 'tab' : 'list';
   return {
-    open: s.open || null,
-    mode: s.mode || 'list',
+    open: mode === 'list' ? (s.open || null) : null,
+    mode,
     tab: s.tab === undefined ? null : s.tab,
+    page: s.page || null,
   };
 }
 
@@ -3107,7 +3137,7 @@ app.whenReady().then(() => {
   // 为准，并把运行时三件套一起展示，排查问题时一眼可见。
   try {
     app.setAboutPanelOptions({
-      applicationName: APP_DISPLAY_NAME,
+      applicationName: `${APP_DISPLAY_NAME}（双面）`,
       applicationVersion: VERSION,
       version: VERSION,
       copyright: 'MIT License',

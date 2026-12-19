@@ -1,9 +1,9 @@
 'use strict';
-// scripts/build_installer.cjs — 把已打包好的便携目录 dist/AI Browser-win32-x64
+// scripts/build_installer.cjs — 把已打包好的便携目录 dist/BFace-win32-x64
 // 打成**单文件 Windows 安装器**（NSIS，electron-builder 的 win nsis target）。
 //
-// 前提：先 `npm run build:win` 产出 dist/AI Browser-win32-x64/。
-// 产出：dist/installer/AI-Browser-<version>-win32-x64-Setup.exe
+// 前提：先 `npm run build:win` 产出 dist/BFace-win32-x64/。
+// 产出：dist/installer/BFace-<version>-win32-x64-Setup.exe
 // 用法：node scripts/build_installer.cjs [--silent]
 //
 // 为什么是 NSIS 而不是 Squirrel（2026-11-06 换的）：
@@ -12,13 +12,13 @@
 //   这段）。而且就算调了，Squirrel 会把开始菜单项塞进 `Programs\<CompanyName>\`
 //   子文件夹（CompanyName 取自 exe 的 rcedit 元数据），用户在开始菜单顶层搜不到。
 //   实测日志（%LOCALAPPDATA%\AIBrowser\Squirrel-Shortcut.log）：
-//     Creating shortcut for AI Browser.exe =>
-//       ...\Start Menu\Programs\Glittering\AI Browser.lnk
+//     Creating shortcut for BFace.exe =>
+//       ...\Start Menu\Programs\Glittering\BFace.lnk
 //   NSIS 是 Windows 上 Electron 应用的标准解（VS Code / Slack / Discord 都是），
 //   安装即建开始菜单（顶层）+ 桌面快捷方式，卸载项进「应用和功能」，全程按用户
 //   安装、不需要管理员权限。
 //
-// 装到哪：%LOCALAPPDATA%\Programs\ai-browser\（perMachine: false）
+// 装到哪：%LOCALAPPDATA%\Programs\BFace\（perMachine: false）
 // 用户数据仍旧在 ~/.ai-browser —— 卸载不碰它（deleteAppDataOnUninstall: false）。
 
 const fs = require('node:fs');
@@ -27,9 +27,9 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
 
-const APP_DIR = path.join(root, 'dist', 'AI Browser-win32-x64');
+const APP_DIR = path.join(root, 'dist', 'BFace-win32-x64');
 const OUT_DIR = path.join(root, 'dist', 'installer');
-const EXE_NAME = 'AI Browser.exe';
+const EXE_NAME = 'BFace.exe';
 
 function main() {
   if (!fs.existsSync(path.join(APP_DIR, EXE_NAME))) {
@@ -45,7 +45,7 @@ function main() {
     process.exit(2);
   }
 
-  const setupExe = `AI-Browser-${pkg.version}-win32-x64-Setup.exe`;
+  const setupExe = `BFace-${pkg.version}-win32-x64-Setup.exe`;
 
   // electron-builder 是 CJS 包，但加载会拉起 app-builder 二进制，放在函数里 require
   // 才能让「参数检查失败」先于「依赖缺失」报出来。
@@ -59,7 +59,7 @@ function main() {
   fs.rmSync(staging, { recursive: true, force: true });
   fs.mkdirSync(staging, { recursive: true });
   fs.writeFileSync(path.join(staging, 'package.json'), JSON.stringify({
-    name: 'ai-browser',
+    name: 'bface',
     version: pkg.version,
     description: pkg.description,
     author: 'Glittering',
@@ -73,7 +73,7 @@ function main() {
 
   const config = {
     appId: 'com.glittering.aibrowser',
-    productName: 'AI Browser',
+    productName: 'BFace',
     copyright: `Copyright © ${new Date().getFullYear()} Glittering`,
     // 只出安装器，不去猜发布通道（仓库里有 repository 字段，不写 null 会去探 GitHub）
     publish: null,
@@ -85,7 +85,7 @@ function main() {
     win: {
       target: [{ target: 'nsis', arch: ['x64'] }],
       icon: icoPath,
-      executableName: 'AI Browser',
+      executableName: 'BFace',
       artifactName: setupExe,
     },
     nsis: {
@@ -98,14 +98,14 @@ function main() {
       // 这两条就是这次要的：装完自动有开始菜单 + 桌面快捷方式
       createDesktopShortcut: true,
       createStartMenuShortcut: true,
-      shortcutName: 'AI Browser',
+      shortcutName: 'BFace（双面）',
       // 开始菜单放在顶层，不套「Glittering」子文件夹（Squirrel 的老毛病）
       menuCategory: false,
       // 装完直接启动，第一次用的人不用去找图标
       runAfterFinish: true,
       // 卸载保留 ~/.ai-browser：里面的 profile / 登录态是用户的东西
       deleteAppDataOnUninstall: false,
-      uninstallDisplayName: `AI Browser ${pkg.version}`,
+      uninstallDisplayName: `BFace（双面） ${pkg.version}`,
       installerIcon: icoPath,
       uninstallerIcon: icoPath,
       installerHeaderIcon: icoPath,

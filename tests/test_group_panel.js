@@ -1,7 +1,7 @@
-// tests/test_group_panel.js — 标签组浮层的判据（几何 / 条目 / 开关决策）。
+// tests/test_group_panel.js — 标签组视图的判据（几何 / 条目 / 开关决策）。
 //
 // 为什么这些必须是纯函数单测：浮层的毛病全是"看起来没问题、用起来很别扭"那种 ——
-// 贴出窗口外、鼠标一过路就弹、点一下反而收起了宫格。人肉验证一次就过去了，
+// 贴出窗口外、鼠标一过路就弹、点一下反而收起了页面。人肉验证一次就过去了，
 // 之后谁改布局都不会知道它坏了。
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
@@ -22,7 +22,7 @@ describe('GP 条目：这一组到底有哪几页', () => {
     expect(items[0].active).toBe(false);
   });
 
-  it('GP-2 没有标题就退回 URL，都没有才叫 New Tab（浮层里不能出现空白行）', () => {
+  it('GP-2 没有标题就退回 URL，都没有才叫 New Tab（视图里不能出现空白行）', () => {
     const items = GP.itemsForGroup([
       { id: 1, group: 'agent:a', title: '', url: 'https://example.com/x' },
       { id: 2, group: 'agent:a', title: '', url: '' },
@@ -38,7 +38,7 @@ describe('GP 条目：这一组到底有哪几页', () => {
   });
 });
 
-describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
+describe('GP 几何：悬停面板只决定贴在哪、多宽、最高多少', () => {
   it('GP-4 竖列表：宽度是首选值（放得下就用它），顶边紧贴标签行下沿', () => {
     const a = GP.panelSize({ mode: 'list', anchorLeft: 100, windowWidth: 1200, windowHeight: 800 });
     expect(a.width).toBe(GP.LIST_W);
@@ -48,13 +48,14 @@ describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
     expect(a.max_h).toBe(800 - GP.TOP - GP.EDGE);
   });
 
-  it('GP-5 宫格：宽度是首选值；高度只是估算，夹在窗口内', () => {
-    const s = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 800, est: 600 });
-    expect(s.width).toBe(GP.PREF_W);
+  it('GP-5 单页预览：宽度是预览宽；高度只是估算，夹在窗口内', () => {
+    const s = GP.panelSize({ mode: 'tab', anchorLeft: 0, anchorTop: 120, windowWidth: 1200, windowHeight: 800, est: 600 });
+    expect(s.width).toBe(GP.PREVIEW_W);
+    expect(s.y).toBe(120);
     expect(s.height).toBe(600);           // 估算值直接采用
-    const huge = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 400, est: 5000 });
+    const huge = GP.panelSize({ mode: 'tab', anchorLeft: 0, windowWidth: 1200, windowHeight: 400, est: 5000 });
     expect(huge.height).toBe(huge.max_h); // 估算值再大也不许超出窗口
-    const none = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
+    const none = GP.panelSize({ mode: 'tab', anchorLeft: 0, windowWidth: 1200, windowHeight: 800 });
     expect(none.height).toBe(200);        // 没有估算（第一次打开）给个保守值
   });
 
@@ -70,30 +71,27 @@ describe('GP 几何：只决定贴在哪、多宽、最高多少', () => {
   });
 
   it('GP-8 窄窗口：宽度夹进可用区（列数由 CSS 自己决定，主进程不管）', () => {
-    const s = GP.panelSize({ mode: 'grid', anchorLeft: 0, windowWidth: 300, windowHeight: 800 });
+    const s = GP.panelSize({ mode: 'tab', anchorLeft: 0, windowWidth: 300, windowHeight: 800 });
     expect(s.width).toBe(300 - GP.EDGE * 2);
-    expect(s.width).toBeLessThanOrEqual(GP.PREF_W);
+    expect(s.width).toBeLessThanOrEqual(GP.PREVIEW_W);
     expect(s.x + s.width).toBeLessThanOrEqual(300 - GP.EDGE);
   });
 
   it('GP-9 面板矩形只由 anchor / 窗口 / 估算决定，与页数无关', () => {
-    const two = GP.panelSize({ mode: 'grid', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, est: 300 });
-    // 以前这里传 count 并按"几行"算高度 —— 那正是第二份布局。现在页数进不来。
-    const many = GP.panelSize({ mode: 'grid', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, count: 40, est: 300 });
+    const two = GP.panelSize({ mode: 'tab', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, est: 300 });
+    const many = GP.panelSize({ mode: 'tab', anchorLeft: 8, windowWidth: 1200, windowHeight: 800, count: 40, est: 300 });
     expect(many).toEqual(two);
   });
 
-  it('GP-9b 侧栏预览：rail/tab 用侧栏预览宽，y 跟随传入的 anchorTop（并夹在窗口里）', () => {
-    const rail = GP.panelSize({ mode: 'rail', anchorLeft: 280, anchorTop: 94, windowWidth: 1280, windowHeight: 800 });
-    expect(rail.width).toBe(GP.SIDEBAR_W);
-    expect(rail.y).toBe(94);
-    expect(rail.max_h).toBe(800 - 94 - GP.EDGE);
+  it('GP-9b 单页预览 y 跟随 anchorTop 并夹在窗口里；page 形态是独立形态', () => {
     const tab = GP.panelSize({ mode: 'tab', anchorLeft: 280, anchorTop: 20, windowWidth: 1280, windowHeight: 800 });
-    expect(tab.width).toBe(GP.SIDEBAR_W);
+    expect(tab.width).toBe(GP.PREVIEW_W);
     expect(tab.y).toBe(20);
     const low = GP.panelSize({ mode: 'tab', anchorLeft: 280, anchorTop: 790, windowWidth: 1280, windowHeight: 800 });
     expect(low.y).toBeLessThanOrEqual(800 - GP.MIN_H - GP.EDGE);
     expect(low.max_h).toBeGreaterThanOrEqual(GP.MIN_H);
+    expect(GP.normalizeMode('page')).toBe('page');
+    expect(GP.normalizeMode('unknown')).toBe('list');
   });
 });
 
@@ -126,7 +124,6 @@ describe('fitHeight：高度只由"量到的内容高"决定', () => {
       expect(r.height).toBeLessThanOrEqual(Math.max(content, 716));
       expect(r.height).toBeLessThanOrEqual(716);
       if (content <= 716) {
-        // 面板有个最小高度（MIN_H），比它还小的内容按 MIN_H 开
         expect(r.height, `content ${content}`).toBe(Math.max(GP.MIN_H, content));
         expect(r.scrolls).toBe(false);
       }
@@ -148,13 +145,14 @@ describe('GP 单一权威：布局常量只许存在于 CSS', () => {
 
   it('GS-1 shared 不再导出任何格子/行高/边框常量（第二份布局的入口）', () => {
     for (const k of ['GRID_COLS', 'GRID_COL_W', 'GRID_THUMB_H', 'GRID_TITLE_H', 'GAP', 'PAD',
-      'HEADER_H', 'BODY_BORDER', 'SCROLLBAR_W', 'THUMB_AR_W', 'THUMB_AR_H', 'LIST_ROW_H']) {
+      'HEADER_H', 'BODY_BORDER', 'SCROLLBAR_W', 'THUMB_AR_W', 'THUMB_AR_H', 'LIST_ROW_H',
+      'PREF_W', 'SIDEBAR_W']) {
       expect(GP[k], k + ' 又回到了 shared —— 布局会重新变成两份').toBeUndefined();
     }
   });
 
   it('GS-2 列数由 CSS 决定（auto-fill），不是主进程传下来的', () => {
-    expect(html).toContain("repeat(auto-fill, minmax(");
+    expect(html).toContain('repeat(auto-fill, minmax(');
     expect(html, '不许再按主进程的 --cols 排').not.toContain('repeat(var(--cols');
   });
 
@@ -163,60 +161,62 @@ describe('GP 单一权威：布局常量只许存在于 CSS', () => {
     expect(html).not.toMatch(/\.thumb\s*\{[^}]*height:\s*1[0-9][0-9]px/);
   });
 
-  it('GS-4 渲染层会把量到的几何报回主进程（gp:measure）', () => {
+  it('GS-4 渲染层会把量到的几何报回主进程（gp:measure），page 不测', () => {
     expect(html).toContain("'gp:measure'");
     expect(html).toContain('head_h:');
     expect(html).toContain('content_h:');
-    // 行高/行步进不在测量范围里：那属于"按整行截断"那套反推，已经删掉了
+    expect(html).toContain("current.mode === 'page'");
     expect(html).not.toContain('row_h:');
   });
 });
 
-describe('GP 开关决策：鼠标来回来去移动时到底该干什么', () => {
-  it('GP-10 面板没开 → 开', () => {
-    expect(GP.resolveAction({}, { group: 'agent:a', mode: 'list' })).toBe('show');
-    expect(GP.resolveAction({ visible: false }, { group: 'agent:a', mode: 'grid' })).toBe('show');
+describe('GP 开关决策：预览层与页面层各自独立，互不阻断', () => {
+  it('GP-10 预览层没开 → 竖列表 / 单页预览都可以开', () => {
+    expect(GP.resolvePreviewAction({}, { group: 'agent:a', mode: 'list' })).toBe('show');
+    expect(GP.resolvePreviewAction({ visible: false }, { mode: 'tab', tab: 2 })).toBe('show');
   });
 
-  it('GP-11 同组悬停：忽略（否则刚点开的宫格会被悬停打回列表）', () => {
-    expect(GP.resolveAction({ visible: true, group: 'agent:a', mode: 'grid' }, { group: 'agent:a', mode: 'list' })).toBe('ignore');
-    expect(GP.resolveAction({ visible: true, group: 'agent:a', mode: 'list' }, { group: 'agent:a', mode: 'list' })).toBe('ignore');
+  it('GP-11 同组竖列表重复请求忽略；换组直接开；单页预览切竖列表直接开', () => {
+    const list = { visible: true, group: 'agent:a', mode: 'list' };
+    expect(GP.resolvePreviewAction(list, { group: 'agent:a', mode: 'list' })).toBe('ignore');
+    expect(GP.resolvePreviewAction(list, { group: 'agent:b', mode: 'list' })).toBe('show');
+    expect(GP.resolvePreviewAction({ visible: true, mode: 'tab', tab: 2 }, { group: 'user:1', mode: 'list' })).toBe('show');
   });
 
-  it('GP-12 点同一组的宫格 = 收起；从列表点一下 = 升级成宫格', () => {
-    expect(GP.resolveAction({ visible: true, group: 'agent:a', mode: 'grid' }, { group: 'agent:a', mode: 'grid' })).toBe('hide');
-    expect(GP.resolveAction({ visible: true, group: 'agent:a', mode: 'list' }, { group: 'agent:a', mode: 'grid' })).toBe('show');
+  it('GP-12 单页悬浮预览：同页重复忽略，换页替换；tab 为空忽略', () => {
+    expect(GP.resolvePreviewAction({}, { mode: 'tab', tab: 2 })).toBe('show');
+    expect(GP.resolvePreviewAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 2 })).toBe('ignore');
+    expect(GP.resolvePreviewAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 3 })).toBe('show');
+    expect(GP.resolvePreviewAction({ visible: true, mode: 'list', group: 'agent:a' }, { mode: 'tab', tab: 3 })).toBe('show');
+    expect(GP.resolvePreviewAction({}, { mode: 'tab', tab: null })).toBe('ignore');
   });
 
-  it('GP-13 换一个组：直接开（带着请求的形态）', () => {
-    expect(GP.resolveAction({ visible: true, group: 'agent:a', mode: 'grid' }, { group: 'agent:b', mode: 'list' })).toBe('show');
+  it('GP-13 人的标签 / 缺组：悬停预览不理会（没有可展开的东西）', () => {
+    expect(GP.resolvePreviewAction({}, { group: 'human', mode: 'list' })).toBe('ignore');
+    expect(GP.resolvePreviewAction({}, { group: null, mode: 'list' })).toBe('ignore');
   });
 
-  it('GP-14 人的标签 / 缺组：不理会（没有可展开的东西）', () => {
-    expect(GP.resolveAction({}, { group: 'human', mode: 'list' })).toBe('ignore');
-    expect(GP.resolveAction({}, { group: null, mode: 'list' })).toBe('ignore');
+  it('GP-14 页面层：没开 → show；同组再点 → hide（开关）；换组 → show；人的 / 空组 → ignore', () => {
+    expect(GP.resolvePageAction(null, 'agent:a')).toBe('show');
+    expect(GP.resolvePageAction('agent:a', 'agent:a')).toBe('hide');
+    expect(GP.resolvePageAction('agent:a', 'agent:b')).toBe('show');
+    expect(GP.resolvePageAction('agent:a', 'human')).toBe('ignore');
+    expect(GP.resolvePageAction('agent:a', null)).toBe('ignore');
   });
 
-  it('GP-15 侧栏预览栏：同组再点 = 收起；换组 = 打开；悬停列表不覆盖预览栏', () => {
-    expect(GP.resolveAction({}, { group: 'user:1', mode: 'rail' })).toBe('show');
-    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:1', mode: 'rail' })).toBe('hide');
-    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:2', mode: 'rail' })).toBe('show');
-    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { group: 'user:1', mode: 'list' })).toBe('ignore');
+  it('GP-15 预览判据不看页面状态：标签组页面开着时悬停预览仍必须能开', () => {
+    // resolvePreviewAction 的入参就是"预览层自己的状态"；页面不在这个状态里。
+    // 页面开着时调用方只传 { visible:false }（预览层没开）→ 必须返回 show。
+    expect(GP.resolvePreviewAction({ visible: false }, { group: 'agent:a', mode: 'list' })).toBe('show');
+    expect(GP.resolvePreviewAction({ visible: false }, { mode: 'tab', tab: 2 })).toBe('show');
   });
 
-  it('GP-16 单页悬浮预览：同页重复忽略，换页替换；与组预览互不串', () => {
-    expect(GP.resolveAction({}, { mode: 'tab', tab: 2 })).toBe('show');
-    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 2 })).toBe('ignore');
-    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { mode: 'tab', tab: 3 })).toBe('show');
-    expect(GP.resolveAction({ visible: true, group: 'user:1', mode: 'rail' }, { mode: 'tab', tab: 2 })).toBe('show');
-    expect(GP.resolveAction({ visible: true, mode: 'tab', tab: 2 }, { group: 'user:1', mode: 'rail' })).toBe('show');
-    expect(GP.resolveAction({}, { mode: 'tab', tab: null })).toBe('ignore');
-  });
-
-  it('GP-17 条目字段兜底与 active 归一', () => {
+  it('GP-17 条目字段兜底（含 favicon）与 active 归一', () => {
     expect(GP.itemOfTab({ id: 9, url: 'https://example.com/', active: 1 })).toEqual({
-      id: 9, title: 'https://example.com/', url: 'https://example.com/', active: false,
+      id: 9, title: 'https://example.com/', url: 'https://example.com/', favicon: '', active: false,
     });
-    expect(GP.itemOfTab({ id: 1, title: 'T', active: true }).active).toBe(true);
+    expect(GP.itemOfTab({ id: 1, title: 'T', favicon: 'https://x/f.ico', active: true })).toMatchObject({
+      favicon: 'https://x/f.ico', active: true,
+    });
   });
 });

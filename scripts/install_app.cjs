@@ -26,10 +26,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
-const APP_NAME = 'AI Browser';
-const TARGET = path.join('/Applications', `${APP_NAME}.app`);
-const dry = process.argv.includes('--dry');
 const pkg = require(path.join(ROOT, 'package.json'));
+const APP_NAME = pkg.productName || 'BFace';
+const TARGET = path.join('/Applications', `${APP_NAME}.app`);
+// 改名前的历史安装路径：同 bundle id，不迁走会与 /Applications/BFace.app 撞车。
+const LEGACY_TARGETS = ['AI Browser.app', 'bi-browser.app', 'Bface.app']
+  .filter((name) => name !== `${APP_NAME}.app`)
+  .map((name) => path.join('/Applications', name));
+const dry = process.argv.includes('--dry');
 
 const ok = (m) => console.log(`\x1b[32m✓\x1b[0m ${m}`);
 const warn = (m) => console.log(`\x1b[33m!\x1b[0m ${m}`);
@@ -59,10 +63,11 @@ if (srcVer !== pkg.version) {
 // ---- 退出旧进程 -----------------------------------------------------------
 // 用 osascript 优雅退出（会 flush profile）；不走 kill -9，避免 SQLite 里的
 // 会话/cookie 写一半。
+const legacyInstalled = LEGACY_TARGETS.filter((p) => fs.existsSync(p));
 if (fs.existsSync(TARGET)) {
   const oldVer = plistVersion(TARGET);
   console.log(`当前已安装：${oldVer || '未知版本'} → 目标：${srcVer}`);
-  if (oldVer === srcVer && !process.argv.includes('--force')) {
+  if (oldVer === srcVer && legacyInstalled.length === 0 && !process.argv.includes('--force')) {
     ok(`已安装的就是 ${srcVer}，无需替换（--force 可强制）`);
     process.exit(0);
   }
@@ -73,6 +78,17 @@ if (fs.existsSync(TARGET)) {
   try {
     execFileSync('pkill', ['-f', `${TARGET}/Contents/MacOS`]);
   } catch { /* 已经退了 */ }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+} else if (legacyInstalled.length > 0) {
+  const oldVer = plistVersion(legacyInstalled[0]);
+  console.log(`检测到旧名称安装：${legacyInstalled[0]}（${oldVer || '未知版本'}）→ 目标：${srcVer}`);
+  if (dry) { warn('--dry：将退出旧 App、移走旧包、装新包'); process.exit(0); }
+  const oldName = path.basename(legacyInstalled[0], '.app');
+  spawnSync('osascript', ['-e', `tell application "${oldName}" to quit`], { encoding: 'utf8' });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+  for (const legacy of legacyInstalled) {
+    try { execFileSync('pkill', ['-f', `${legacy}/Contents/MacOS`]); } catch { /* 已经退了 */ }
+  }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
 }
 
@@ -91,6 +107,14 @@ if (fs.existsSync(TARGET)) {
 const r = spawnSync('ditto', [srcApp, TARGET], { encoding: 'utf8' });
 if (r.status !== 0) fail(`ditto 失败：${(r.stderr || '').trim()}`);
 ok(`已安装 ${srcVer} → ${TARGET}`);
+
+// 改名前的旧 .app 与目标是同一个 bundle id，移走避免 LaunchServices 分辨出两份。
+for (const legacy of legacyInstalled) {
+  if (!fs.existsSync(legacy)) continue;
+  const backup = path.join(os.tmpdir(), `${path.basename(legacy, '.app')}-${plistVersion(legacy) || 'old'}-${Date.now()}.app.bak`);
+  fs.renameSync(legacy, backup);
+  console.log(`旧名称包已移到 ${backup}（可回滚，未被删除；改回 .app 结尾即可）`);
+}
 
 // 让 LaunchServices 认准新装这份 —— dist 里那份构建产物已由 build_dmg 注销，
 // 这里显式登记 /Applications 的正式副本，避免同 id 解析到别处的旧图标。

@@ -1,7 +1,7 @@
 // tests/test_sidebar_ui.js — 侧栏标签页分段的交互回归（src/renderer/sidebar.html）
 //
 // 侧栏标签页与书签共用同一份 HTML：这里钉住侧栏自己那套新增交互 ——
-// 新建标签/新建标签组、关闭单页/整组、组收起展开（持久化）、点击组头开右侧预览栏、
+// 新建标签/新建标签组、关闭单页/整组、组收起展开（持久化）、点击组头打开标签组大页面、
 // 悬停任意标签请求单页预览、以及面板状态回推时的高亮/避让。
 import { describe, it, expect } from 'vitest';
 import { JSDOM } from 'jsdom';
@@ -93,7 +93,7 @@ describe('侧栏标签页：结构、动作与标签组入口', () => {
 
     h.sent.length = 0;
     click(h, h.doc.querySelector('.side-gbox[data-group="user:1"] .side-ghead .g-label'));
-    expect(h.sent).toEqual([['group:panel', { group: 'user:1', mode: 'rail' }]]);
+    expect(h.sent).toEqual([['group:page', { group: 'user:1' }]]);
   });
 
   it('SB-4 组收起/展开：切换 is-collapsed 并写入 localStorage，刷新后仍保持', async () => {
@@ -136,21 +136,28 @@ describe('侧栏标签页：悬浮预览与面板状态', () => {
     expect(h.sent.filter(([ch]) => ch === 'sidebar:tab-preview')).toEqual([]);
   });
 
-  it('SB-6 面板状态为 rail 时高亮对应组并抑制悬停预览；回到 list 后恢复', async () => {
+  it('SB-6 组页面开着时高亮对应组，单页悬停预览照常工作（不能被页面抑制）', async () => {
     const h = makeHarness();
     await flush(0);
-    h.handlers['sidebar:panel-state']({}, { open: 'user:1', mode: 'rail', tab: null });
+    h.handlers['sidebar:panel-state']({}, { open: null, mode: 'list', tab: null, page: 'user:1' });
     const box = h.doc.querySelector('.side-gbox[data-group="user:1"]');
-    expect(box.classList.contains('is-previewing')).toBe(true);
-    expect(h.doc.querySelector('.side-gbox[data-group="private:1"]').classList.contains('is-previewing')).toBe(false);
+    expect(box.classList.contains('is-page-open')).toBe(true);
+    expect(h.doc.querySelector('.side-gbox[data-group="private:1"]').classList.contains('is-page-open')).toBe(false);
 
+    // 页面开着时悬停侧栏标签，仍必须请求单页预览（用户报的 bug）
     h.sent.length = 0;
     h.doc.querySelector('.side-item[data-id="3"]')
       .dispatchEvent(new h.window.MouseEvent('mouseover', { bubbles: true }));
     await flush(170);
-    expect(h.sent.filter(([ch]) => ch === 'sidebar:tab-preview')).toEqual([]);
+    expect(h.sent.filter(([ch]) => ch === 'sidebar:tab-preview').length).toBe(1);
+    expect(h.sent.some(([ch, p]) => ch === 'sidebar:tab-preview' && p.tab === 3)).toBe(true);
 
-    h.handlers['sidebar:panel-state']({}, { open: null, mode: 'list', tab: null });
-    expect(box.classList.contains('is-previewing')).toBe(false);
+    // 再推一次 state 也不该把已显示的预览收掉
+    h.handlers['sidebar:panel-state']({}, { open: null, mode: 'list', tab: null, page: 'user:1' });
+    expect(h.sent.some(([ch, p]) => ch === 'sidebar:tab-preview' && p.tab === null)).toBe(false);
+
+    // 页面关掉后高亮清除
+    h.handlers['sidebar:panel-state']({}, { open: null, mode: 'list', tab: null, page: null });
+    expect(box.classList.contains('is-page-open')).toBe(false);
   });
 });

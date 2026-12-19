@@ -753,7 +753,7 @@ function syncTabFlag(el, tab) {
 function groupPillTitle(item) {
   return '标签组：' + item.label + (item.active ? '（当前）' : '') +
     '\n左边的数字是这一组有几页（悬停它变成 ×，点一下关闭整组）' +
-    '\n悬停列出这一组的页面 · 点击看缩略图（' +
+    '\n悬停快速列出页面 · 点击打开标签组页面（' +
     item.count + '/' + (item.limit || '∞') + '）' +
     '\n右侧的「＋」在这一组里新建一页';
 }
@@ -824,6 +824,7 @@ async function renderTabs() {
       // 结构变了（增/删 tab、分组变化、浮层状态变化）：重建 DOM，但必须保住
       // 横向滚动位置 —— 否则在右端关掉一个标签后视图会跳回最左。
       const prevScroll = tabsEl.scrollLeft;
+      hideTabPreview();
       tabsEl.innerHTML = '';
       for (let i = 0; i < view.items.length; i++) {
         const item = view.items[i];
@@ -901,8 +902,9 @@ async function renderTabs() {
 }
 
 // ---- 分组的交互（事件委托：标签是增量更新的，逐个挂监听重建后就会丢）----
-// 悬停 → 竖向浮层；点击 → 缩略图宫格。浮层本体是另一个视图（主进程管的），
-// 这里只负责"告诉主进程：哪一组、什么形态、贴在哪"。
+// 悬停 pill → 竖向浮层；点击 pill → 标签组大页面；悬停普通标签 → 单页预览。
+// 浮层本体是另一个视图（主进程管的），这里只负责"告诉主进程：哪一组/哪一页、
+// 什么形态、贴在哪"。
 
 // 悬停到出浮层之间的等待。不加这一段的话，鼠标从左边移到右边去点某个标签，
 // 途经每个 pill 都会弹出一次面板 —— 面板盖住工具栏，闪一下很烦。
@@ -915,6 +917,51 @@ let suppressHover = null;
 
 function cancelHover() {
   if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+}
+
+// ---- 普通标签的单页悬停预览（与侧栏共用主进程的同一份预览实现）----
+// 侧栏已经有这套逻辑了，标签栏直接调同一个入口：主进程的 preview 层负责渲染与
+// 定位，这里只报"哪一页、贴在哪（标签下沿/左沿）"。
+const TAB_PREVIEW_MS = 150;
+let tabPreviewTimer = null;
+let tabPreviewId = null;
+let tabPreviewWarmed = false;
+
+function cancelTabPreviewTimer() {
+  if (tabPreviewTimer) { clearTimeout(tabPreviewTimer); tabPreviewTimer = null; }
+}
+
+function hideTabPreview() {
+  cancelTabPreviewTimer();
+  if (tabPreviewId === null) return;
+  tabPreviewId = null;
+  send('tab:preview', { tab: null });
+}
+
+function scheduleTabPreview(tabEl) {
+  if (!tabEl || !tabEl.dataset.id) return;
+  const id = parseInt(tabEl.dataset.id, 10);
+  if (!Number.isInteger(id)) return;
+  if (tabPreviewId === id) return;        // 在同一个标签内部挪动：不重启计时
+  if (tabPreviewId !== null) hideTabPreview();  // 换到另一页：先收掉旧的
+  tabPreviewId = id;
+  if (!tabPreviewWarmed) {
+    tabPreviewWarmed = true;
+    send('group:prepare');                // 懒预热预览视图，第一次悬停不卡
+  }
+  tabPreviewTimer = setTimeout(function () {
+    tabPreviewTimer = null;
+    if (tabPreviewId !== id) return;
+    if (dragState) { hideTabPreview(); return; }
+    const node = tabsEl.querySelector('.tab[data-id="' + id + '"]');
+    if (!node) { hideTabPreview(); return; }
+    const r = node.getBoundingClientRect();
+    send('tab:preview', {
+      tab: id,
+      anchorLeft: Math.round(r.left),
+      anchorTop: Math.round(r.top + r.height),
+    });
+  }, TAB_PREVIEW_MS);
 }
 
 /** 面板贴在 pill 的左沿：同一坐标系（标签栏视图贴在 0,0），不需要换算。 */
@@ -930,6 +977,7 @@ tabsEl.addEventListener('click', function (e) {
     e.preventDefault();
     return;
   }
+  hideTabPreview();
   // pill 里的两个**动作**优先于"看"：左侧的 ×（关整组）与右侧的 ＋（组内开页）。
   // 不先拦下来，点它们会先命中下面的 pill 分支去开浮层，两个动作叠在一起。
   const closeBtn = e.target.closest ? e.target.closest('.g-badge') : null;
@@ -962,16 +1010,11 @@ tabsEl.addEventListener('click', function (e) {
     const g = pill.dataset.group;
     cancelHover();
     hoverGroup = null;
-    // 先量再重画：重画会替换节点，对已脱离文档的元素调 getBoundingClientRect
-    // 拿到的是 0 —— 浮层会贴到窗口最左边，看起来像"跳了一下"。
-    const anchor = pillLeft(pill);
-    layoutState = TabBarLayout.grid(layoutState, g);
-    // 刚被点击关掉：在鼠标离开这个 pill 之前，不要再让悬停把它弹回来。
-    // 不加这条，关掉之后手稍一抖（在 pill 内部跨到另一个 span 也会触发
-    // mouseover）→ 120ms 后自己又开回来，用起来就是"关不掉"。
-    suppressHover = layoutState.open ? null : g;
-    renderTabs();
-    send('group:panel', { group: g, mode: 'grid', anchorLeft: anchor });
+    // 点击是"打开/收起标签组大页面"（主进程按 resolveAction 判开关）。
+    // 在鼠标离开这个 pill 之前不再让悬停弹列表：不管是刚开页还是刚收页，
+    // 手稍一抖在 pill 内部跨 span 都会补发 mouseover，不压住就会自己弹回来。
+    suppressHover = g;
+    send('group:page', { group: g });
     return;
   }
   const flagEl = e.target.closest ? e.target.closest('.tab-flag.is-audio') : null;
@@ -993,31 +1036,41 @@ tabsEl.addEventListener('click', function (e) {
 
 tabsEl.addEventListener('mouseover', function (e) {
   // 鼠标按着在标签条上（准备滑动或长按排序）时不弹浮层
-  if (dragState) { cancelHover(); return; }
+  if (dragState) { cancelHover(); hideTabPreview(); return; }
   // 手是冲着 pill 上的「＋」/「×」去的：别顺手把浮层弹出来盖住标签条。
   if (e.target.closest && (e.target.closest('.g-add') || e.target.closest('.g-badge'))) { cancelHover(); return; }
   const pill = e.target.closest ? e.target.closest('.group-pill') : null;
-  if (!pill) return;
-  const g = pill.dataset.group;
-  if (hoverGroup === g) return;           // 在同一个 pill 里挪动：不要重启计时
-  hoverGroup = g;
-  cancelHover();
-  // 懒创建：悬停开始就先让主进程把标签组面板视图热起来，别等 HOVER_OPEN_MS 到了才现建。
-  send('group:prepare');
-  hoverTimer = setTimeout(function () {
-    hoverTimer = null;
-    if (dragState) return;
-    // 这一组已经开着（列表或宫格）：什么都不发。
-    // 尤其不能在这里补一发 mode:'grid' —— 主进程把"同组同形态"判成开关，
-    // 于是一次悬停就把人刚点开的宫格关掉（2026-12-01 的"点一下闪一下"）。
-    if (layoutState.open === g) return;
-    // 刚刚被点击关掉：这一轮悬停不许再弹（见 click 里 suppressHover 的说明）。
-    if (suppressHover === g) return;
-    const anchor = pillLeft(pill);
-    layoutState = TabBarLayout.hover(layoutState, g);
-    renderTabs();
-    send('group:panel', { group: g, mode: 'list', anchorLeft: anchor });
-  }, HOVER_OPEN_MS);
+  if (pill) {
+    hideTabPreview();
+    const g = pill.dataset.group;
+    if (hoverGroup === g) return;           // 在同一个 pill 里挪动：不要重启计时
+    hoverGroup = g;
+    cancelHover();
+    // 懒创建：悬停开始就先让主进程把标签组面板视图热起来，别等 HOVER_OPEN_MS 到了才现建。
+    send('group:prepare');
+    hoverTimer = setTimeout(function () {
+      hoverTimer = null;
+      if (dragState) return;
+      // 这一组已经开着列表：什么都不发（重复请求会被判成忽略）。
+      if (layoutState.open === g) return;
+      // 刚刚被点击关掉：这一轮悬停不许再弹（见 click 里 suppressHover 的说明）。
+      if (suppressHover === g) return;
+      const anchor = pillLeft(pill);
+      layoutState = TabBarLayout.hover(layoutState, g);
+      renderTabs();
+      send('group:panel', { group: g, mode: 'list', anchorLeft: anchor });
+    }, HOVER_OPEN_MS);
+    return;
+  }
+  const tabEl = e.target.closest ? e.target.closest('.tab') : null;
+  if (tabEl) {
+    cancelHover();
+    hoverGroup = null;
+    scheduleTabPreview(tabEl);
+    return;
+  }
+  // 标签条空白处：没有任何悬浮预览
+  hideTabPreview();
 });
 
 // 鼠标离开整块 group-box：取消还没到点的悬停计时，并**请求一次延时收起**。
@@ -1027,6 +1080,11 @@ tabsEl.addEventListener('mouseover', function (e) {
 // 延时（main 侧 LEAVE_GRACE_MS）期间面板的 mouseenter 能取消它，所以
 // "pill → 面板"这一路不会被误关；"pill A → pill B"也来得及被下一次 hover 顶掉。
 tabsEl.addEventListener('mouseout', function (e) {
+  const tabEl = e.target.closest ? e.target.closest('.tab') : null;
+  if (tabEl) {
+    const toTab = e.relatedTarget;
+    if (!(toTab && tabEl.contains && tabEl.contains(toTab))) hideTabPreview();
+  }
   const box = e.target.closest ? e.target.closest('.group-box') : null;
   if (!box) return;
   // 组容器还包含当前正在看的那一页。pill → 组内当前页不是离开标签组，
@@ -1062,13 +1120,17 @@ tabsEl.addEventListener('mouseover', function () {
 // 撤销了收起），再从空白处直接下到页面 —— 这条路一个事件都没有，浮层会一直挂着。
 tabsEl.addEventListener('mouseleave', function () {
   send('group:panel-hide');
+  hideTabPreview();
 });
 
 // 主进程回推面板的真实状态（Esc / 鼠标移出 / 组被回收都会改它）：
 // pill 的高亮必须跟着真实状态走，否则会出现"面板关了 pill 还亮着"。
 window.__panelState = function (s) {
-  const next = s && s.open ? { open: s.open, mode: s.mode === 'grid' ? 'grid' : 'list' } : TabBarLayout.empty();
-  if (next.open === layoutState.open && next.mode === layoutState.mode) return;
+  const next = {
+    open: s && s.open ? s.open : null,
+    page: s && s.page ? s.page : null,
+  };
+  if (next.open === layoutState.open && next.page === layoutState.page) return;
   layoutState = next;
   renderTabs();
 };

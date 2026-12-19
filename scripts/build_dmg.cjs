@@ -102,6 +102,21 @@ function run(cmd, args, opts = {}) {
   return r;
 }
 
+// 中文系统里 Dock / Finder 显示中文名「双面」；包名与可执行文件仍是 BFace.app / BFace。
+function installChineseLocalization(appPath) {
+  try {
+    const dir = path.join(appPath, 'Contents', 'Resources', 'zh_CN.lproj');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'InfoPlist.strings'),
+      'CFBundleDisplayName = "双面";\nCFBundleName = "双面";\n',
+    );
+    console.log('[build] zh_CN local display name: 双面');
+  } catch (e) {
+    console.warn('[build] 写入中文显示名失败：' + e.message);
+  }
+}
+
 function dirSize(p) {
   let total = 0;
   const stack = [p];
@@ -301,6 +316,7 @@ function build(packager, args) {
       console.log(`[build] app bundle: ${appPath}`);
       console.log(`[build] app size:   ${mb(size)}`);
       installIcon(appPath);
+      installChineseLocalization(appPath);
       unregisterBundle(appPath);
 
       if (args.skipDmg) {
@@ -308,7 +324,7 @@ function build(packager, args) {
         return;
       }
 
-      const dmg = path.join(OUT_DIR, `AI-Browser-${pkg.version}-${args.arch}.dmg`);
+      const dmg = path.join(OUT_DIR, `BFace-${pkg.version}-${args.arch}.dmg`);
       console.log(`[build] creating dmg: ${dmg}`);
       // hdiutil 是 macOS 自带的，不需要 electron-builder 那套从 GitHub 下载的
       // dmg-license 等二进制——在国内网络下那一步经常卡住。

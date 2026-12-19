@@ -16,10 +16,10 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const pkg = require('../package.json');
 
-const HELP = `ai-browser ${pkg.version}
+const HELP = `BFace（双面） ${pkg.version}
 
 Usage:
-  ai-browser [start]          Launch the visible BFace window
+  ai-browser [start]          Launch the visible BFace（双面） window
   ai-browser mcp              Run the MCP stdio server (17 browse_* tools)
   ai-browser skill [list|install|print]
                               Install the bundled agent skills into your client

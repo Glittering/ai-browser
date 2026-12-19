@@ -1,8 +1,8 @@
-# AI Browser
+# BFace（双面）
 
 > **一个常驻登录、对人可见、由本地 AI Agent 驱动的桌面浏览器。**
 
-AI Browser 让 Agent 操作真实网站，而不是只在无头环境里跑脚本。Agent 通过结构化语义树理解页面、通过浏览器输入执行操作；遇到二维码登录、2FA 或需要人工确认的步骤，你可以直接使用同一个浏览器窗口，完成后 Agent 继续使用同一份会话。
+BFace（双面）让 Agent 操作真实网站，而不是只在无头环境里跑脚本。Agent 通过结构化语义树理解页面、通过浏览器输入执行操作；遇到二维码登录、2FA 或需要人工确认的步骤，你可以直接使用同一个浏览器窗口，完成后 Agent 继续使用同一份会话。
 
 ## 它解决什么问题
 
@@ -13,7 +13,7 @@ AI Browser 让 Agent 操作真实网站，而不是只在无头环境里跑脚�
 
 **适合**：需要 Agent 操作已登录后台、管理系统、学校/办公门户或其它真实网站的本地开发者。
 
-**不适合**：无头 CI 自动化、大规模爬取、验证码破解，或取代确定性 Playwright 测试。AI Browser 是面向本地 Agent 的浏览器运行环境，不是通用测试框架。
+**不适合**：无头 CI 自动化、大规模爬取、验证码破解，或取代确定性 Playwright 测试。BFace（双面）是面向本地 Agent 的浏览器运行环境，不是通用测试框架。
 
 ## 30 秒接入 MCP
 
@@ -85,13 +85,13 @@ Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附
 
 ```json
 {
-  "text": "AI Browser wrote this - no screenshot, no OCR",
+  "text": "BFace（双面）wrote this - no screenshot, no OCR",
   "font": "20px Excalifont, Xiaolai, sans-serif",
   "at": { "x": 10, "y": 13.2, "width": 937.4, "height": 42.2 }
 }
 ```
 
-这个场景之所以值得看：**纯 Canvas 应用里没有任何 DOM 节点**，所以基于 DOM / accessibility tree 的方案在这里是全瞎的；而截图方案要烧视觉 token，还不知道坐标和字体。打开 `AI_BROWSER_CANVAS_HOOK=1` 后，AI Browser 直接在 2D 绘制调用层把 `fillText` 的字符串截获下来。
+这个场景之所以值得看：**纯 Canvas 应用里没有任何 DOM 节点**，所以基于 DOM / accessibility tree 的方案在这里是全瞎的；而截图方案要烧视觉 token，还不知道坐标和字体。打开 `AI_BROWSER_CANVAS_HOOK=1` 后，BFace（双面）直接在 2D 绘制调用层把 `fillText` 的字符串截获下来。
 
 > canvas 捕获默认关闭，用环境变量 `AI_BROWSER_CANVAS_HOOK=1` 启动才会装上——这是取舍，不是遗漏。
 > 更准的用法是按域开（`AI_BROWSER_CANVAS_HOOK=example.com,excalidraw.com`）或在需要的那一页
@@ -147,7 +147,7 @@ Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附
 
 ## 为什么不用截图
 
-| | 截图 + 视觉模型 | AI Browser |
+| | 截图 + 视觉模型 | BFace（双面）|
 |---|---|---|
 | 上下文成本 | 每一步一张图，视觉 token 是文本的几十倍 | 纯文本树 |
 | 页面一动 | 坐标全废 | 语义节点有稳定 ID |
@@ -158,7 +158,7 @@ Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附
 
 ## Docker / NAS：群晖单机运行
 
-当前采用**一台 NAS、一个 Docker Compose 项目、一个 AI Browser 容器、一个持久化数据卷**。这已经足够提供一个长期运行、可由人查看、可由局域网 Agent 通过 MCP 操作的真实桌面浏览器。当前阶段不扩增 Worker，不建设集群、调度器或控制平面。
+当前采用**一台 NAS、一个 Docker Compose 项目、一个 BFace（双面）容器、一个持久化数据卷**。这已经足够提供一个长期运行、可由人查看、可由局域网 Agent 通过 MCP 操作的真实桌面浏览器。当前阶段不扩增 Worker，不建设集群、调度器或控制平面。
 
 当前群晖实例：
 

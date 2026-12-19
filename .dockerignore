@@ -11,6 +11,10 @@ e2e
 .trae-html-share-packages
 .exec-trail
 node_modules
+# One-off probes and logo/source design assets are not runtime dependencies.
+tools/_oneoff/
+# Root release output (DMG / packaged app) is not part of the Linux runtime image.
+dist/*
 npm-debug.log*
 *.log
 .DS_Store

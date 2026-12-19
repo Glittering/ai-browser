@@ -2,10 +2,13 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>group panel</title>
+<title>group view</title>
 <link rel="stylesheet" href="../shared/ui_tokens.css">
 <style>
-  /* 标签组浮层（browser-art .gpop）：悬停 = 竖列表，点击组名 = 缩略图宫格。 */
+  /* 标签组视图（一个视图三种形态）：
+     list —— 悬停标签栏 pill：竖列页面；
+     tab  —— 悬停侧栏某一页：右侧一张单页预览卡；
+     page —— 点击标签组：铺满页面盒子的标签组大页面（卡片网格）。 */
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; overflow: hidden; }
   body {
@@ -18,7 +21,13 @@
     display: flex; flex-direction: column;
     -webkit-font-smoothing: antialiased;
   }
+  body[data-mode="page"] {
+    background: var(--page);
+    border: 0;
+    --g: var(--tint);
+  }
 
+  /* ---------- 头部 ---------- */
   #head {
     display: flex; align-items: center; gap: 8px; flex: none;
     height: 40px; padding: 0 12px;
@@ -40,11 +49,19 @@
   }
   #count { font-size: 11px; color: var(--ink-3); flex: none; }
   #hint { font-size: 11px; color: var(--ink-3); flex: none; }
+  #close {
+    display: none; flex: none; width: 26px; height: 26px; padding: 0;
+    align-items: center; justify-content: center;
+    border: 0; border-radius: 8px; background: transparent; color: var(--ink-3);
+    cursor: pointer; transition: background .15s ease, color .15s ease;
+  }
+  #close:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+  #close svg { width: 11px; height: 11px; display: block; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 
-  /* `scrollbar-gutter: stable`：滚动条那块宽度始终预留，避免列宽抖动 */
+  /* ---------- 滚动区 ---------- */
   #body {
     flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-    padding: 8px; scrollbar-gutter: stable;
+    padding: 8px;
   }
   #body::-webkit-scrollbar { width: 10px; }
   #body::-webkit-scrollbar-track { background: transparent; }
@@ -57,7 +74,23 @@
     border: 3px solid transparent; background-clip: padding-box;
   }
 
-  /* ---- 竖列表（browser-art .gp-list / .gp-row）---- */
+  /* ---------- 共用：缩略图 ---------- */
+  .thumb {
+    width: 100%; aspect-ratio: 16 / 10;
+    border-radius: 9px; overflow: hidden;
+    background: var(--solid); border: 1px solid var(--line); position: relative;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb .ph {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--ink-3); font-size: 11px;
+  }
+  .thumb .live {
+    position: absolute; top: 6px; left: 6px; font-size: 9px; color: var(--ink-2);
+    background: var(--solid-strong); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px;
+  }
+
+  /* ---------- list：悬停竖列表 ---------- */
   .row {
     display: flex; align-items: center; gap: 8px; height: 32px;
     padding: 0 6px; border-radius: 8px; cursor: pointer;
@@ -75,103 +108,120 @@
   }
   .row:hover .x { visibility: visible; }
   .row .x:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); color: var(--ink); }
-
   .row.new .t { color: color-mix(in srgb, var(--tint) 72%, var(--ink-3)); }
   .row.new:hover .t { color: var(--ink); }
-  .cell.new .thumb {
-    display: flex; align-items: center; justify-content: center;
-    border-style: dashed; border-color: var(--line); background: transparent;
-    color: var(--ink-3); font-size: 24px; font-weight: 300;
-  }
-  .cell.new:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); color: var(--ink); }
-  .cell.new .cap { color: var(--ink-3); }
 
-  /* ---- 缩略图宫格（browser-art .gp-grid / .gp-cell）---- */
-  #grid { display: grid; gap: 10px 8px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
-  .cell { cursor: pointer; min-width: 0; }
-  .thumb {
-    width: 100%; height: auto; aspect-ratio: 16 / 10;
-    border-radius: 8px; overflow: hidden;
-    background: var(--card); border: 1px solid var(--line); position: relative;
-    transition: border-color .15s ease, box-shadow .15s ease;
-  }
-  .cell:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); }
-  .cell.active .thumb { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
-  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .thumb .ph {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    color: var(--ink-3); font-size: 11px;
-  }
-  .thumb .live {
-    position: absolute; top: 6px; left: 6px; font-size: 9px; color: var(--ink-2);
-    background: var(--solid-strong); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px;
-  }
-  .cell-close {
-    position: absolute; z-index: 2; top: 6px; right: 6px;
-    width: 22px; height: 22px; display: flex; align-items: center; justify-content: center;
-    border: 1px solid var(--line); border-radius: 5px; background: var(--solid-strong);
-    color: var(--ink-2); font: inherit; font-size: 17px; line-height: 1; cursor: pointer; opacity: 0;
-    transition: opacity .12s ease, background .12s ease, color .12s ease;
-  }
-  .cell:hover .cell-close, .cell-close:focus-visible,
-  .rail-card:hover .cell-close { opacity: 1; }
-  .cell-close svg { display: block; width: 10px; height: 10px; flex: none; }
-  .cell-close path {
-    fill: none; stroke: currentColor; stroke-width: 1.6;
-    stroke-linecap: round; vector-effect: non-scaling-stroke;
-  }
-  .cell-close:hover { background: var(--danger); border-color: var(--danger); color: #fff; }
-  .cell-close:focus-visible { outline: 1px solid color-mix(in srgb, var(--ink) 40%, transparent); }
-  .cap {
-    height: 20px; line-height: 20px; padding: 0 2px; font-size: 12px; color: var(--ink-2);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    transition: color .15s ease;
-  }
-  .cell:hover .cap { color: var(--ink); }
-  .cell.active .cap { color: var(--ink); font-weight: 500; }
-  .empty { color: var(--ink-3); text-align: center; padding: 18px 0; }
-
-  /* ---- 竖向预览栏（侧栏点击标签组）/ 单页悬浮预览（悬停标签）---- */
-  #rail { display: flex; flex-direction: column; gap: 10px; }
-  .rail-card { min-width: 0; cursor: pointer; }
-  .rail-card .thumb {
-    width: 100%; aspect-ratio: 16 / 10; position: relative; overflow: hidden;
-    border-radius: 9px; background: var(--card); border: 1px solid var(--line);
-    transition: border-color .15s ease, box-shadow .15s ease;
-  }
-  .rail-card:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); }
-  .rail-card.active .thumb { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
-  .rail-card .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .rail-card .thumb .ph {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    color: var(--ink-3); font-size: 11px;
-  }
-  .rail-card .thumb .live {
-    position: absolute; top: 6px; left: 6px; font-size: 9px; color: var(--ink-2);
-    background: var(--solid-strong); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px;
-  }
-  .rail-card .meta { padding: 6px 2px 0; min-width: 0; }
-  .rail-card .cap {
-    height: auto; line-height: 18px; padding: 0; font-size: 12.5px; color: var(--ink-2);
+  /* ---------- tab：侧栏悬停单页预览 ---------- */
+  #preview { display: flex; }
+  .preview-card { min-width: 0; flex: 1; cursor: pointer; }
+  .preview-card .thumb { border-radius: 9px; transition: border-color .15s ease, box-shadow .15s ease; }
+  .preview-card:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); }
+  .preview-card.active .thumb { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+  .preview-card .meta { padding: 6px 2px 0; min-width: 0; }
+  .preview-card .cap {
+    line-height: 18px; font-size: 12.5px; color: var(--ink-2);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .rail-card:hover .cap, .rail-card.active .cap { color: var(--ink); }
-  .rail-card.active .cap { font-weight: 500; }
-  .rail-card .url {
+  .preview-card:hover .cap, .preview-card.active .cap { color: var(--ink); }
+  .preview-card.active .cap { font-weight: 500; }
+  .preview-card .url {
     margin-top: 1px; font-size: 11px; color: var(--ink-3);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .rail-card.new .thumb {
-    display: flex; align-items: center; justify-content: center;
-    border-style: dashed; background: transparent; color: var(--ink-3);
-    font-size: 24px; font-weight: 300;
-  }
-  .rail-card.new:hover .thumb { border-color: color-mix(in srgb, var(--ink) 26%, var(--line)); color: var(--ink); }
-  .rail-card.new .meta { text-align: center; }
-  .rail-card.new .cap { color: var(--ink-3); }
-  .rail-card.new:hover .cap { color: var(--ink); }
-  /* 单页悬浮预览：不需要标题栏，整块就是一张预览卡 */
   body[data-mode="tab"] #head { display: none; }
+
+  /* ---------- page：标签组大页面 ---------- */
+  body[data-mode="page"] #head {
+    height: 72px; padding: 0 28px; gap: 12px;
+    border-bottom: 0;
+  }
+  body[data-mode="page"] #dot { width: 24px; height: 24px; border-radius: 7px; }
+  body[data-mode="page"] #title {
+    flex: 0 1 auto; font-size: 22px; font-weight: 650; letter-spacing: -.01em;
+    height: 34px; line-height: 34px; cursor: text;
+  }
+  body[data-mode="page"] #title:hover { text-decoration: none; color: color-mix(in srgb, var(--ink) 82%, var(--ink-3)); }
+  body[data-mode="page"] #title-editor { flex: 0 1 360px; height: 34px; font-size: 20px; padding: 0 10px; border-radius: 9px; }
+  body[data-mode="page"] #count {
+    flex: none; font-size: 12px; color: var(--ink-3);
+    padding: 2px 8px; border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+  }
+  body[data-mode="page"] #hint { margin-left: auto; }
+  body[data-mode="page"] #close { display: inline-flex; }
+  body[data-mode="page"] #body {
+    padding: 8px 28px 40px; scrollbar-gutter: stable;
+  }
+  body[data-mode="page"] #body::-webkit-scrollbar { width: 11px; }
+  #grid {
+    display: grid; gap: 18px 16px;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    align-items: stretch;
+    max-width: 1180px; margin: 0 auto;
+  }
+  .card {
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    padding: 10px; border-radius: 14px;
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--card) 86%, var(--page));
+    cursor: pointer;
+    transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+  }
+  .card:hover {
+    border-color: color-mix(in srgb, var(--ink) 22%, var(--line));
+    box-shadow: 0 4px 16px rgba(20, 20, 26, .07);
+  }
+  .card.active {
+    border-color: color-mix(in srgb, var(--g) 52%, var(--line));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--g) 38%, transparent);
+  }
+  .card-head { display: flex; align-items: center; gap: 8px; height: 22px; flex: none; }
+  .fav {
+    position: relative; flex: 0 0 auto; width: 16px; height: 16px; border-radius: 4px;
+    background: linear-gradient(135deg, var(--f1, #888), var(--f2, #555));
+    box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .15);
+    display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  html[data-platform="win"] .fav { border-radius: 3px; }
+  .fav.has-img { background: transparent; box-shadow: none; }
+  .fav.has-img .fav-l { display: none; }
+  .fav img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .fav-l { font: 600 8px/1 var(--font-mono); color: #fff; letter-spacing: 0; user-select: none; }
+  .card-title {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12.5px; font-weight: 500; color: var(--ink);
+  }
+  .card-close {
+    flex: none; width: 22px; height: 22px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 6px; background: transparent; color: var(--ink-3);
+    cursor: pointer; opacity: 0;
+    transition: opacity .12s ease, background .12s ease, color .12s ease;
+  }
+  .card:hover .card-close, .card-close:focus-visible { opacity: 1; }
+  .card-close:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+  .card-close svg { display: block; width: 10px; height: 10px; flex: none; }
+  .card-close path {
+    fill: none; stroke: currentColor; stroke-width: 1.6;
+    stroke-linecap: round; vector-effect: non-scaling-stroke;
+  }
+  .card .thumb { flex: none; transition: border-color .15s ease; }
+  .card:hover .thumb { border-color: color-mix(in srgb, var(--ink) 16%, var(--line)); }
+  .card.new {
+    align-items: center; justify-content: center; gap: 8px;
+    min-height: 198px; border-style: dashed;
+    border-color: color-mix(in srgb, var(--ink) 15%, var(--line));
+    background: transparent; color: var(--ink-2);
+  }
+  .card.new:hover {
+    border-color: color-mix(in srgb, var(--ink) 32%, var(--line));
+    background: color-mix(in srgb, var(--ink) 2%, transparent);
+    color: var(--ink); box-shadow: none;
+  }
+  .card.new .new-plus { font-size: 26px; font-weight: 300; line-height: 1; }
+  .card.new .new-label { font-size: 12.5px; }
+  .empty { color: var(--ink-3); text-align: center; padding: 18px 0; }
+  body[data-mode="page"] .empty { padding: 80px 0; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -180,13 +230,15 @@
   <button id="title" type="button" title="点击修改组名" aria-label="点击修改标签组名称"></button>
   <span id="count"></span>
   <span id="hint"></span>
+  <button id="close" type="button" title="返回标签页（Esc）" aria-label="关闭标签组页面">
+    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 2.2 9.8 9.8 M9.8 2.2 2.2 9.8"/></svg>
+  </button>
 </div>
 <div id="body"></div>
 
 <script>
 // ipcRenderer 只在 Electron 视图里存在。直接用浏览器打开本文件时降级为只读展示，
-// 而不是整个脚本中断（库里的 error_page.html 就栽在这条上：require 一抛，
-// 三个按钮的事件全没绑上）。
+// 而不是整个脚本中断。
 let ipcRenderer = null;
 let ImeGuard = null;
 try { ({ ipcRenderer } = require('electron')); } catch (e) { /* 非 Electron 环境 */ }
@@ -198,40 +250,26 @@ const titleEl = document.getElementById('title');
 const countEl = document.getElementById('count');
 const dotEl = document.getElementById('dot');
 const hintEl = document.getElementById('hint');
+const closeEl = document.getElementById('close');
 
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+const CLOSE_SVG = '<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false">' +
+  '<path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg>';
+
 let current = { items: [], mode: 'list' };
 // 已经到手的缩略图（id → { url }，url 为 null 表示"抓过但抓不到"）。
-//
-// 为什么渲染层也要存一份：图是异步一张张补的，而 `__render` 会被 refresh 重推
-// （标题变化就会触发）。主进程在**生成 payload 的那一刻**读自己的缓存，如果那条
-// 渲染指令晚于后面几张图的 `__thumb` 落地，它就会用"还没有这几张"的旧 payload
-// 把 DOM 整块重画 —— 已经显示的图被换回"加载中"，而这几张不会再推第二次
-// （主进程认为推过了）。实测 10 页一组时 6 格永远停在"加载中"。
-// 渲染层自己记一份，重画时先查这里，这条竞态就不成立了。
+// 渲染层也要存一份：图是异步一张张补的，而 `__render` 会被 refresh 重推。
 const thumbStore = new Map();
 
 /**
  * 把**量到的**内容高度报回主进程：head（标题行，含 <body> 边框）+ content（整块
- * 内容的总高，含内边距）。主进程只拿它定面板高度 —— 就一个数，没有行高、没有
- * 行步进、没有"按整行截断"（那种反推公式一定会差一项，见 shared.fitHeight）。
- *
- * 为什么是"量"而不是"算"：行高取决于列宽、字体行高、系统 DPI、滚动条——只有
- * 浏览器知道。主进程按常量算过一版（列宽 230 / 缩略图 132 / 标题 20 / 边框 2 /
- * 滚动条 6），然后在 Windows / 高缩放下对不上，表现为"缩略图乱、显示不全"。
- * 现在这份数据是唯一的布局输入，CSS 仍是唯一的布局权威：这份数据只影响面板
- * **高度**，量错了也不会让格子变形。
+ * 内容的总高，含内边距）。只给悬停面板（list/tab）按内容定高用；page 是整页，
+ * 高度由页面盒子决定，不测量。
  */
 let measureSeq = 0;
-/**
- * 滚动区**自然内容高度**（不是被 flex:1 撑到面板高的 clientHeight）。
- * 面板高度由内容反推：如果拿 scrollHeight（至少等于 clientHeight），面板一旦从
- * 上一形态继承了较大的估算高度就再也缩不回去（单页预览会拖着一整块空白）。
- * 这里按所有子元素的真实底边量，滚过的距离加回去，得到与容器高度无关的内容高。
- */
 function naturalContentHeight(body) {
   const cs = getComputedStyle(body);
   const padTop = parseFloat(cs.paddingTop) || 0;
@@ -247,7 +285,8 @@ function naturalContentHeight(body) {
   return Math.ceil(Math.max(0, bottom - br.top + st) + padBottom);
 }
 function measure(seq) {
-  if (!ipcRenderer) return;                 // 当普通网页打开（测试/预览）时没有 IPC
+  if (!ipcRenderer) return;
+  if (current && current.mode === 'page') return;
   const head = document.getElementById('head');
   const body = document.getElementById('body');
   if (!head || !body) return;
@@ -268,25 +307,167 @@ function scheduleMeasure(seq) {
 /** "可滚动"由渲染层自己判断：溢出了才说，免得让人以为少了几页。 */
 function syncHint() {
   const m = current && current.mode;
-  const base = m === 'grid'
-    ? '点缩略图切换 · 点名称改名'
-    : m === 'rail'
-      ? '点击预览切换 · 点名称改名'
-      : m === 'tab'
-        ? ''
-        : '点页面切换 · 点名称改名';
-  const over = bodyEl.scrollHeight > bodyEl.clientHeight + 1;
+  const base = m === 'page'
+    ? '点卡片切换 · 点名称改名 · Esc 返回'
+    : m === 'tab'
+      ? ''
+      : '点页面切换 · 点名称改名';
+  const over = m !== 'page' && bodyEl.scrollHeight > bodyEl.clientHeight + 1;
   hintEl.textContent = base ? base + (over ? ' · 可滚动' : '') : '';
 }
 
-// 窗口尺寸变了 → 列数/行高可能变了 → 重新量一次（主进程据此重定高度）。
-// 宽度是主进程给的策略值，这里不参与决策，只被动适配。
 window.addEventListener('resize', function () {
   requestAnimationFrame(function () { measure(measureSeq); syncHint(); });
 });
 
+// ---- 小站点图标（没有真实 favicon 时用稳定的双色块 + 首字兜底）----
+const FAV_PALETTES = [
+  ['#FF9A62', '#FF5E3A'], ['#6AA6FF', '#1F6FEB'], ['#4CD08F', '#0F8A57'],
+  ['#A78BFA', '#6D4AE0'], ['#FF7AB0', '#D6336C'], ['#5B8CFF', '#1F4FD8'],
+];
+function favFor(it) {
+  const s = String((it && (it.url || it.title)) || (it && it.id) || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return FAV_PALETTES[h % FAV_PALETTES.length];
+}
+function favLetter(it) {
+  try {
+    const u = new URL(String((it && it.url) || ''));
+    const host = u.hostname.replace(/^www\./i, '');
+    if (host) return host.charAt(0).toUpperCase();
+  } catch (_) { /* 非 http 地址走标题首字 */ }
+  const s = String((it && it.title) || '').trim();
+  return (s.charAt(0) || '·').toUpperCase();
+}
+function createFavEl(it) {
+  const fav = favFor(it);
+  const el = document.createElement('span');
+  el.className = 'fav';
+  el.style.setProperty('--f1', fav[0]);
+  el.style.setProperty('--f2', fav[1]);
+  const letter = document.createElement('span');
+  letter.className = 'fav-l';
+  letter.textContent = favLetter(it);
+  el.appendChild(letter);
+  const src = String((it && it.favicon) || '');
+  if (src) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('load', () => el.classList.add('has-img'));
+    img.addEventListener('error', () => { img.remove(); el.classList.remove('has-img'); });
+    img.src = src;
+    el.appendChild(img);
+  }
+  return el;
+}
+
+// ---- 三种形态的渲染 ----
+function renderList(p, items) {
+  for (const it of items) {
+    const row = document.createElement('div');
+    row.className = 'row' + (it.active ? ' active' : '');
+    row.dataset.id = it.id;
+    row.dataset.act = 'switch';
+    row.title = it.title + (it.url ? '\n' + it.url : '');
+    row.innerHTML = '<span class="mark"></span><span class="t">' + esc(it.title) + '</span>' +
+      '<span class="x" data-close="' + it.id + '" title="关闭这一页">&times;</span>';
+    bodyEl.appendChild(row);
+  }
+  if (p.can_add && p.group) {
+    const row = document.createElement('div');
+    row.className = 'row new';
+    row.dataset.act = 'new';
+    row.title = '在这一组、这份身份里新建一页';
+    row.innerHTML = '<span class="mark"></span><span class="t">＋ 新建一页（同一身份）</span>';
+    bodyEl.appendChild(row);
+  }
+}
+
+function renderTabPreview(p, items) {
+  const it = items[0];
+  if (!it) return;
+  const wrap = document.createElement('div');
+  wrap.id = 'preview';
+  const card = document.createElement('div');
+  card.className = 'preview-card' + (it.active ? ' active' : '');
+  card.dataset.id = it.id;
+  card.dataset.act = 'switch';
+  card.title = it.title + (it.url ? '\n' + it.url : '');
+  const saved = thumbStore.get(String(it.id));
+  const url = it.thumb || (saved ? saved.url : null);
+  const done = it.thumb_done || !!saved;
+  const ph = url ? '' : (done ? '暂无预览' : '加载中…');
+  let host = '';
+  if (it.url) {
+    try { host = new URL(it.url).hostname.replace(/^www\./i, ''); } catch (_) { host = ''; }
+  }
+  card.innerHTML =
+    '<div class="thumb">' +
+    (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
+    (it.active ? '<span class="live">当前</span>' : '') +
+    '</div>' +
+    '<div class="meta"><div class="cap">' + esc(it.title) + '</div>' +
+    (host ? '<div class="url">' + esc(host) + '</div>' : '') +
+    '</div>';
+  wrap.appendChild(card);
+  bodyEl.appendChild(wrap);
+}
+
+function renderPage(p, items) {
+  const grid = document.createElement('div');
+  grid.id = 'grid';
+  for (const it of items) {
+    const card = document.createElement('div');
+    card.className = 'card' + (it.active ? ' active' : '');
+    card.dataset.id = it.id;
+    card.dataset.act = 'switch';
+    card.title = it.title + (it.url ? '\n' + it.url : '');
+
+    const head = document.createElement('div');
+    head.className = 'card-head';
+    head.appendChild(createFavEl(it));
+    const title = document.createElement('span');
+    title.className = 'card-title';
+    title.textContent = it.title;
+    head.appendChild(title);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'card-close';
+    close.dataset.close = it.id;
+    close.title = '关闭这一页';
+    close.setAttribute('aria-label', '关闭这一页');
+    close.innerHTML = CLOSE_SVG;
+    head.appendChild(close);
+    card.appendChild(head);
+
+    const box = document.createElement('div');
+    box.className = 'thumb';
+    const saved = thumbStore.get(String(it.id));
+    const url = it.thumb || (saved ? saved.url : null);
+    const done = it.thumb_done || !!saved;
+    const ph = url ? '' : (done ? '暂无预览' : '加载中…');
+    box.innerHTML =
+      (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
+      (it.active ? '<span class="live">当前</span>' : '');
+    card.appendChild(box);
+    grid.appendChild(card);
+  }
+  if (p.can_add && p.group) {
+    const card = document.createElement('div');
+    card.className = 'card new';
+    card.dataset.act = 'new';
+    card.title = '在这一组、这份身份里新建一页';
+    card.innerHTML = '<span class="new-plus">＋</span><span class="new-label">新建标签页</span>';
+    grid.appendChild(card);
+  }
+  bodyEl.appendChild(grid);
+}
+
 /**
- * 主进程推来的整份数据。每次打开/刷新都会推一次 —— 面板是无状态渲染，
+ * 主进程推来的整份数据。每次打开/刷新都会推一次 —— 视图是无状态渲染，
  * 不自己记"上次是哪个组"，避免和主进程的判断分叉。
  */
 window.__render = function (p) {
@@ -294,133 +475,50 @@ window.__render = function (p) {
   current = p;
   document.body.dataset.mode = p.mode || 'list';
   dotEl.style.background = p.color || '#8f8f96';
+  if (p.color) document.body.style.setProperty('--g', p.color);
   titleEl.textContent = p.label || '';
   titleEl.title = p.label ? '点击修改组名：' + p.label : '';
-  countEl.textContent = String((p.items || []).length) +
-    (p.limit ? '/' + p.limit : '');
-  // 提示文案由渲染层自己判断（溢出了才说"可滚动"）：主进程不知道也不需要知道
-  // 这一屏能放几个 —— 那是布局，布局归 CSS。
+  const count = (p.items || []).length;
+  countEl.textContent = p.mode === 'page'
+    ? count + ' 页' + (p.limit ? ' / ' + p.limit : '')
+    : String(count) + (p.limit ? '/' + p.limit : '');
   syncHint();
   bodyEl.innerHTML = '';
 
   const items = p.items || [];
-  // 只留还在这一组里的 id：组里的页关掉后，别把它们的图一直攥着。
   for (const key of Array.from(thumbStore.keys())) {
     if (!items.some((it) => String(it.id) === String(key))) thumbStore.delete(key);
   }
   if (!items.length) {
     bodyEl.innerHTML = '<div class="empty">这一组没有页面了</div>';
+    if (p.mode !== 'page') scheduleMeasure(p.seq);
     return;
   }
 
-  if (p.mode === 'grid') {
-    const grid = document.createElement('div');
-    grid.id = 'grid';
-    // 列数与格子尺寸由 CSS 决定（见 #grid / .thumb）—— 这里什么都不设。
-    for (const it of items) {
-      const cell = document.createElement('div');
-      cell.className = 'cell' + (it.active ? ' active' : '');
-      cell.dataset.id = it.id;
-      cell.dataset.act = 'switch';
-      cell.title = it.title + (it.url ? '\n' + it.url : '');
-      // 三态：有图 / 抓过但没抓到(暂无预览) / 还没抓(加载中)。
-      // 主进程重推 payload 时会带回已缓存的图，所以这一格不会在刷新时跳回占位符。
-      const saved = thumbStore.get(String(it.id));
-      const url = it.thumb || (saved ? saved.url : null);
-      const done = it.thumb_done || !!saved;
-      const ph = url ? '' : (done ? '暂无预览' : '加载中…');
-      cell.innerHTML =
-        '<div class="thumb">' +
-        (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
-        (it.active ? '<span class="live">当前</span>' : '') +
-        '<button class="cell-close" type="button" data-close="' + it.id + '" title="关闭这一页" aria-label="关闭这一页">' +
-          '<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg></button>' +
-        '</div>' +
-        '<div class="cap">' + esc(it.title) + '</div>';
-      grid.appendChild(cell);
-    }
-    if (p.can_add && p.group) {
-      const cell = document.createElement('div');
-      cell.className = 'cell new';
-      cell.dataset.act = 'new';
-      cell.title = '在这一组、这份身份里新建一页';
-      cell.innerHTML = '<div class="thumb">＋</div><div class="cap">新建一页（同一身份）</div>';
-      grid.appendChild(cell);
-    }
-    bodyEl.appendChild(grid);
-  } else if (p.mode === 'rail' || p.mode === 'tab') {
-    const rail = document.createElement('div');
-    rail.id = 'rail';
-    for (const it of items) {
-      const card = document.createElement('div');
-      card.className = 'rail-card' + (it.active ? ' active' : '');
-      card.dataset.id = it.id;
-      card.dataset.act = 'switch';
-      card.title = it.title + (it.url ? '\n' + it.url : '');
-      const saved = thumbStore.get(String(it.id));
-      const url = it.thumb || (saved ? saved.url : null);
-      const done = it.thumb_done || !!saved;
-      const ph = url ? '' : (done ? '暂无预览' : '加载中…');
-      let host = '';
-      if (p.mode === 'tab' && it.url) {
-        try { host = new URL(it.url).hostname.replace(/^www\./i, ''); } catch (_) { host = ''; }
-      }
-      card.innerHTML =
-        '<div class="thumb">' +
-        (url ? '<img alt="" src="' + url + '">' : '<div class="ph">' + ph + '</div>') +
-        (it.active ? '<span class="live">当前</span>' : '') +
-        (p.mode === 'rail' && p.group
-          ? '<button class="cell-close" type="button" data-close="' + it.id + '" title="关闭这一页" aria-label="关闭这一页">' +
-            '<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M2.6 2.6 L7.4 7.4 M7.4 2.6 L2.6 7.4"/></svg></button>'
-          : '') +
-        '</div>' +
-        '<div class="meta"><div class="cap">' + esc(it.title) + '</div>' +
-        (host ? '<div class="url">' + esc(host) + '</div>' : '') +
-        '</div>';
-      rail.appendChild(card);
-    }
-    if (p.can_add && p.group && p.mode === 'rail') {
-      const card = document.createElement('div');
-      card.className = 'rail-card new';
-      card.dataset.act = 'new';
-      card.title = '在这一组、这份身份里新建一页';
-      card.innerHTML = '<div class="thumb">＋</div><div class="meta"><div class="cap">新建一页</div></div>';
-      rail.appendChild(card);
-    }
-    bodyEl.appendChild(rail);
+  if (p.mode === 'tab') {
+    renderTabPreview(p, items);
+  } else if (p.mode === 'page') {
+    renderPage(p, items);
   } else {
-    for (const it of items) {
-      const row = document.createElement('div');
-      row.className = 'row' + (it.active ? ' active' : '');
-      row.dataset.id = it.id;
-      row.dataset.act = 'switch';
-      row.title = it.title + (it.url ? '\n' + it.url : '');
-      row.innerHTML = '<span class="mark"></span><span class="t">' + esc(it.title) + '</span>' +
-        '<span class="x" data-close="' + it.id + '" title="关闭这一页">&times;</span>';
-      bodyEl.appendChild(row);
-    }
-    if (p.can_add && p.group) {
-      const row = document.createElement('div');
-      row.className = 'row new';
-      row.dataset.act = 'new';
-      row.title = '在这一组、这份身份里新建一页';
-      row.innerHTML = '<span class="mark"></span><span class="t">＋ 新建一页（同一身份）</span>';
-      bodyEl.appendChild(row);
-    }
+    renderList(p, items);
   }
-  // 正在看的那一页滚进可视区：组里 8 页时，用户打开面板最想确认的就是"我在看哪个"
-  const act = bodyEl.querySelector('.active');
-  if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
-  // 画完了，把量到的几何报回主进程 —— 面板高度按它定（见 measure）。
-  scheduleMeasure(p.seq);
+
+  // 悬停列表把正在看的那一页滚进可视区；整页不抢滚动（打开时就在内容顶部）。
+  if (p.mode !== 'page') {
+    const act = bodyEl.querySelector('.row.active');
+    if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' });
+    scheduleMeasure(p.seq);
+  } else {
+    syncHint();
+  }
 };
 
 /** 缩略图是后到的（每张 10–1200ms 不等）。按 tab id 补进去，整份重画没必要。 */
 window.__thumb = function (id, dataUrl) {
   thumbStore.set(String(id), { url: dataUrl || null });
-  const cell = bodyEl.querySelector('.cell[data-id="' + id + '"], .rail-card[data-id="' + id + '"]');
-  if (!cell) return;
-  const box = cell.querySelector('.thumb');
+  const card = bodyEl.querySelector('.card[data-id="' + id + '"], .preview-card[data-id="' + id + '"]');
+  if (!card) return;
+  const box = card.querySelector('.thumb');
   if (!box) return;
   if (!dataUrl) {
     // 抓不到帧（视图从没画过 / 被冻结）：如实说"没有预览"，别停在"加载中"。
@@ -439,7 +537,7 @@ window.__thumb = function (id, dataUrl) {
   img.src = dataUrl;
 };
 
-// 组名在列表与缩略图两种模式共用同一标题入口：点击后原位编辑。
+// 组名在不同形态共用同一标题入口：点击后原位编辑。
 // Enter 保存，Esc 取消，失焦保存；空名称由主进程拒绝并通过标签栏提示。
 let renameIme = null;
 
@@ -478,7 +576,6 @@ function beginRename() {
   editor.addEventListener('compositionstart', function () { ime.start(); });
   editor.addEventListener('compositionend', function () { ime.end(); });
   editor.addEventListener('keydown', function (e) {
-    // 组合态里的 Enter/Esc 归输入法（确认/取消候选词），不保存也不取消编辑。
     if (ime.isComposing(e)) return;
     if (e.key === 'Enter') { e.preventDefault(); finishRename(editor, true); }
     else if (e.key === 'Escape') { e.preventDefault(); finishRename(editor, false); }
@@ -492,19 +589,19 @@ titleEl.addEventListener('click', beginRename);
 titleEl.addEventListener('keydown', function (e) {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); beginRename(); }
 });
+closeEl.addEventListener('click', function () { send('gp:page-close'); });
 
 bodyEl.addEventListener('click', function (e) {
-  // 「+」必须先判：它的 data-act 不是 switch，但里面没有 tab id，
-  // 落到下面的 switch 分支会 parseInt(undefined) → NaN 并被当成"切到 NaN 页"。
+  // 「+」必须先判：它的 data-act 不是 switch，但里面没有 tab id。
   const addEl = e.target.closest ? e.target.closest('[data-act="new"]') : null;
   if (addEl) {
     send('gp:new-tab', current.group);
     return;
   }
-  const closeEl = e.target.closest ? e.target.closest('[data-close]') : null;
-  if (closeEl) {
+  const closeBtn = e.target.closest ? e.target.closest('[data-close]') : null;
+  if (closeBtn) {
     e.stopPropagation();
-    send('gp:close-tab', parseInt(closeEl.dataset.close, 10));
+    send('gp:close-tab', parseInt(closeBtn.dataset.close, 10));
     return;
   }
   const hit = e.target.closest ? e.target.closest('[data-act="switch"]') : null;
@@ -512,14 +609,20 @@ bodyEl.addEventListener('click', function (e) {
   send('gp:activate', parseInt(hit.dataset.id, 10));
 });
 
-// 鼠标离开面板 = 收起。主进程侧还有一道 ~140ms 的宽限：从 pill 移到面板、
-// 或从面板移回 pill，中间那一瞬的 leave 不该把面板闪掉。
-document.addEventListener('mouseleave', function () { send('gp:leave'); });
-document.addEventListener('mouseenter', function () { send('gp:enter'); });
+// 鼠标离开悬停面板 = 收起。page 形态是常驻页面，不随鼠标进出收起。
+document.addEventListener('mouseleave', function () {
+  if (current && current.mode === 'page') return;
+  send('gp:leave');
+});
+document.addEventListener('mouseenter', function () {
+  if (current && current.mode === 'page') return;
+  send('gp:enter');
+});
 document.addEventListener('keydown', function (e) {
   if (e.key !== 'Escape') return;
   if (renameIme && renameIme.isComposing(e)) return;   // 取消候选词，不是关面板
-  send('gp:leave');
+  if (current && current.mode === 'page') send('gp:page-close');
+  else send('gp:leave');
 });
 </script>
 </body>

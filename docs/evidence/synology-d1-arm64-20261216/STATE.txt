@@ -1,0 +1,7 @@
+D1 Synology candidate validation state: BLOCKED / INCOMPLETE
+Archive transfer + NAS-side SHA256 checks: PASS
+DSM Docker image import: NOT VERIFIED
+Candidate NAS container runtime checks: NOT RUN
+Native AMD64 runtime check: DEFERRED BY USER / NOT TESTED
+No existing user NAS project/container/volume/image was modified.
+Resume from the preserved verified archive once DSM HTTP/HTTPS responds again.

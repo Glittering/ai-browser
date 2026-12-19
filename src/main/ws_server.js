@@ -1201,7 +1201,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
             if (action === 'open') {
               const opened = hooks.open({
                 group: params.group,
-                mode: params.mode === 'grid' ? 'grid' : 'list',
+                mode: params.mode === 'page' ? 'page' : 'list',
                 anchorLeft: Number(params.anchor_left) || 8,
               });
               send({ jsonrpc: '2.0', id, result: { ok: true, opened: !!opened, state: hooks.state() } });

@@ -5,13 +5,12 @@
 // （tests/test_tab_bar_layout.js）。靠人肉把鼠标移上去验证一个折叠交互，
 // 等于没验证 —— 它挂了也只会在某个没人注意的下午被发现。
 //
-// 2026-12-01 换过一次模型：组不再"就地横向摊开"，而是悬停出一个**竖向浮层**
-// （list）/ 点击出缩略图宫格（grid）。原因有两条，都是实测出来的：
-//   1. 摊开是横向的。一组 8 页就能把标签条挤满，别的组和人的页被推到滚动区外，
-//      等于"想看点别的先得把某个 agent 的 8 页滚过去"。
-//   2. 摊开只给标题。标题一样的两页（同一个商品的两个编辑页、同一系列的连载）
-//      在标签条上永远分不出来 —— 这正是用户说的"挨个盲目找"。
-// 所以标签条上永远只有 pill（+ 当前正在看的那一页），其余在浮层里看。
+// 组的展示模型：标签条上永远只有 pill（+ 当前正在看的那一页）。
+//   · 悬停 pill  → 竖向浮层列表（轻量速览，不需要点击）
+//   · 点击 pill  → 在内容区打开"标签组大页面"（与侧栏点击组头同一形态）
+// 页面层与悬停浮层可以同时存在：页面开着时悬停 pill 仍可看竖向列表 / 单页预览。
+// layoutState 记录两件事：hover 开着哪一组（open）、哪一组的大页面开着（page），
+// 两者互不覆盖，一颗 pill 高亮条件是 open === 它 || page === 它。
 //
 // 两种加载方式：<script src> 挂到 window.TabBarLayout（标签栏），
 // require() 拿到同一份对象（单测）。逻辑只有一处。
@@ -22,46 +21,39 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const HUMAN = 'human';
 
-  /** 初始状态：没有面板开着。 */
+  /** 初始状态：没有浮层、没有打开的组页面。 */
   function empty() {
-    return { open: null, mode: 'list' };
+    return { open: null, page: null };
   }
 
   function norm(s) {
     s = s || {};
     return {
       open: s.open || null,
-      mode: s.mode === 'grid' ? 'grid' : 'list',
+      page: s.page || null,
     };
   }
 
   function dump(s) {
-    return { open: s.open, mode: s.mode };
+    return { open: s.open, page: s.page };
   }
 
   /**
    * 鼠标悬停到某个组：开竖向列表。
-   * 已经开着同一个组就不动 —— 否则在 pill 上挪一下鼠标（会重复触发 hover）
-   * 就把刚点开的宫格打回列表，人还没看清图就没了。
+   * 同一个组已经开着竖列表就不动（在 pill 上挪一下鼠标会重复触发 hover）。
+   * 大页面开着不影响：页面层与悬停浮层互不顶替，鼠标一晃就该能看速览。
    */
   function hover(state, group) {
     const s = norm(state);
     if (!group || group === HUMAN) return dump(s);
     if (s.open === group) return dump(s);
-    return { open: group, mode: 'list' };
+    return { open: group, page: s.page };
   }
 
-  /** 点击 pill：开宫格；已经开着同一个组的宫格就收起（点击是开关）。 */
-  function grid(state, group) {
+  /** 收起当前悬停浮层（组页面由主进程状态单独控制）。 */
+  function close(state) {
     const s = norm(state);
-    if (!group || group === HUMAN) return dump(s);
-    if (s.open === group && s.mode === 'grid') return empty();
-    return { open: group, mode: 'grid' };
-  }
-
-  /** 收起。 */
-  function close() {
-    return empty();
+    return { open: null, page: s.page };
   }
 
   /**
@@ -106,8 +98,7 @@
         // 无痕组没有归属色（它不是某个 agent 的屋子），渲染层据此画空心徽标。
         // 判据来自 listTabs 的 `private: true`；agent 组带 group_kind: 'agent'。
         private: head.private === true,
-        open: s.open === g,
-        mode: s.open === g ? s.mode : 'list',
+        open: s.open === g || s.page === g,
         // 这一组里正有被看的页。**必须画得很明显**（2026-12-05 用户报的误操作）：
         // 标签条上只露出"当前那一页"，人看不出它属于哪组 —— 于是记成"我选中的是
         // 无痕组"，而标签栏显示的是组里那页的标题。以前「+」还会跟着这页走，
@@ -127,7 +118,7 @@
   /**
    * 结构签名：只有**结构**变了才重建 DOM（每 1.5s 重画会把滚动位置冲掉）。
    *
-   * 浮层开合（open/mode）**故意不算结构**（2026-12-01 的 bug）：
+   * 浮层/页面开合（open/page）**故意不算结构**（2026-12-01 的 bug）：
    * 算进去的话，点击 pill 打开宫格 = 结构变化 = 重建 DOM = 鼠标底下那个 pill
    * 节点被换成新的 → 浏览器给被移除的节点补发一次 mouseout → 我们据此请求
    * 收起 → 宫格刚画出来就没了（用户看到的是"点一下闪一下"）。
@@ -146,7 +137,6 @@
     HUMAN: HUMAN,
     empty: empty,
     hover: hover,
-    grid: grid,
     close: close,
     build: build,
     signature: signature,

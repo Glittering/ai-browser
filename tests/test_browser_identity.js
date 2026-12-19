@@ -59,8 +59,8 @@ describe('browser_identity — UA 与 client hints 同源', () => {
     expect(built.brands_mode).toBe('chromium');
     // UA 里"只写 Chrome/"等于对外宣称自己是 Chrome 官方版；Edge 带 Edg/、Vivaldi 带
     // Vivaldi/，我们也得带自己的。少了这一段，Google 会按 Chrome 的自证标准来判。
-    expect(built.userAgent).toMatch(/ai-browser\/\d+\.\d+\.\d+ Chrome\/130\.0\.0\.0 Safari\/537\.36$/);
-    expect(built.product).toMatch(/^ai-browser\/\d+\.\d+\.\d+$/);
+    expect(built.userAgent).toMatch(/BFace\/\d+\.\d+\.\d+ Chrome\/130\.0\.0\.0 Safari\/537\.36$/);
+    expect(built.product).toMatch(/^BFace\/\d+\.\d+\.\d+$/);
     // GREASE 那项仍然只有一个，且停在内核自己报的值上（Chromium 130 = "99"）。
     expect(names.filter((n) => /^Not\?A_Brand$/.test(n))).toHaveLength(1);
     expect(built.metadata.brands.find((b) => b.brand === 'Not?A_Brand').version).toBe('99');
@@ -73,7 +73,7 @@ describe('browser_identity — UA 与 client hints 同源', () => {
     expect(claimed.metadata.brands.map((b) => b.brand)).toContain('Google Chrome');
     expect(claimed.metadata.fullVersionList.map((b) => b.brand)).toContain('Google Chrome');
     // 产品 token 与品牌声明是两条独立的轴：冒名的时候 token 也照样在。
-    expect(claimed.userAgent).toContain('ai-browser/');
+    expect(claimed.userAgent).toContain('BFace/');
   });
 
   it('ID-4: architecture 用 CPU 家族名，不是 process.arch', () => {

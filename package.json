@@ -2,7 +2,7 @@
   "name": "@glittering0717/ai-browser",
   "productName": "BFace",
   "version": "3.3.0",
-  "description": "BFace — a real, visible browser shared by humans and AI agents. Semantic MCP control; you sign in once.",
+  "description": "BFace（双面） — a real, visible browser shared by humans and AI agents. Semantic MCP control; you sign in once.",
   "main": "src/main/index.js",
   "bin": {
     "ai-browser": "bin/ai-browser.cjs"

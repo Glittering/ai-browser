@@ -351,14 +351,14 @@ const releaseAssets = [];
   let installerOk = false;
   let installerWhy = '';
   const deliverables = (target) => {
-    if (target.startsWith('darwin-')) return [`AI-Browser-${to}-${target.split('-')[1]}.dmg`];
+    if (target.startsWith('darwin-')) return [`BFace-${to}-${target.split('-')[1]}.dmg`];
     if (target === 'win32-x64') {
       return [
-        `AI-Browser-${to}-win32-x64-portable.zip`,
-        ...(installerOk ? [path.join('installer', `AI-Browser-${to}-win32-x64-Setup.exe`)] : []),
+        `BFace-${to}-win32-x64-portable.zip`,
+        ...(installerOk ? [path.join('installer', `BFace-${to}-win32-x64-Setup.exe`)] : []),
       ];
     }
-    return [`AI-Browser-${to}-linux-x64.tar.gz`];
+    return [`BFace-${to}-linux-x64.tar.gz`];
   };
 
   for (const target of PLATFORM_TARGETS) {
@@ -671,7 +671,7 @@ if (args.includes('--no-install')) {
     warn('补救：node scripts/install_app.cjs  或手工拖 dist 里的 dmg');
   }
 } else if (process.platform === 'win32') {
-  const setup = path.join(ROOT, 'dist', 'installer', `AI-Browser-${to}-win32-x64-Setup.exe`);
+  const setup = path.join(ROOT, 'dist', 'installer', `BFace-${to}-win32-x64-Setup.exe`);
   if (!fs.existsSync(setup)) {
     warn(`安装器不存在，跳过安装：${path.relative(ROOT, setup)}`);
   } else {
@@ -743,7 +743,7 @@ if (args.includes('--no-install')) {
   const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'BFace', 'BFace.exe');
   if (!fs.existsSync(exe)) {
     fail(`找不到已安装的 App：${exe}`);
-    warn(`补救：手工运行 dist/installer/AI-Browser-${to}-win32-x64-Setup.exe 后再验收`);
+    warn(`补救：手工运行 dist/installer/BFace-${to}-win32-x64-Setup.exe 后再验收`);
   } else {
     const smokePort = '9242';
     const smokeEnv = {

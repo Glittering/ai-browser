@@ -188,18 +188,18 @@ if (!missing.length && !drifted.length) {
 // 每个平台"用户真正会下载的那个文件"不同，逐个核对。名字里带版本号，
 // 所以"存在"本身就证明了版本正确（旧版文件名不会叫新版本号）。
 const artifacts = platform === 'darwin'
-  ? [{ label: 'dmg', rel: `AI-Browser-${pkg.version}-${arch}.dmg` }]
+  ? [{ label: 'dmg', rel: `BFace-${pkg.version}-${arch}.dmg` }]
   : platform === 'win32'
     ? [
-      { label: '便携 zip', rel: `AI-Browser-${pkg.version}-win32-x64-portable.zip` },
+      { label: '便携 zip', rel: `BFace-${pkg.version}-win32-x64-portable.zip` },
       // NSIS 安装器要 makensis；本机那份是 x86_64，无 Rosetta 时跑不起来。
       // 发版流程只在真的产出了安装器时才要求它 —— 用 --with-installer 明说，
       // 而不是靠"文件在就查、不在就跳过"（那种闸门在缺文件时永远绿）。
       ...(process.argv.includes('--with-installer')
-        ? [{ label: '安装器', rel: path.join('installer', `AI-Browser-${pkg.version}-win32-x64-Setup.exe`) }]
+        ? [{ label: '安装器', rel: path.join('installer', `BFace-${pkg.version}-win32-x64-Setup.exe`) }]
         : []),
     ]
-    : [{ label: 'tar.gz', rel: `AI-Browser-${pkg.version}-linux-x64.tar.gz` }];
+    : [{ label: 'tar.gz', rel: `BFace-${pkg.version}-linux-x64.tar.gz` }];
 
 for (const a of artifacts) {
   const full = path.join(distDir, a.rel);

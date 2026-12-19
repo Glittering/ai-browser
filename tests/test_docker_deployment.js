@@ -90,8 +90,8 @@ describe('Docker desktop deployment contract', () => {
     expect(read('docker/render-viewer-config.cjs')).toContain('adminToken');
     expect(read('docker/render-viewer-config.cjs')).toContain('AI_BROWSER_VIEWER_ADMIN_TOKEN_FILE');
     expect(index).not.toContain("localStorage.getItem('aiBrowserCertificateTrusted')");
-    expect(read('Dockerfile')).toContain('COPY docker/render-viewer-config.cjs /app/docker/render-viewer-config.cjs');
-    expect(read('Dockerfile')).toContain('COPY docker/provision-viewer-admin-auth.sh /app/docker/provision-viewer-admin-auth.sh');
+    expect(read('Dockerfile')).toContain('COPY --chown=node:node docker/render-viewer-config.cjs /app/docker/render-viewer-config.cjs');
+    expect(read('Dockerfile')).toContain('COPY --chown=node:node docker/provision-viewer-admin-auth.sh /app/docker/provision-viewer-admin-auth.sh');
     const startup = read('docker/run-desktop.sh');
     expect(startup).toContain('node /app/docker/render-viewer-config.cjs');
     expect(startup.indexOf('sh /app/docker/provision-mcp-auth.sh')).toBeLessThan(
@@ -170,8 +170,8 @@ describe('Docker desktop deployment contract', () => {
     expect(session).toContain('-SecurityTypes None');
     const dockerfile = read('Dockerfile');
     expect(dockerfile).toContain('COPY docker/kasmvnc.yaml /etc/kasmvnc/kasmvnc.yaml');
-    expect(dockerfile).toContain('COPY docker/patch-kasmvnc-viewer.cjs /app/docker/patch-kasmvnc-viewer.cjs');
-    expect(dockerfile).toContain('COPY docker/provision-viewer-auth.sh /app/docker/provision-viewer-auth.sh');
+    expect(dockerfile).toContain('COPY --chown=node:node docker/patch-kasmvnc-viewer.cjs /app/docker/patch-kasmvnc-viewer.cjs');
+    expect(dockerfile).toContain('COPY --chown=node:node docker/provision-viewer-auth.sh /app/docker/provision-viewer-auth.sh');
     expect(session).toContain('openbox --sm-disable');
     expect(session).toContain('node scripts/start.cjs');
     expect(session).toContain('xdotool search --onlyvisible --class');

@@ -42,7 +42,7 @@ describe('shared/config defaults', () => {
     expect(ua, 'UA 里不许出现 Electron token').not.toMatch(/electron/i);
     // 产品 token 是"我不是 Chrome 官方版"的唯一自述。2026-11-05 实测：去掉它之后
     // Google 会把我们当 Chrome 来验浏览器层自证，登录页直接 rrk=46 拒绝。
-    expect(ua, 'UA 必须带自家产品 token').toMatch(/ai-browser\/\d+\.\d+\.\d+/);
+    expect(ua, 'UA 必须带自家产品 token').toMatch(/BFace\/\d+\.\d+\.\d+/);
     // 身份不只是一条 UA 串：UA-CH 元数据必须与它同源，否则 header 与页面 JS 又各说一套。
     expect(config.identity.userAgent, 'config.userAgent 与 identity 必须是同一份').toBe(ua);
     expect(config.identity.metadata.platform).toBe(config.identity.platform);

@@ -1,4 +1,12 @@
-// shared/group_panel.cjs — 预览浮层（竖列表 / 缩略图宫格 / 侧栏竖向预览 / 单页悬浮预览）的纯判据。
+// shared/group_panel.cjs — 标签组视图（悬停竖列表 / 单页悬浮预览 / 标签组大页面）的纯判据。
+//
+// 三种形态，两个层（main/group_panel.js）：
+//   list —— 悬停标签栏 pill：竖着列出这一组的页面（轻量速览）
+//   tab  —— 悬停标签栏/侧栏某一页：一张单页预览卡
+//   page —— 点击标签组：在内容区打开一整页的标签组页面（卡片宫格）
+//
+// page 是常驻内容区的页面层；list/tab 是临时悬停浮层，浮在 page 之上。
+// 两者可以同时存在：页面开着时，悬停预览照常工作，不能被页面挡掉或顶掉。
 //
 // 为什么这段要单独成文件、而且不碰 electron：
 // 它决定"浮层贴在哪、多宽多高、被窗口边缘裁到时怎么夹、什么时候该开什么时候该关"。
@@ -8,7 +16,7 @@
 //
 // 坐标口径：面板视图的 bounds 与标签栏 / 侧栏视图同坐标系（相对窗口内容区左上角）。
 // anchorLeft 是触发元素左沿（标签栏 pill 的 left，或侧栏卡片右沿 + gap），
-// anchorTop 是面板顶边（标签栏浮层固定 TOP；侧栏预览跟侧栏顶对齐 / 跟悬停行对齐）。
+// anchorTop 是面板顶边（标签栏浮层固定 TOP；侧栏预览跟悬停行对齐）。
 'use strict';
 
 const HUMAN = 'human';
@@ -19,37 +27,30 @@ const HUMAN = 'human';
 const TOP = 40;
 
 const EDGE = 8;            // 与窗口左右边缘的最小留白
-const PREF_W = 484;        // 宫格的**首选**宽度（两列 226 + 间距/内边距/边框/滚动条槽）
-const LIST_W = 320;        // 竖列表的首选宽度
-const SIDEBAR_W = 300;     // 侧栏右侧竖向预览栏 / 单页悬浮预览的首选宽度
+const LIST_W = 320;        // 悬停竖列表的首选宽度
+const PREVIEW_W = 300;     // 侧栏悬停单页预览的首选宽度
 const MIN_W = 160;
 const MIN_H = 120;
 // 抓缩略图时的像素宽度：只决定"图多清晰"，不参与任何布局。
 const THUMB_CAPTURE_W = 460;
 
 // ── 为什么这里**没有**格子尺寸常量 ──────────────────────────────────────
-// 2026-12-05 之前，这份文件里藏着整套"第二份布局"：
-//   列宽 230 / 缩略图高 132 / 标题 20 / 内边距 8 / 间距 8 / 边框 2 / 滚动条 6 …
-// 主进程按它算面板多高，渲染层再按 CSS 画一遍，然后靠"扣 2px 边框""预留 6px
-// 滚动条""按整行截断"这些补丁让两边勉强对上。任何一处没对上 —— 高 DPI、
-// Windows 的滚动条、字体行高、或者只是改了某个 CSS 值 —— 就是"缩略图乱了 /
-// 显示不全"，而且只在某些机器上出现（2026-12-05 用户 Windows 反馈）。
-//
-// 第一性原理：**布局只有一个权威，就是浏览器**。CSS 会给出一张图，主进程不需要
-// 猜它长什么样，只需要问它。所以：
-//   · 主进程只管策略：贴在哪、多宽、最高多少；
+// 布局只有一个权威，就是浏览器。CSS 会给出一张图，主进程不需要猜它长什么样，
+// 只需要问它：
+//   · 主进程只管策略：贴在哪、多宽、最高多少（page 模式连这些都交给页面盒子）；
 //   · 列数 / 格子尺寸 / 行高 / 内容高度，全部由 CSS 决定（渲染层）；
-//   · 渲染完，渲染层把量到的 head/row/content 报回来，主进程据此定最终高度。
+//   · 悬停面板渲染完，渲染层把量到的 head/content 报回来，主进程据此定最终高度。
 // 这里剩下的常量**只影响第一帧的估算高度**：估错了也只错一帧，下一帧就被测量值
-// 纠正 —— 错误的常量不再能变成布局 bug。这是"让错的值无害"，而不是"要求值必须对"。
+// 纠正 —— 错误的常量不再能变成布局 bug。
 
-/** 一页标签 → 浮层条目（字段缺失时的兜底统一在这里，别在调用方各写一份）。 */
+/** 一页标签 → 视图条目（字段缺失时的兜底统一在这里，别在调用方各写一份）。 */
 function itemOfTab(t) {
   const src = t || {};
   return {
     id: src.id,
     title: String(src.title || src.url || 'New Tab'),
     url: String(src.url || ''),
+    favicon: String(src.favicon || ''),
     active: src.active === true,
   };
 }
@@ -83,17 +84,23 @@ function groupMeta(tabs, groupId) {
 }
 
 /**
- * 面板该占的矩形 —— **只**回答"贴在哪、多宽、多高（估算）"。
+ * 形态归一。只认三种形态：page / tab / list；其余一律按 list。
+ */
+function normalizeMode(mode) {
+  return mode === 'page' || mode === 'tab' ? mode : 'list';
+}
+
+/**
+ * 悬停面板该占的矩形 —— **只**回答"贴在哪、多宽、多高（估算）"。
+ *
+ * 只用于 list / tab 两种悬浮形态；page 模式的矩形是页面盒子本身（由主进程的
+ * 卡片布局直接给出），不经过这里，也不需要任何高度估算。
  *
  * `width` 是策略（设计选择，按窗口夹取），渲染层用 `auto-fill` 自己决定列数，
  * 所以宽度差几像素不会压扁任何格子。
  * `height` 只是**估算**：最终高度等渲染层把量到的内容高度报回来再定（fitHeight）。
  * 因此 est 传错也只会让第一帧高一点/矮一点，不会造成裁剪或错乱。
  */
-function normalizeMode(mode) {
-  return mode === 'grid' || mode === 'rail' || mode === 'tab' ? mode : 'list';
-}
-
 function panelSize(opts) {
   const o = opts || {};
   const windowWidth = Math.max(200, Number(o.windowWidth) || 1200);
@@ -106,7 +113,7 @@ function panelSize(opts) {
     : TOP;
 
   const usableW = Math.max(MIN_W, windowWidth - EDGE * 2);
-  const want = mode === 'list' ? LIST_W : (mode === 'rail' || mode === 'tab') ? SIDEBAR_W : PREF_W;
+  const want = mode === 'tab' ? PREVIEW_W : LIST_W;
   const width = Math.min(want, usableW);
 
   const maxH = Math.max(MIN_H, windowHeight - top - EDGE);
@@ -119,14 +126,6 @@ function panelSize(opts) {
 
 /**
  * 由**量到的**内容高度决定面板高度：内容放得下就用内容高，放不下就用可用高度。
- *
- * 就这一行，为什么够了：
- *   · 不再"按整行截断" —— 那需要知道行步进、内边距、间距，再用它们反推高度，
- *     而反推公式一定会差一项（2026-12-05 实测：算 569、内容要 577，底部内边距
- *     漏了 8px，最后一行标题被切掉一条）。补上这一项就还得再管滚动条、再管
- *     DPR —— 那就是"屎上雕花"。
- *   · 露出一部分末行是**滚动容器本来的样子**（Chrome 自己的列表也这样），
- *     配合可见的滚动条与"可滚动"提示，用户不会以为少了页。
  *
  * @param {{content_h:number, max_h:number, min_h?:number}} o
  * @returns {{height:number, scrolls:boolean}}
@@ -142,48 +141,59 @@ function fitHeight(o) {
 }
 
 /**
- * 收到一次"打开请求"（hover 或 click）时该干什么。
+ * 悬停预览层（list / tab）收到一次打开请求时该干什么。
  *
- * current: 面板当前状态 { visible, group, mode }（没有面板时传空对象）
- * req:     请求 { group, mode }
- * 返回 'show' | 'ignore' | 'hide'
+ * current: 当前预览状态 { visible, group, mode, tab }（不含页面层）
+ * req:     请求 { group, mode, tab }
+ * 返回 'show' | 'ignore'
  *
- * 三条规则：
- *   1. 悬停到一个**已经开着**的同组面板：什么都不做。否则用户把鼠标在 pill 上
- *      挪一下（触发 hover）就会把刚点开的宫格打回竖列表。
- *   2. 点同一组的同一个形态：收起（点击是开关）。
- *   3. 其余（换组、列表升级成宫格、面板没开）：开。
+ * 规则：悬停预览和页面层互不感知 —— 标签组页面开着时，悬停预览照常开；
+ * 悬停只在自己的层里去重：同组竖列表重复请求忽略；同页预览重复忽略、换页替换。
  */
-function resolveAction(current, req) {
+function resolvePreviewAction(current, req) {
   const cur = current || {};
   const r = req || {};
-  const mode = normalizeMode(r.mode);
-  // 单页悬浮预览：同一页重复悬停不算新动作；换到另一页则替换内容。
+  const mode = normalizeMode(r.mode) === 'tab' ? 'tab' : 'list';
+  const visible = cur.visible === true;
+  const curMode = visible ? normalizeMode(cur.mode) : 'list';
+
   if (mode === 'tab') {
     const tab = r.tab === undefined || r.tab === null ? null : String(r.tab);
     if (!tab) return 'ignore';
-    if (!cur.visible) return 'show';
-    if (normalizeMode(cur.mode) === 'tab' && String(cur.tab) === tab) return 'ignore';
+    if (!visible) return 'show';
+    if (curMode === 'tab' && String(cur.tab) === tab) return 'ignore';
     return 'show';
   }
+
   const group = r.group || null;
   if (!group || group === HUMAN) return 'ignore';
-  if (!cur.visible) return 'show';
+  if (!visible) return 'show';
   if (cur.group !== group) return 'show';
-  const curMode = normalizeMode(cur.mode);
-  // 同一组：请求的形态和开着的形态一样 → 宫格/预览栏点击是收起，竖列表悬停是没动
-  if (curMode === mode) return mode === 'grid' || mode === 'rail' ? 'hide' : 'ignore';
-  // 形态不同：悬停（list）绝不能把宫格/预览栏打掉，只有点击（grid/rail）才是切换
-  return mode === 'list' ? 'ignore' : 'show';
+  if (curMode === 'list') return 'ignore';
+  return 'show';
+}
+
+/**
+ * 标签组大页面层（page）收到一次点击时该干什么。
+ *
+ * @param {string|null} currentPage 当前打开的组 id（没开为 null）
+ * @param {string|null} group       请求打开的组 id
+ * @returns {'show'|'hide'|'ignore'}
+ *   同一组再点一次 = 收起（开关）；换组直接换页；人的标签/空组忽略。
+ */
+function resolvePageAction(currentPage, group) {
+  const g = group || null;
+  if (!g || g === HUMAN) return 'ignore';
+  if (currentPage && currentPage === g) return 'hide';
+  return 'show';
 }
 
 module.exports = {
   HUMAN,
   TOP,
   EDGE,
-  PREF_W,
   LIST_W,
-  SIDEBAR_W,
+  PREVIEW_W,
   MIN_W,
   MIN_H,
   THUMB_CAPTURE_W,
@@ -193,5 +203,6 @@ module.exports = {
   normalizeMode,
   panelSize,
   fitHeight,
-  resolveAction,
+  resolvePreviewAction,
+  resolvePageAction,
 };

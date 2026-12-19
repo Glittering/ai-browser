@@ -1,4 +1,4 @@
-<h1 align="center">AI Browser</h1>
+<h1 align="center">BFace <span style="font-weight:400">· 双面</span></h1>
 
 <p align="center">
   <b>A persistent, visible browser for local AI agents.</b><br>
@@ -30,11 +30,11 @@
 
 **Good fit:** local agents working with authenticated dashboards, admin panels, office portals, and other real websites where a persistent desktop session matters.
 
-**Not a replacement for:** deterministic Playwright tests, headless CI browsers, large-scale scraping, or CAPTCHA bypass. AI Browser is a local agent browser runtime; it complements rather than replaces those tools.
+**Not a replacement for:** deterministic Playwright tests, headless CI browsers, large-scale scraping, or CAPTCHA bypass. BFace is a local agent browser runtime; it complements rather than replaces those tools.
 
 <p align="center">
   <em>A real page with 300+ accessibility nodes becomes a typed structure; the agent reads it and acts on an element ID.</em><br>
-  <a href="docs/marketing/demo.gif"><img src="docs/marketing/demo.gif" alt="AI Browser semantic tree demo: read a complex page as structured data and interact with an element ID" width="860"></a><br>
+  <a href="docs/marketing/demo.gif"><img src="docs/marketing/demo.gif" alt="BFace semantic tree demo: read a complex page as structured data and interact with an element ID" width="860"></a><br>
   Reproduce: <code>npm start</code> then <code>node examples/feed-tree.mjs</code>
 </p>
 
@@ -56,7 +56,7 @@ see [Letting a human step in](#letting-a-human-step-in). Nor does it "co-drive" 
 is a conversation between the agent and the user, not a browser API.
 
 > **Security note.** The WebSocket server binds loopback only and **refuses any handshake that carries
-> an `Origin` header** — that's what a browser always sends, so a page running inside AI Browser (or
+> an `Origin` header** — that's what a browser always sends, so a page running inside BFace (or
 > any other browser) cannot drive the control plane, while Node/CLI/MCP clients (which send no
 > `Origin`) work normally. There is still no token: a local process running as you can connect.
 > Do not expose port 9223 beyond loopback.
@@ -161,7 +161,7 @@ To check the install end to end:
 npm start
 ```
 
-A 1280×800 window opens and the terminal prints `AI Browser WS server listening on ws://localhost:9223`.
+A 1280×800 window opens and the terminal prints `BFace WS server listening on ws://localhost:9223`.
 (The first tab opens on the default start page; ignore it and navigate away.)
 
 To build the package yourself:
@@ -241,7 +241,7 @@ make sure `ai-browser` is enabled for that agent too.
 **You do not need to start the browser yourself.** On the first `browse_*` call the MCP server probes
 port 9223; if nothing is listening it spawns Electron detached and waits up to 30 seconds for the
 WebSocket server (the very first call may additionally spend time preparing the engine). If you would
-rather keep one long-lived window shared by every client, launch the **AI Browser** app you installed
+rather keep one long-lived window shared by every client, launch the **BFace** app you installed
 in Option A (or run `npx -y @glittering0717/ai-browser start`, or `npm start` from source) — a second
 launch just focuses the existing window.
 
@@ -620,7 +620,7 @@ covers the things an agent genuinely cannot do:
 - **Payment confirmation**, risk-control interstitials, OTP screens
 - Anything where continuing would mean fabricating credentials
 
-**How the hand-off works: there isn't one — in the browser.** Nothing coordinates it on AI Browser's
+**How the hand-off works: there isn't one — in the browser.** Nothing coordinates it on BFace's
 side, and nothing needs to. It is a conversation between the agent and its user:
 
 1. The agent hits something it cannot do.
@@ -935,7 +935,7 @@ roughly two minutes.
 - Turn it off entirely: `AI_BROWSER_WATCHDOG=0` (also accepts `off` / `false` / `no`).
 
 **Port 9223 is already busy.** Another instance — often a stale one from an earlier session — owns the
-port, or something else does. Either quit that instance, or move AI Browser off it:
+port, or something else does. Either quit that instance, or move BFace off it:
 
 ```bash
 AI_BROWSER_PORT=9224 npm start
@@ -952,7 +952,7 @@ binary, not a port conflict.
 
 **Input is accepted but nothing happens.** Usually the window is occluded. The three
 `disable-*-backgrounding` switches above exist to prevent it, but if you still see clicks that report
-success while nothing moves, bring the AI Browser window to the front and try again.
+success while nothing moves, bring the BFace window to the front and try again.
 
 **Login state keeps getting lost.** Sessions persist under `~/.ai-browser`. If you override it, note
 that separate `AI_BROWSER_USER_DATA` directories are separate session stores — "logged in" in one is
@@ -963,7 +963,7 @@ AI_BROWSER_USER_DATA=~/.ai-browser-work npm start
 ```
 
 **A red bar appeared at the bottom of the window.** That is a main-process exception — a bug in
-AI Browser itself, not in the page you were driving. It is deliberately *not* a modal dialog: a
+BFace itself, not in the page you were driving. It is deliberately *not* a modal dialog: a
 native `dialog.showMessageBox` is an `NSAlert` modal loop on macOS and blocks the whole main process
 (measured: WebSocket calls got 4ms with no dialog vs **8 seconds of no response** with one), which
 turned a self-healing JS exception into "every RPC timed out". The bar shows the message and the log
@@ -1133,7 +1133,7 @@ They boot their own Electron in an **isolated profile** (`/tmp/ai-browser-e2e-<p
 they never touch your real `~/.ai-browser` profile — the one holding your logged-in sessions. They
 also clean up their Electron on exit, including on Ctrl-C / timeout / crash: an orphaned process
 would otherwise hold the port and the single-instance lock, and you would find `npm start` refusing
-to launch with *"another AI Browser instance is already running"*.
+to launch with *"another BFace instance is already running"*.
 
 ### What each capability suite proved
 

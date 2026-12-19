@@ -24,7 +24,7 @@
 // 在浏览器的 chrome 层，WS 协议读不到，只能人眼看或截图。这里不假装覆盖它；
 // 要自动化得先给主进程加一条读标签栏尺寸的通道。
 //
-// Run: npm run verify:app            # 默认 /Applications/AI Browser.app
+// Run: npm run verify:app            # 默认 /Applications/<productName>.app
 //      AIB_APP=/path/to/X.app npm run verify:app
 //      AIB_APP=dist/X.app AI_BROWSER_PORT=9244 npm run verify:app
 
@@ -41,9 +41,10 @@ const guard = require('./_spawn_guard.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const { Browser } = require(path.join(ROOT, 'tools/browser.cjs'));
+const { productName } = require(path.join(ROOT, 'package.json'));
 
 const WS_PORT = Number(process.env.AI_BROWSER_PORT) || 9233;
-const APP = process.env.AIB_APP || '/Applications/AI Browser.app';
+const APP = process.env.AIB_APP || `/Applications/${productName || 'BFace'}.app`;
 const USER_DATA = process.env.AI_BROWSER_USER_DATA || path.join(os.tmpdir(), `ai-browser-verify-app-${WS_PORT}`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

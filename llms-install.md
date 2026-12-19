@@ -1,6 +1,6 @@
-# llms-install.md — agent-oriented install guide for AI Browser
+# llms-install.md — agent-oriented install guide for BFace（双面）
 
-This file is written for AI coding agents installing or configuring **AI Browser**
+This file is written for AI coding agents installing or configuring **BFace（双面）**
 on a user's machine. The human-facing guide is [README.md](README.md); this file is
 the short, exact path. Do not invent flags or tool names not listed here.
 
@@ -67,7 +67,7 @@ ls node_modules/electron/dist   # must contain Electron.app (macOS)
 ```
 
 Optional end-to-end check: `npx -y @glittering0717/ai-browser start` (or `npm start` from source) opens
-a 1280×800 window and logs `AI Browser WS server listening on ws://localhost:9223`.
+a 1280×800 window and logs `BFace WS server listening on ws://localhost:9223`.
 
 ## Fastest path — after MCP is registered
 

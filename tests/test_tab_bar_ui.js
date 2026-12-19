@@ -780,35 +780,118 @@ describe('标签组浮层（jsdom）', () => {
     expect(panelMsgs(sent)).toEqual([]);
   });
 
-  it('TB-8: 点击 pill 请求宫格，且标签条不摊开整组（只多"当前那一页"）', async () => {
+  it('TB-8: 点击 pill 请求打开标签组大页面，且标签条不摊开整组（只多"当前那一页"）', async () => {
     const h = makeHarness(grouped());
     const { window, doc, sent } = h;
     await window.renderTabs();
     const pill = doc.querySelector('#tabs .group-pill');
 
     pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    expect(panelMsgs(sent)).toEqual([{ group: 'agent:a', mode: 'grid', anchorLeft: 0 }]);
+    expect(sent).toContainEqual(['group:page', { group: 'agent:a' }]);
+    expect(panelMsgs(sent), '点击组不该再发浮层宫格请求').toEqual([]);
     // 人的页 + pill，一共两个元素；agent 的两页不摊在标签条上
     expect(doc.querySelectorAll('#tabs > *').length).toBe(2);
   });
 
-  it('TB-9: 主进程回推状态 → pill 高亮跟真实状态走', async () => {
+  it('TB-9: 主进程回推状态 → pill 高亮跟真实状态走（悬停列表与组大页面都算）', async () => {
     const h = makeHarness(grouped());
     const { window, doc } = h;
     await window.renderTabs();
-    // 开合态挂在**组容器**上（`.group-box`）—— pill 只是组里的标签，见 2026-12-05 的
-    // 容器+卡片改版。断言仍然钉"主进程回推的状态真的落到 DOM 上了"。
     expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
 
-    window.__panelState({ open: 'agent:a', mode: 'grid' });
+    window.__panelState({ open: 'agent:a', mode: 'list', page: null });
     await flush();
     await window.renderTabs();
     expect(doc.querySelector('.group-box').classList.contains('open')).toBe(true);
 
-    window.__panelState({ open: null, mode: 'list' });
+    window.__panelState({ open: null, mode: 'list', page: null });
     await flush();
     await window.renderTabs();
     expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
+
+    window.__panelState({ open: null, mode: 'page', page: 'agent:a' });
+    await flush();
+    await window.renderTabs();
+    expect(doc.querySelector('.group-box').classList.contains('open'), '组大页面开着时 pill 也高亮').toBe(true);
+  });
+});
+
+// ── 顶部普通标签的单页悬停预览（与侧栏同一份主进程预览实现）──────────────
+describe('顶部普通标签悬停预览（jsdom）', () => {
+  const previewMsgs = (sent) => sent.filter(([ch]) => ch === 'tab:preview').map(([, p]) => p);
+
+  it('TB-20: 悬停普通标签延迟后请求单页预览并带上标签锚点；同标签内挪动不重复发', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const tab = doc.querySelector('#tabs .tab[data-id="1"]');
+
+    tab.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    expect(previewMsgs(sent), '还没到点就发请求 —— 过路鼠标会闪预览').toEqual([]);
+    await new Promise((r) => setTimeout(r, 180));
+    expect(previewMsgs(sent).length).toBe(1);
+    expect(previewMsgs(sent)[0]).toMatchObject({ tab: 1, anchorLeft: 0, anchorTop: 0 });
+
+    // 在同一个标签内部再触发 mouseover：不重复发
+    tab.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(previewMsgs(sent).length).toBe(1);
+  });
+
+  it('TB-21: 鼠标移出标签 → 请求收起单页预览', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const tab = doc.querySelector('#tabs .tab[data-id="1"]');
+
+    tab.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    sent.length = 0;
+    tab.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
+    expect(previewMsgs(sent)).toEqual([{ tab: null }]);
+  });
+
+  it('TB-22: 标签组大页面开着时，悬停普通标签仍要出单页预览（不能被页面抑制）', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    window.__panelState({ open: null, mode: 'page', page: 'agent:a' });
+    await flush();
+    await window.renderTabs();
+
+    sent.length = 0;
+    const tab = doc.querySelector('#tabs .tab[data-id="1"]');
+    tab.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(previewMsgs(sent).some((p) => p.tab === 1), '页面开着时普通标签悬停预览失效').toBe(true);
+  });
+
+  it('TB-23: 从标签移到 pill：先收单页预览，再出标签组竖列表；点击标签前也先收预览', async () => {
+    const h = makeHarness(grouped());
+    const { window, doc, sent } = h;
+    await window.renderTabs();
+    const tab = doc.querySelector('#tabs .tab[data-id="1"]');
+    tab.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(previewMsgs(sent).some((p) => p.tab === 1)).toBe(true);
+
+    sent.length = 0;
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    expect(previewMsgs(sent), '移到 pill 时应立即收掉单页预览').toEqual([{ tab: null }]);
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent).length).toBe(1);
+
+    // 点击标签：清预览 + 切页
+    sent.length = 0;
+    doc.querySelector('#tabs .tab[data-id="1"]')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    sent.length = 0;
+    doc.querySelector('#tabs .tab[data-id="1"]')
+      .dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(previewMsgs(sent), '点击后残留的预览应被收起').toEqual([{ tab: null }]);
+    expect(sent).toContainEqual(['tab:activate', 1]);
   });
 });
 
@@ -820,13 +903,14 @@ describe('标签组浮层（jsdom）', () => {
 //      "同组同形态"判成开关 → 刚画出来的宫格被自己关掉。
 // 所以这里钉死两条：点击不换节点；浮层开着时悬停不再发请求。
 describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
-  it('TB-10: 点击 pill 后 DOM 节点原样保留（不重建）', async () => {
+  it('TB-10: 点击 pill 后 DOM 节点原样保留；主进程回推页面状态时高亮走增量更新', async () => {
     const h = makeHarness(grouped());
     const { window, doc } = h;
     await window.renderTabs();
     const pill = doc.querySelector('#tabs .group-pill');
 
     pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    window.__panelState({ open: null, mode: 'page', page: 'agent:a' });
     await flush();                        // renderTabs 是异步的，等它跑完
     await flush();
 
@@ -837,19 +921,37 @@ describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
     expect(box.classList.contains('open'), '组的高亮没有走增量更新').toBe(true);
   });
 
-  it('TB-11: 浮层已经开着时，悬停不再发任何请求（发了就会被判成开关）', async () => {
-    const h = makeHarness(grouped());
-    const { window, doc, sent } = h;
-    await window.renderTabs();
-    window.__panelState({ open: 'agent:a', mode: 'grid' });
-    await flush();
-    await window.renderTabs();
+  it('TB-11: 同组竖列表已开时不重复请求；组大页面开着时悬停仍必须能出竖列表', async () => {
+    // 1) 同组竖列表已开：重复悬停不再发请求
+    {
+      const h = makeHarness(grouped());
+      const { window, doc, sent } = h;
+      await window.renderTabs();
+      window.__panelState({ open: 'agent:a', mode: 'list', page: null });
+      await flush();
+      await window.renderTabs();
 
-    sent.length = 0;
-    doc.querySelector('#tabs .group-pill')
-      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 180));
-    expect(panelMsgs(sent), '开着的浮层被悬停重新请求了一次 → 主进程会把它当成收起').toEqual([]);
+      sent.length = 0;
+      doc.querySelector('#tabs .group-pill')
+        .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 180));
+      expect(panelMsgs(sent)).toEqual([]);
+    }
+    // 2) 标签组大页面开着：悬停 pill 必须还能开悬停列表（两层共存，用户报的 bug）
+    {
+      const h = makeHarness(grouped());
+      const { window, doc, sent } = h;
+      await window.renderTabs();
+      window.__panelState({ open: null, mode: 'page', page: 'agent:a' });
+      await flush();
+      await window.renderTabs();
+
+      sent.length = 0;
+      doc.querySelector('#tabs .group-pill')
+        .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 180));
+      expect(panelMsgs(sent)).toEqual([{ group: 'agent:a', mode: 'list', anchorLeft: 0 }]);
+    }
   });
 
   it('TB-12: 已经被从文档里摘掉的 pill 发来的 mouseout 不算"移走"', async () => {
@@ -872,32 +974,39 @@ describe('点击 pill 不能把浮层自己关掉（2026-12-01）', () => {
 //      它是关着的，再点只能重新打开（跨视图这一路原本没有任何"撤销收起"的信号）；
 //   2. 点关闭之后鼠标还停在 pill 上，手一抖在 pill 内部跨到另一个 span 就触发
 //      mouseover → 120ms 后自己又弹回来。
-describe('点击 pill 是开关，不是"只能开"（2026-12-01）', () => {
-  it('TB-13: 点一下开宫格、再点一下关；关掉后鼠标在 pill 上晃不再自己弹开', async () => {
+describe('点击 pill 打开/收起组页面且不会自己弹回悬停列表（2026-12-01）', () => {
+  it('TB-13: 点击后同 pill 内晃动不再弹悬停列表；主进程关掉页面后离开再回来照常悬停', async () => {
     const h = makeHarness(grouped());
     const { window, doc, sent } = h;
     await window.renderTabs();
     const pill = doc.querySelector('#tabs .group-pill');
 
     pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    expect(sent).toContainEqual(['group:page', { group: 'agent:a' }]);
+    window.__panelState({ open: null, mode: 'page', page: 'agent:a' });
     await flush(); await flush();
-    expect(panelMsgs(sent).pop()).toMatchObject({ mode: 'grid' });
     expect(doc.querySelector('.group-box').classList.contains('open')).toBe(true);
 
-    // 再点一次 = 关（主进程按"同组同形态"判成开关；标签栏这边立刻取消高亮）
-    doc.querySelector('#tabs .group-pill').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await flush(); await flush();
-    expect(doc.querySelector('.group-box').classList.contains('open')).toBe(false);
-
-    // 关掉之后在同一个 pill 上再晃：不许再自动弹（suppressHover）
+    // 鼠标还没离开 pill：再 hover 不许把悬停列表弹出来（suppressHover）
     sent.length = 0;
     doc.querySelector('#tabs .group-pill')
       .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 180));
-    expect(panelMsgs(sent), '关掉之后又被悬停弹回来了').toEqual([]);
+    expect(panelMsgs(sent), '点击之后又被悬停弹了列表').toEqual([]);
+
+    // 主进程把页面收掉了；鼠标离开 pill 再回来 → 悬停列表照常开
+    window.__panelState({ open: null, mode: 'list', page: null });
+    await flush();
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
+    sent.length = 0;
+    doc.querySelector('#tabs .group-pill')
+      .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 180));
+    expect(panelMsgs(sent).pop(), '移走再回来应该照常开').toMatchObject({ mode: 'list' });
   });
 
-  it('TB-14: 鼠标回到标签条要发"先别收"（从宫格移回 pill 的必经之路）', async () => {
+  it('TB-14: 鼠标回到标签条要发"先别收"（从浮层/页面移回 pill 的必经之路）', async () => {
     const h = makeHarness(grouped());
     const { window, doc, sent } = h;
     await window.renderTabs();
@@ -913,16 +1022,14 @@ describe('点击 pill 是开关，不是"只能开"（2026-12-01）', () => {
     await window.renderTabs();
     const pill = doc.querySelector('#tabs .group-pill');
 
-    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));   // 开
+    pill.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));   // 点开（主进程认为打开了页面）
     await flush();
-    doc.querySelector('#tabs .group-pill').dispatchEvent(new window.MouseEvent('click', { bubbles: true })); // 关
+    window.__panelState({ open: null, mode: 'list', page: null });          // 主进程判定为收起
     await flush();
 
-    // 真的移走
     doc.querySelector('#tabs .group-pill')
       .dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
     sent.length = 0;
-    // 再回来
     doc.querySelector('#tabs .group-pill')
       .dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 180));

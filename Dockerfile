@@ -79,26 +79,34 @@ RUN set -eux; \
 RUN apt-get update && apt-get install -y --no-install-recommends xdotool \
     && rm -rf /var/lib/apt/lists/*
 
+# Prepare writable runtime directories before dropping privileges. Dependencies
+# and application files are then created/copied as node, avoiding a recursive
+# ownership rewrite over the large Electron node_modules tree.
+RUN install -d -o node -g node /app /data /data/user-data /data/downloads /data/tls /home/node/.vnc
+
+USER node
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci --omit=dev \
     && node node_modules/electron/install.js
 
-COPY . .
+COPY --chown=node:node . .
 COPY docker/kasmvnc.yaml /etc/kasmvnc/kasmvnc.yaml
-COPY docker/entrypoint.sh /app/docker/entrypoint.sh
-COPY docker/run-desktop.sh /app/docker/run-desktop.sh
-COPY docker/generate-certs.sh /app/docker/generate-certs.sh
-COPY docker/provision-viewer-auth.sh /app/docker/provision-viewer-auth.sh
-COPY docker/provision-mcp-auth.sh /app/docker/provision-mcp-auth.sh
-COPY docker/provision-viewer-admin-auth.sh /app/docker/provision-viewer-admin-auth.sh
-COPY docker/index.html /app/docker/index.html
-COPY docker/render-viewer-config.cjs /app/docker/render-viewer-config.cjs
-COPY docker/healthcheck.cjs /app/docker/healthcheck.cjs
-COPY docker/patch-kasmvnc-viewer.cjs /app/docker/patch-kasmvnc-viewer.cjs
+COPY --chown=node:node docker/entrypoint.sh /app/docker/entrypoint.sh
+COPY --chown=node:node docker/run-desktop.sh /app/docker/run-desktop.sh
+COPY --chown=node:node docker/generate-certs.sh /app/docker/generate-certs.sh
+COPY --chown=node:node docker/provision-viewer-auth.sh /app/docker/provision-viewer-auth.sh
+COPY --chown=node:node docker/provision-mcp-auth.sh /app/docker/provision-mcp-auth.sh
+COPY --chown=node:node docker/provision-viewer-admin-auth.sh /app/docker/provision-viewer-admin-auth.sh
+COPY --chown=node:node docker/index.html /app/docker/index.html
+COPY --chown=node:node docker/render-viewer-config.cjs /app/docker/render-viewer-config.cjs
+COPY --chown=node:node docker/healthcheck.cjs /app/docker/healthcheck.cjs
+COPY --chown=node:node docker/patch-kasmvnc-viewer.cjs /app/docker/patch-kasmvnc-viewer.cjs
+
+# Electron's Chromium sandbox is the only app file that must remain root-owned
+# and setuid. Apply that one-file permission change without chowning /app.
+USER root
 RUN chmod 0755 /app/docker/entrypoint.sh /app/docker/run-desktop.sh /app/docker/generate-certs.sh /app/docker/provision-viewer-auth.sh /app/docker/provision-mcp-auth.sh /app/docker/provision-viewer-admin-auth.sh \
-    && mkdir -p /data/user-data /data/downloads /data/tls /home/node/.vnc \
-    && chown -R node:node /app /data /home/node/.vnc \
     && chown root:root /app/node_modules/electron/dist/chrome-sandbox \
     && chmod 4755 /app/node_modules/electron/dist/chrome-sandbox
 

@@ -12,7 +12,7 @@ if [ ! -s "$TLS_DIR/ca.key" ] || [ ! -s "$TLS_DIR/ca.crt" ]; then
   openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \
     -keyout "$TLS_DIR/ca.key" \
     -out "$TLS_DIR/ca.crt" \
-    -subj "/CN=AI Browser Home CA" \
+    -subj "/CN=BFace Home CA" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -addext "subjectKeyIdentifier=hash"
@@ -46,7 +46,7 @@ rm -f "$TLS_DIR/server.key" "$TLS_DIR/server.csr" "$TLS_DIR/server.crt"
 openssl req -new -newkey rsa:2048 -nodes -sha256 \
   -keyout "$TLS_DIR/server.key" \
   -out "$TLS_DIR/server.csr" \
-  -subj "/CN=AI Browser Remote Desktop"
+  -subj "/CN=BFace Remote Desktop"
 openssl x509 -req -sha256 -days 397 \
   -in "$TLS_DIR/server.csr" \
   -CA "$TLS_DIR/ca.crt" \
