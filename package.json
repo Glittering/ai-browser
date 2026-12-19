@@ -1,7 +1,7 @@
 {
   "name": "@glittering0717/bface",
   "productName": "BFace",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "BFace（双面） — a real, visible browser shared by humans and AI agents. Semantic MCP control.",
   "main": "src/main/index.js",
   "bin": {
