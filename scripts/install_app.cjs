@@ -30,7 +30,7 @@ const pkg = require(path.join(ROOT, 'package.json'));
 const APP_NAME = pkg.productName || 'BFace';
 const TARGET = path.join('/Applications', `${APP_NAME}.app`);
 // 改名前的历史安装路径：同 bundle id，不迁走会与 /Applications/BFace.app 撞车。
-const LEGACY_TARGETS = ['AI Browser.app', 'bi-browser.app', 'Bface.app']
+const LEGACY_TARGETS = ['AI Browser.app', 'bi-browser.app']
   .filter((name) => name !== `${APP_NAME}.app`)
   .map((name) => path.join('/Applications', name));
 const dry = process.argv.includes('--dry');
@@ -50,10 +50,34 @@ function plistVersion(appPath) {
 // ---- 找源 .app -------------------------------------------------------------
 const distDir = path.join(ROOT, 'dist');
 if (!fs.existsSync(distDir)) fail('dist/ 不存在，先 node scripts/build_dmg.cjs');
+let mountedDir = null;
+function cleanupMount() {
+  if (!mountedDir) return;
+  spawnSync('hdiutil', ['detach', mountedDir, '-quiet'], { encoding: 'utf8' });
+  try { fs.rmSync(mountedDir, { recursive: true, force: true }); } catch { /* 可留待系统清理 */ }
+  mountedDir = null;
+}
+process.on('exit', cleanupMount);
+
+let srcApp = null;
 const rootDirName = fs.readdirSync(distDir).find((n) => n.endsWith('-darwin-arm64'));
-if (!rootDirName) fail('dist/ 里没有 *-darwin-arm64 目录');
-const srcApp = path.join(distDir, rootDirName, `${APP_NAME}.app`);
-if (!fs.existsSync(srcApp)) fail(`找不到 ${srcApp}`);
+if (rootDirName) {
+  const candidate = path.join(distDir, rootDirName, `${APP_NAME}.app`);
+  if (fs.existsSync(candidate)) srcApp = candidate;
+}
+if (!srcApp) {
+  // 多平台发版最后一步会把 dist/ 重写成 Linux 产物，只把最终 dmg 拷回来；
+  // 此时直接挂载 dmg 取 .app，不再要求用户重新打一遍 macOS 包。
+  const dmg = path.join(distDir, `BFace-${pkg.version}-arm64.dmg`);
+  if (!fs.existsSync(dmg)) fail(`dist/ 里没有 *-darwin-arm64 目录，也没有 ${path.basename(dmg)}`);
+  mountedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bface-dmg-'));
+  const m = spawnSync('hdiutil', ['attach', dmg, '-nobrowse', '-readonly', '-mountpoint', mountedDir], { encoding: 'utf8' });
+  if (m.status !== 0) fail(`挂载 dmg 失败：${(m.stderr || '').trim()}`);
+  const entry = fs.readdirSync(mountedDir).find((n) => n.endsWith('.app'));
+  if (!entry) fail(`dmg 里没有 .app：${dmg}`);
+  srcApp = path.join(mountedDir, entry);
+  console.log(`从 dmg 读取安装源：${dmg}`);
+}
 
 const srcVer = plistVersion(srcApp);
 if (srcVer !== pkg.version) {
@@ -106,6 +130,7 @@ if (fs.existsSync(TARGET)) {
 }
 const r = spawnSync('ditto', [srcApp, TARGET], { encoding: 'utf8' });
 if (r.status !== 0) fail(`ditto 失败：${(r.stderr || '').trim()}`);
+if (mountedDir) cleanupMount();
 ok(`已安装 ${srcVer} → ${TARGET}`);
 
 // 改名前的旧 .app 与目标是同一个 bundle id，移走避免 LaunchServices 分辨出两份。

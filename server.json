@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Glittering/ai-browser",
-  "description": "BFace（双面） — a real, visible browser shared by humans and AI agents. Semantic MCP control; you sign in once.",
+  "description": "BFace（双面） — a real, visible browser shared by humans and AI agents. Semantic MCP control.",
   "repository": {
     "url": "https://github.com/Glittering/ai-browser",
     "source": "github"
