@@ -18,13 +18,13 @@ jqf() { # jqf <gh-api-path> <jq-filter> <default>
 }
 
 # --- GitHub ---
-STARS=$(jqf "repos/Glittering/ai-browser" '.stargazers_count' '?')
-FORKS=$(jqf "repos/Glittering/ai-browser" '.forks_count' '?')
-ISSUES=$(jqf "repos/Glittering/ai-browser" '.open_issues_count' '?')
-VIEWS14=$(jqf "repos/Glittering/ai-browser/traffic/views" '.count' '?')
-UNIQ14=$(jqf "repos/Glittering/ai-browser/traffic/views" '.uniques' '?')
-CLONES14=$(jqf "repos/Glittering/ai-browser/traffic/clones" '.count' '?')
-CLONEU14=$(jqf "repos/Glittering/ai-browser/traffic/clones" '.uniques' '?')
+STARS=$(jqf "repos/Glittering/BFace" '.stargazers_count' '?')
+FORKS=$(jqf "repos/Glittering/BFace" '.forks_count' '?')
+ISSUES=$(jqf "repos/Glittering/BFace" '.open_issues_count' '?')
+VIEWS14=$(jqf "repos/Glittering/BFace/traffic/views" '.count' '?')
+UNIQ14=$(jqf "repos/Glittering/BFace/traffic/views" '.uniques' '?')
+CLONES14=$(jqf "repos/Glittering/BFace/traffic/clones" '.count' '?')
+CLONEU14=$(jqf "repos/Glittering/BFace/traffic/clones" '.uniques' '?')
 
 # --- npm ---
 NPM_VER=$(curl -s --max-time 15 "https://registry.npmjs.org/@glittering0717%2Fai-browser" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['dist-tags']['latest'])" 2>/dev/null || echo '?')
@@ -35,7 +35,7 @@ NPM_VER=$(curl -s --max-time 15 "https://registry.npmjs.org/@glittering0717%2Fai
 # 防护：校验响应窗口与请求窗口一致，不一致则记 N/A，避免再次静默采到陈旧数据。
 NPM_DL_START=$(date -u -v-7d +%Y-%m-%d 2>/dev/null || date -u -d '7 days ago' +%Y-%m-%d)
 NPM_DL_END=$(date -u -v-1d +%Y-%m-%d 2>/dev/null || date -u -d '1 day ago' +%Y-%m-%d)
-NPM_DL=$(curl -s --max-time 15 "https://api.npmjs.org/downloads/range/${NPM_DL_START}:${NPM_DL_END}/@glittering0717/ai-browser" 2>/dev/null | NPM_EXP_START="$NPM_DL_START" NPM_EXP_END="$NPM_DL_END" python3 -c "
+NPM_DL=$(curl -s --max-time 15 "https://api.npmjs.org/downloads/range/${NPM_DL_START}:${NPM_DL_END}/@glittering0717/bface" 2>/dev/null | NPM_EXP_START="$NPM_DL_START" NPM_EXP_END="$NPM_DL_END" python3 -c "
 import json,sys,os
 try:
     d=json.load(sys.stdin)
@@ -67,7 +67,7 @@ try:
     d=json.load(sys.stdin)
     for item in d.get('servers',[]):
         s=item.get('server',{})
-        if s.get('name')=='io.github.Glittering/ai-browser':
+        if s.get('name')=='io.github.Glittering/BFace':
             m=item.get('_meta',{}).get('io.modelcontextprotocol.registry/official',{})
             if m.get('isLatest'):
                 print(s.get('version','?'), m.get('status','?'))

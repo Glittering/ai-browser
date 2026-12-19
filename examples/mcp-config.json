@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "ai-browser": {
+    "bface": {
       "command": "npx",
       "args": [
         "-y",
-        "@glittering0717/ai-browser",
+        "@glittering0717/bface",
         "mcp"
       ]
     }

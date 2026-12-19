@@ -542,17 +542,57 @@ if (!releaseAssets.length) {
 }
 
 // ---- 6. npm ---------------------------------------------------------------
+// 兼容旧包名 @glittering0717/ai-browser：把同一份 npm 产物改 package.json 的 name
+// 再发一次，旧文档/旧 mcp 配置里的 npx 调用仍能拿到最新版。只改包名，代码与技能一致。
+const LEGACY_PKG_NAME = '@glittering0717/ai-browser';
+function publishLegacyNpmAlias(pkgName, version) {
+  if (pkgName === LEGACY_PKG_NAME) return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bface-legacy-npm-'));
+  try {
+    const pack = spawnSync('npm', ['pack', '--pack-destination', tmp], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
+    const tarball = (pack.stdout || '').trim().split('\n').pop().trim();
+    if (pack.status !== 0 || !tarball) {
+      warn(`旧包名 ${LEGACY_PKG_NAME}@${version} 发布跳过（npm pack 失败）：${(pack.stderr || '').trim().split('\n').pop()}`);
+      return;
+    }
+    const tar = spawnSync('tar', ['-xzf', tarball, '-C', tmp], { cwd: tmp, encoding: 'utf8' });
+    if (tar.status !== 0) {
+      warn(`旧包名 ${LEGACY_PKG_NAME}@${version} 发布跳过（解包失败）`);
+      return;
+    }
+    const pjPath = path.join(tmp, 'package', 'package.json');
+    const pj = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    pj.name = LEGACY_PKG_NAME;
+    fs.writeFileSync(pjPath, JSON.stringify(pj, null, 2) + '\n');
+    const pub = spawnSync('npm', ['publish', path.join(tmp, 'package'), '--access', 'public'], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
+    const out = `${pub.stdout || ''}${pub.stderr || ''}`;
+    if (pub.status === 0) {
+      ok(`${LEGACY_PKG_NAME}@${version} 旧包名兼容版本已发布`);
+      mark('npm publish (legacy)');
+    } else if (/EPUBLISHCONFLICT|cannot publish over|already present/i.test(out)) {
+      warn(`${LEGACY_PKG_NAME}@${version} 已存在，跳过旧包名发布`);
+    } else {
+      warn(`旧包名 ${LEGACY_PKG_NAME}@${version} 发布失败（不影响新包）：${out.trim().split('\n').slice(-2).join(' | ')}`);
+    }
+  } catch (e) {
+    warn(`旧包名兼容发布异常：${e.message}`);
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* 临时目录清理失败不影响发版 */ }
+  }
+}
+
 step('发布到 npm');
 const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).name;
 // npm 在 Windows 上是 .cmd 垫片，同样需要 shell（见发版闸门测试处的说明）。
 const npm = spawnSync('npm', ['publish'], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
 if (npm.status === 0) {
-  ok(`@glittering0717/ai-browser@${to} 已发布`);
+  ok(`${PKG_NAME}@${to} 已发布`);
   mark('npm publish');
   // 在这里把传播延迟等完（见 waitForNpmVersion 注释），别让下一步去撞 404。
   const w = waitForNpmVersion(PKG_NAME, to);
   if (w.ok) ok(`npm registry 已索引 v${to}（等了 ${w.waited}s）`);
   else warn(`npm registry ${w.waited}s 仍未见 v${to}（${w.lastCode}），下一步的 registry 注册可能失败`);
+  publishLegacyNpmAlias(PKG_NAME, to);
 } else {
   const out = `${npm.stdout || ''}${npm.stderr || ''}`;
   // 三层认证失败的表现各不相同，逐条给可执行的下一步（2026-10-23 一天踩完）：
@@ -574,6 +614,7 @@ if (npm.status === 0) {
     if (w.ok) {
       ok(`npm 上 ${PKG_NAME}@${to} 已存在（registry 可见），视为已发布`);
       mark('npm publish');
+      publishLegacyNpmAlias(PKG_NAME, to);
     } else {
       fail(`npm 上已存在 ${to}，版本号需要再往上走一格（registry 60s 内未见索引）`);
     }
@@ -708,7 +749,7 @@ if (args.includes('--no-install')) {
     ok(m ? `已同步 ${m[1]} 个技能副本` : '技能副本本来就是最新的');
     mark('技能同步');
   } else {
-    warn('技能同步失败（不影响产物；用户可运行 ai-browser skill install）：'
+    warn('技能同步失败（不影响产物；用户可运行 bface skill install）：'
       + skOut.split('\n').filter(Boolean).slice(-2).join(' | '));
   }
 }
@@ -750,7 +791,7 @@ if (args.includes('--no-install')) {
       ...process.env,
       AI_BROWSER_START_HIDDEN: '1',
       AI_BROWSER_PORT: smokePort,
-      AI_BROWSER_USER_DATA: path.join(process.env.TEMP || '.', 'ai-browser-release-smoke'),
+      AI_BROWSER_USER_DATA: path.join(process.env.TEMP || '.', 'bface-release-smoke'),
     };
     delete smokeEnv.ELECTRON_RUN_AS_NODE;
     delete smokeEnv.NODE_OPTIONS;
@@ -760,7 +801,7 @@ if (args.includes('--no-install')) {
       for (let i = 0; i < 15 && !info; i++) {
         sleepSync(1000);
         // status 不会自动拉起浏览器（见 cli_call.cjs），探到的 pid 一定是上面那个子进程。
-        const r = spawnSync(process.execPath, ['bin/ai-browser.cjs', 'status', '--port', smokePort], {
+        const r = spawnSync(process.execPath, ['bin/bface.cjs', 'status', '--port', smokePort], {
           cwd: ROOT, encoding: 'utf8', env: smokeEnv,
         });
         try {

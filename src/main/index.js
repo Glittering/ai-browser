@@ -53,7 +53,7 @@ const __dirname = path.dirname(__filename);
 // 窗口标题用的产品名。
 // 不能靠 Electron 默认值：主窗口自己没有加载任何 document，Electron 会退回
 // `app.getName()`，而它读的是 package.json 的 name —— 用户在标题栏、Mission
-// Control、窗口切换器里看到的是 `@glittering0717/ai-browser`（npm 包名）。
+// Control、窗口切换器里看到的是 `@glittering0717/bface`（npm 包名；旧包名 `@glittering0717/ai-browser` 仍兼容）。
 // 产品名必须是我们自己声明的常量。
 const APP_DISPLAY_NAME = 'BFace';
 const IS_MAC = process.platform === 'darwin';
@@ -1922,7 +1922,7 @@ function createWindow() {
     reportFatal(
       `WS 端口 ${PORT} 监听失败（${code}）。本实例收不到任何指令 —— `
       + (code === 'EADDRINUSE'
-        ? '端口已被占用：先关掉另一个 ai-browser 实例，或用 AI_BROWSER_PORT 换一个端口。'
+        ? '端口已被占用：先关掉另一个 BFace 实例，或用 AI_BROWSER_PORT 换一个端口。'
         : '详见 error.jsonl 的 ws_listen_error 条目。')
     );
   });

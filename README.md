@@ -9,12 +9,12 @@
 
 <p align="center">
   <a href="README-CN.md">中文快速开始</a> ·
-  <a href="https://github.com/Glittering/ai-browser/releases">Download</a> ·
-  <a href="https://www.npmjs.com/package/@glittering0717/ai-browser">npm package</a>
+  <a href="https://github.com/Glittering/BFace/releases">Download</a> ·
+  <a href="https://www.npmjs.com/package/@glittering0717/bface">npm package</a>
 </p>
 
 <p align="center">
-  <img alt="CI" src="https://github.com/Glittering/ai-browser/actions/workflows/ci.yml/badge.svg">
+  <img alt="CI" src="https://github.com/Glittering/BFace/actions/workflows/ci.yml/badge.svg">
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
   <img alt="Electron 45" src="https://img.shields.io/badge/Electron-45-9cf">
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-blueviolet">
@@ -89,7 +89,7 @@ or users who need to run from or modify the repository.
 ### Option A — Prebuilt desktop installer
 
 When a prebuilt desktop installer is available for your OS and CPU architecture, download
-the matching asset from [GitHub Releases](https://github.com/Glittering/ai-browser/releases)
+the matching asset from [GitHub Releases](https://github.com/Glittering/BFace/releases)
 and follow the installation instructions attached to that release.
 
 **Release assets vary by platform and by release.** Check the actual assets and release notes
@@ -101,17 +101,18 @@ If no matching installer is available, use the npm launcher below.
 
 ### Option B — npx (the agent channel)
 
-The package is published as [`@glittering0717/ai-browser`](https://www.npmjs.com/package/@glittering0717/ai-browser);
+The package is published as [`@glittering0717/bface`](https://www.npmjs.com/package/@glittering0717/bface);
+renamed from `ai-browser` to **BFace（双面）** — the former `@glittering0717/ai-browser` package and the `ai-browser` command still work as compatibility aliases.
 no clone needed:
 
 ```bash
-npx -y @glittering0717/ai-browser --help
+npx -y @glittering0717/bface --help
 ```
 
 To open the visible browser window directly:
 
 ```bash
-npx -y @glittering0717/ai-browser start
+npx -y @glittering0717/bface start
 ```
 
 Requires **Node ≥ 18** and a desktop session (this is a GUI app). If a launch needs its own
@@ -121,7 +122,7 @@ nothing extra is needed. If the download from GitHub releases is slow or blocked
 mainland-China networks), point it at a mirror:
 
 ```bash
-ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npx -y @glittering0717/ai-browser start
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npx -y @glittering0717/bface start
 ```
 
 ### Option C — from source (fallback)
@@ -131,8 +132,8 @@ to modify the code. It is the heaviest of the three: `npm install` pulls the ful
 tree (~276 MB), then the Electron engine (~100 MB) on top.
 
 ```bash
-git clone https://github.com/Glittering/ai-browser.git
-cd ai-browser
+git clone https://github.com/Glittering/BFace.git
+cd BFace
 npm install
 ```
 
@@ -195,16 +196,16 @@ Add this to your MCP client's config:
 ```json
 {
   "mcpServers": {
-    "ai-browser": {
+    "bface": {
       "command": "npx",
-      "args": ["-y", "@glittering0717/ai-browser", "mcp"]
+      "args": ["-y", "@glittering0717/bface", "mcp"]
     }
   }
 }
 ```
 
 A ready-made copy sits in [`examples/mcp-config.json`](examples/mcp-config.json). From-source users
-can instead point `command: "node"` at `/absolute/path/to/ai-browser/src/main/mcp_server.js`.
+can instead point `command: "node"` at `/absolute/path/to/BFace/src/main/mcp_server.js`.
 
 Where the config lives (same JSON in every case). **Every MCP-capable agent needs this** —
 this is not a Trae-specific step, and installing the app or the skill does not do it for you:
@@ -212,7 +213,7 @@ this is not a Trae-specific step, and installing the app or the skill does not d
 | Client | Config location |
 |---|---|
 | Claude Desktop | Claude → Settings → Developer → Edit Config (`claude_desktop_config.json`) |
-| Claude Code | `claude mcp add ai-browser -- npx -y @glittering0717/ai-browser mcp` |
+| Claude Code | `claude mcp add bface -- npx -y @glittering0717/bface mcp` |
 | Cursor | `~/.cursor/mcp.json` (or project `.cursor/mcp.json`) |
 | Codex | `~/.codex/config.toml` `[mcp_servers]` table |
 | Cline / Roo | Extension settings → MCP Servers → Add (paste the JSON above) |
@@ -236,13 +237,13 @@ Two gotchas that account for most "I configured it but the agent ignores it" rep
 `browse_navigate`, `browse_get_tree`, `browse_act`, and `browse_fill` (18 tools in total). If you
 only see a generic computer-use / screenshot tool, the MCP server is not connected to *this*
 agent — re-check the config and open a new session. If your client has a per-agent tool toggle,
-make sure `ai-browser` is enabled for that agent too.
+make sure `bface` is enabled for that agent too.
 
 **You do not need to start the browser yourself.** On the first `browse_*` call the MCP server probes
 port 9223; if nothing is listening it spawns Electron detached and waits up to 30 seconds for the
 WebSocket server (the very first call may additionally spend time preparing the engine). If you would
 rather keep one long-lived window shared by every client, launch the **BFace** app you installed
-in Option A (or run `npx -y @glittering0717/ai-browser start`, or `npm start` from source) — a second
+in Option A (or run `npx -y @glittering0717/bface start`, or `npm start` from source) — a second
 launch just focuses the existing window.
 
 `examples/AGENT_INSTRUCTIONS.md` has a copy-paste prompt you can drop into a `CLAUDE.md`, Cursor Rule,
@@ -650,9 +651,9 @@ Give the tab a name at creation time and it gets its own cookie jar. Same name =
 ```
 
 ```bash
-ai-browser call ui.new_tab '{"url":"https://example.com","profile":"shop-a"}'
-ai-browser call ui.profile_list
-ai-browser call ui.profile_delete '{"profile":"shop-a"}'
+bface call ui.new_tab '{"url":"https://example.com","profile":"shop-a"}'
+bface call ui.profile_list
+bface call ui.profile_delete '{"profile":"shop-a"}'
 ```
 
 Omit `profile` and you land in the `public` pool — i.e. exactly the login state you already have,
@@ -702,17 +703,17 @@ Two things to know before you write a client:
 You do not have to write a client to do this. The CLI speaks the same protocol:
 
 ```bash
-ai-browser status                                   # running? pid / port / tabs
-ai-browser call ui.list_tabs
-ai-browser call ui.get_tree '{"subset":"interactive"}'
-ai-browser call ui.navigate '{"url":"https://example.com"}'
-echo '{"url":"https://example.com"}' | ai-browser call ui.navigate -
+bface status                                   # running? pid / port / tabs
+bface call ui.list_tabs
+bface call ui.get_tree '{"subset":"interactive"}'
+bface call ui.navigate '{"url":"https://example.com"}'
+echo '{"url":"https://example.com"}' | bface call ui.navigate -
 ```
 
 `call` prints the raw `result` as one line of JSON (pipe it into `jq`), exits `0` on success,
 `1` when the call failed, `2` on a bad command line. `--port`, `--timeout`, `--pretty` are available.
 
-So there are three doors to one implementation — MCP stdio (`ai-browser mcp`), JSON-RPC over
+So there are three doors to one implementation — MCP stdio (`bface mcp`), JSON-RPC over
 WebSocket, and this CLI. None of them is a separate code path.
 
 | Method | Purpose | Maps to |
@@ -996,7 +997,7 @@ not emit at all on document requests (page-initiated `fetch` does), added at the
 Ask the app instead of guessing:
 
 ```bash
-node bin/ai-browser.cjs call ui.server_info   # → identity: {user_agent, chrome_version, platform,
+node bin/bface.cjs call ui.server_info   # → identity: {user_agent, chrome_version, platform,
 #   platform_version, brands[], brands_mode, identity_override, navigation_hints_bridge,
 #   override_applied_tabs[]}
 ```
@@ -1006,7 +1007,7 @@ a *pure* `Chrome/130.0.0.0` string with `Google Chrome` in the brand list — i.
 official Chrome. Google then holds you to Chrome's browser-layer attestation (`window.chrome`'s Gaia
 bindings plus the install state), which an Electron shell cannot produce, and the sign-in page
 answers `/v3/signin/rejected?rrk=46`. The closer you impersonate, the harder the verdict. The UA now
-carries our own product token (`ai-browser/2.5.2` — Edge sends `Edg/`, Vivaldi sends `Vivaldi/`, for
+carries our own product token (`BFace/2.5.2` — Edge sends `Edg/`, Vivaldi sends `Vivaldi/`, for
 exactly this reason) and the brand list reports `Chromium` only. We *are* Chromium; that is true. Same
 machine, same account, same email-only submission: the server now continues to the password step.
 `AI_BROWSER_BRANDS=chrome` and `AI_BROWSER_IDENTITY=0` exist only to re-run either arm of that
@@ -1323,7 +1324,7 @@ the single source for `evaluate` limits, enforced identically on both transports
 |---|---|
 | Agents | Any MCP stdio client; alternatively raw WS from any language |
 | Node | ≥ 18 |
-| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** have supported run paths. Prebuilt installers are published when available; check the [Releases page](https://github.com/Glittering/ai-browser/releases) for the assets provided for each release. If no matching installer is available, use the npm launcher. Windows has a real-machine install/uninstall and e2e test path; CI runs unit tests on macOS only, so Windows is not automatically re-checked for every release. |
+| OS | **macOS (arm64)**, **Windows (x64)** and **Linux** have supported run paths. Prebuilt installers are published when available; check the [Releases page](https://github.com/Glittering/BFace/releases) for the assets provided for each release. If no matching installer is available, use the npm launcher. Windows has a real-machine install/uninstall and e2e test path; CI runs unit tests on macOS only, so Windows is not automatically re-checked for every release. |
 | Page frameworks | React / Vue / Angular / vanilla DOM — element locating is DOM-based, not framework-based |
 | Editors | Rich editors driven through trusted input rather than per-framework code paths |
 | Page types | Static and SPA; dynamic updates observable via the tree, `dom_change` / `state_changed` events |
@@ -1336,7 +1337,7 @@ Issues and PRs are welcome, especially reproduction cases where the semantic tre
 those are the most useful bug reports this project can get.
 
 Questions, "the tree got this page wrong" reports, and agent run logs are best posted in
-[GitHub Discussions](https://github.com/Glittering/ai-browser/discussions) — that is where the most
+[GitHub Discussions](https://github.com/Glittering/BFace/discussions) — that is where the most
 useful feedback for this project tends to land.
 
 What we try to hold the line on:

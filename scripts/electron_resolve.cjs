@@ -8,7 +8,7 @@
 //    plain `npm install`, `npm install -g`, and `npx` on npm >= 11 —
 //    require('electron') throws "Electron failed to install correctly".
 //    Making the postinstall a hard requirement would break every MCP client's
-//    `npx -y @glittering0717/ai-browser mcp`.
+//    `npx -y @glittering0717/bface mcp`.
 //
 // ② Even when install.js runs, its extract-zip/yauzl pipeline silently
 //    truncates on Node 26 (observed: 21 of 255 entries, exit code 0, no
@@ -52,7 +52,7 @@ function resolveElectronBinary(opts = {}) {
     electronVersion = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')).version;
   } catch (e) {
     throw new Error(
-      'the "electron" package is not installed — the @glittering0717/ai-browser ' +
+      'the "electron" package is not installed — the @glittering0717/bface ' +
       'installation is incomplete. Reinstall the package. Underlying error: ' + e.message
     );
   }
@@ -61,13 +61,13 @@ function resolveElectronBinary(opts = {}) {
   if (!fs.existsSync(installer)) {
     throw new Error(
       `electron's installer is missing (${installer}) — the package install is corrupt. ` +
-      'Reinstall @glittering0717/ai-browser.'
+      'Reinstall @glittering0717/bface.'
     );
   }
 
-  log('[ai-browser] Electron binary missing (npm 11+ skips dependency install scripts by default).');
-  log('[ai-browser] Preparing the Electron engine now (~100 MB download, once). Slow network? Set:');
-  log('[ai-browser]   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/');
+  log('[bface] Electron binary missing (npm 11+ skips dependency install scripts by default).');
+  log('[bface] Preparing the Electron engine now (~100 MB download, once). Slow network? Set:');
+  log('[bface]   ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/');
 
   const env = { ...process.env };
   // If we ourselves are running under an Electron-as-Node shim, the installer
@@ -93,8 +93,8 @@ function resolveElectronBinary(opts = {}) {
   // Step 2: verify. extract-zip can silently leave a partial app bundle.
   let resolved = tryReadElectronPath();
   if (!resolved || !installLooksComplete(electronDir)) {
-    log('[ai-browser] The official installer left a partial app bundle (known extract-zip issue on newer Node).');
-    log('[ai-browser] Re-extracting with the native system archiver…');
+    log('[bface] The official installer left a partial app bundle (known extract-zip issue on newer Node).');
+    log('[bface] Re-extracting with the native system archiver…');
     nativeReextract({ electronDir, electronVersion, env, log });
     resolved = tryReadElectronPath();
   }
@@ -225,7 +225,7 @@ function nativeReextract({ electronDir, electronVersion, env, log }) {
     try {
       run('unzip', ['-q', '-o', zip, '-d', dist]);
     } catch (e) {
-      log(`[ai-browser] unzip unavailable (${e.message}), trying tar…`);
+      log(`[bface] unzip unavailable (${e.message}), trying tar…`);
       run('tar', ['-xf', zip, '-C', dist]);
     }
   }

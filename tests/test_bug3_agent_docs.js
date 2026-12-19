@@ -4,7 +4,7 @@
 // 背景（2026-10-28 修完 Bug 1 / Bug 2 后自查）：
 //   · src/main/mcp_tools.js 的 browse_tabs **顶层** description 已改写；
 //   · src/main/mcp_server.js 的 switch handler 已改传 show；
-//   · skills/ai-browser/references/tasks.md 已改写；
+//   · skills/bface/references/tasks.md 已改写；
 //   · ……
 // 但 agent 真正会读到的另一层 —— **schema 里 op property 的 description**，
 // 以及 agent 常会优先读的 **README.md / llms-install.md** —— 仍停留在旧规则：
@@ -133,7 +133,7 @@ describe('安装文档必须声明 MCP 是必配项（2026-11-29）', () => {
 // 根本到不了 agent，只能靠技能副本和兜底指令。四份 agent-facing 文档都钉住。
 describe('所有 agent 文档必须声明 MCP 是必配项（不分客户端）', () => {
   it('DOC-MCP-5: SKILL.md（所有客户端共享的技能副本）要有"没工具 = MCP 没配"的判据', () => {
-    const skill = read('skills/ai-browser/SKILL.md');
+    const skill = read('skills/bface/SKILL.md');
     expect(skill, '技能没说清"工具不在 = MCP 没配"').toMatch(/工具不在 = MCP 没配/);
     expect(skill, '技能没要求用户注册 MCP').toMatch(/要求用户注册 MCP/);
     expect(skill, '技能没禁止退回电脑操作工具').toMatch(/别用电脑操作工具凑合/);

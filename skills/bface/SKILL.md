@@ -1,34 +1,34 @@
 ---
-name: ai-browser
+name: bface
 description: >-
-  ai-browser —— 真实、可见、带登录态、跑 JS、人可随时接管的浏览器。
-  触发词：要打开网址、要操作网站。反过来——不打开网址（本地文件、命令、代码、纯写作、跑测试）就别用我。
+  BFace（双面，旧名 ai-browser）—— 真实、可见、带登录态、跑 JS、人可随时接管的浏览器。
+  触发词：BFace、双面、bface、ai-browser、要打开网址、要操作网站。反向——不打开网址就别用我。
 ---
 
-# ai-browser
+# BFace（双面）· bface
 
 ## 兄弟技能
 
-- 发文（CSDN/知乎/掘金）→ `content-publish` 技能
-- 读文章正文 → `read-webpage` 技能
+- 发文（CSDN/知乎/掘金）→ `content-publish`
+- 读文章正文 → `read-webpage`
 
 ## 顺序：读树 → 点 id
 
 ```
 browse_navigate {"url":"https://example.com"}
-browse_get_tree {"subset":"interactive"}  // 先这个形态，不够再 full
-browse_act {"action":"click","target":"e:a-3"} // target 只认树里的 id，传文字报 target_not_found
-browse_fill {"field":"商品标题","value":"新标题"}  // 改字段首选：按名字填，回读 matched
+browse_get_tree {"subset":"interactive"}  // 不够再 full
+browse_act {"action":"click","target":"e:a-3"} // target 只认树里的 id
+browse_fill {"field":"商品标题","value":"新标题"}  // 改字段首选：回读 matched
 ```
 
 改字段**首选 `fill`**：键形+blur+回读，`matched:false` 即没存上。
 **别用** `evaluate` 的 `el.value=`/`el.click()` 或外部电脑工具改 DOM：
 绕过合成事件，看着变了、提交的仍是旧值（见 `references/hard-pages.md`）。
 
-工具不在 = MCP 没配：要求用户注册 MCP（llms-install.md），**别用电脑操作工具凑合**。CLI 可应急（`browse_`→`ui.`）：
+工具不在 = MCP 没配：要求用户注册 MCP（llms-install.md），**别用电脑操作工具凑合**。CLI 应急（`browse_`→`ui.`）：
 
 ```
-ai-browser call ui.get_tree '{"subset":"interactive"}'
+bface call ui.get_tree '{"subset":"interactive"}'   # 旧名 ai-browser 同效
 ```
 
 ## 你的标签组

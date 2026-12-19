@@ -1,16 +1,16 @@
-# AI Browser — agent 接入
+# BFace（双面）— agent 接入
 
 ## 先别贴这份文件
 
 ```bash
-npx -y @glittering0717/ai-browser skill install
+npx -y @glittering0717/bface skill install
 ```
 
 装一次，之后**每次新会话自动发现**这些技能，不用重新教、也不用把下面内容粘进 system prompt：
 
 | 技能 | 干什么 |
 |---|---|
-| `ai-browser` | 最小循环、卡住时反应、难搞页面 |
+| `bface` | 最小循环、卡住时反应、难搞页面 |
 | `content-publish` | 发文到 CSDN / 知乎 / 掘金 |
 | `read-webpage` | 读正文并总结 |
 
@@ -23,7 +23,7 @@ MCP 初始化会给客户端一段 `instructions`（我是谁、何时用我、�
 贴进 `CLAUDE.md` / `AGENTS.md`；其余查技能 `references/`。
 
 ```text
-我可以用 ai-browser 操作一个真实可见的浏览器（MCP: browse_* 工具）。
+我可以用 BFace（双面）操作一个真实可见的浏览器（MCP: browse_* 工具）。
 **先确认 browse_* 在工具清单里**：没有 = MCP 没配，要求用户配；别用电脑操作凑合：不触发页面事件，保存旧值。
 
 循环：browse_navigate {url} → browse_get_tree {subset:"interactive"} 取节点 id →
@@ -55,10 +55,10 @@ browse_network 看请求；怀疑掉登录 → browse_auth_state；都不是 →
 
 | 想知道 | 读 |
 |---|---|
-| 失败排查顺序、四条别做、省 token 读树参数 | `skills/ai-browser/references/troubleshooting.md` |
-| canvas / 富文本 / 跨进程 iframe / 上传 | `skills/ai-browser/references/hard-pages.md` |
-| 抓请求、从页面取结构化数据 | `skills/ai-browser/references/network.md` |
-| 登录、表单、多标签、证明生效 | `skills/ai-browser/references/tasks.md` |
+| 失败排查顺序、四条别做、省 token 读树参数 | `skills/bface/references/troubleshooting.md` |
+| canvas / 富文本 / 跨进程 iframe / 上传 | `skills/bface/references/hard-pages.md` |
+| 抓请求、从页面取结构化数据 | `skills/bface/references/network.md` |
+| 登录、表单、多标签、证明生效 | `skills/bface/references/tasks.md` |
 | 全部参数 | 工具 `inputSchema`（每轮都在） |
 
 ## 配置 MCP 服务器
@@ -66,9 +66,11 @@ browse_network 看请求；怀疑掉登录 → browse_auth_state；都不是 →
 见 `examples/mcp-config.json`，或：
 
 ```json
-{ "mcpServers": { "ai-browser": {
-  "command": "npx", "args": ["-y", "@glittering0717/ai-browser", "mcp"]
+{ "mcpServers": { "bface": {
+  "command": "npx", "args": ["-y", "@glittering0717/bface", "mcp"]
 } } }
 ```
+
+旧名兼容：`ai-browser` 命令/包/MCP 名仍可用。
 
 浏览器由 agent 在第一次调用时自己拉起，不需要你手动开。

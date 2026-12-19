@@ -21,7 +21,7 @@ const require = createRequire(import.meta.url);
 const skill = require('../scripts/skill.cjs');
 const pkg = require('../package.json');
 
-const SKILL = 'ai-browser';
+const SKILL = 'bface';
 const MARKER = skill.MARKER;
 
 function freshTarget() {

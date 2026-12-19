@@ -17,7 +17,7 @@ import runtimeIdentity from '../src/shared/runtime_identity.cjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
-const BIN = join(ROOT, 'bin', 'ai-browser.cjs');
+const BIN = join(ROOT, 'bin', 'bface.cjs');
 
 let server;
 let pm;
@@ -63,7 +63,7 @@ afterAll(async () => {
   if (server) server.close();
 });
 
-describe('ai-browser call', () => {
+describe('bface call', () => {
   it('CLI-1: 无参数方法 → stdout 只有那一行 JSON，退出码 0', async () => {
     const r = await run(['call', 'ui.list_tabs', '--port', port]);
     expect(r.code).toBe(0);
@@ -102,7 +102,7 @@ describe('ai-browser call', () => {
   it('CLI-6: 不给方法名 → 用法说明，退出码 2', async () => {
     const r = await run(['call', '--port', port]);
     expect(r.code).toBe(2);
-    expect(r.stderr).toMatch(/usage: ai-browser call/);
+    expect(r.stderr).toMatch(/usage: bface call/);
   });
 
   it('CLI-7: 服务端返回 JSON-RPC error → 退出码 1，原因透传不吞', async () => {

@@ -11,7 +11,7 @@
 名字后面带编号（`Trae` / `Trae #4`）。想让某类任务固定单独占一组，给启动它的
 进程设 `AI_BROWSER_AGENT_SCOPE=<任意短名>`。
 
-命令行（`ai-browser call ...`）不受 8 页上限约束，所有 CLI 调用共用 `Terminal` 组。
+命令行（`bface call ...`）不受 8 页上限约束，所有 CLI 调用共用 `Terminal` 组。
 
 ## 你的工作页从哪来
 
@@ -83,8 +83,8 @@ agent 也能要一份（裸 WS / CLI）：`ui.new_tab {"url":"...","private":tru
 ### 排查与清理
 
 ```
-ai-browser call ui.profile_list                                  # 名字 / partition 尾号 / 页数 / cookie 数 / 创建时间
-ai-browser call ui.profile_delete '{"profile":"shop-a"}'          # 池里没页才允许删；删完同名重开是干净的
+bface call ui.profile_list                                  # 名字 / partition 尾号 / 页数 / cookie 数 / 创建时间
+bface call ui.profile_delete '{"profile":"shop-a"}'          # 池里没页才允许删；删完同名重开是干净的
 ```
 
 错误码：`invalid_profile`（空名 / 超 32 码点 / 含控制字符、空格或路径分隔符）、

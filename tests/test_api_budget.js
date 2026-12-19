@@ -163,7 +163,7 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
   });
 
   it('S-3: 入口 SKILL.md 不超预算（冷启动成本闸门）', () => {
-    const entry = join(skillsRoot, 'ai-browser', 'SKILL.md');
+    const entry = join(skillsRoot, 'bface', 'SKILL.md');
     // 按发布形态（LF）计字节：CRLF 检出的 \r 不是内容，不该吃掉预算。
     const bytes = Buffer.byteLength(readFileSync(entry, 'utf8').replace(/\r\n/g, '\n'));
     console.log(`\n  入口 SKILL.md ${bytes} B ≈ ${Math.round(bytes / 1.9)} token（预算 ${ENTRY_BUDGET_BYTES} B）`);
@@ -173,7 +173,7 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
   });
 
   it('S-4: 入口里链接的 references 必须真实存在（死链会让 agent 卡在半路）', () => {
-    const entryDir = join(skillsRoot, 'ai-browser');
+    const entryDir = join(skillsRoot, 'bface');
     const md = readFileSync(join(entryDir, 'SKILL.md'), 'utf8');
     const links = [...md.matchAll(/references\/[\w.-]+\.md/g)].map((m) => m[0]);
     expect(links.length, '入口没有指向任何 reference，深层知识无处可去').toBeGreaterThan(0);
@@ -196,7 +196,7 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
     // 它读技能 → 照技能里的名字调工具 → 名字不存在 → 它无法区分"工具名写错了"
     // 和"MCP 没挂上"，最后花了大量 token 去翻 mcp.json 也得不出结论。
     // 弱模型没有"猜一下正确名字"的能力，所以技能里**不许出现不存在的工具名**。
-    const entryDir = join(skillsRoot, 'ai-browser');
+    const entryDir = join(skillsRoot, 'bface');
     const files = [join(entryDir, 'SKILL.md')];
     const refDir = join(entryDir, 'references');
     if (existsSync(refDir)) {
@@ -225,7 +225,7 @@ describe('技能包：能否被客户端"装一次、之后自动发现"', () =>
     const real = new Set([...wsSrc.matchAll(/case '(ui\.[a-z_]+)'/g)].map((m) => m[1]));
     expect(real.size, 'ws_server.js 里一个 ui.* 都没解析到，正则失效了').toBeGreaterThan(20);
 
-    const entryDir = join(skillsRoot, 'ai-browser');
+    const entryDir = join(skillsRoot, 'bface');
     const files = [join(entryDir, 'SKILL.md')];
     const refDir = join(entryDir, 'references');
     if (existsSync(refDir)) {

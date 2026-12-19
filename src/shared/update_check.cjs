@@ -8,8 +8,8 @@
 // 只提示正式版（latest 带 prerelease 一律不提示）；当前版本若比 latest 新
 // （例如本地开发版 3.3.0 对 npm 的 3.2.0）按"已是最新"处理，不降级提示。
 
-const REGISTRY_LATEST_URL = 'https://registry.npmjs.org/@glittering0717%2Fai-browser/latest';
-const RELEASES_URL = 'https://github.com/Glittering/ai-browser/releases/latest';
+const REGISTRY_LATEST_URL = 'https://registry.npmjs.org/@glittering0717%2Fbface/latest';
+const RELEASES_URL = 'https://github.com/Glittering/BFace/releases/latest';
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
 

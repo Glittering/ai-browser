@@ -58,9 +58,9 @@ describe('在线更新检测纯判据', () => {
   });
 
   it('U-6 数据源与下载地址是写死的官方 HTTPS 常量', () => {
-    expect(U.REGISTRY_LATEST_URL).toBe('https://registry.npmjs.org/@glittering0717%2Fai-browser/latest');
-    expect(U.RELEASES_URL).toBe('https://github.com/Glittering/ai-browser/releases/latest');
+    expect(U.REGISTRY_LATEST_URL).toBe('https://registry.npmjs.org/@glittering0717%2Fbface/latest');
+    expect(U.RELEASES_URL).toBe('https://github.com/Glittering/BFace/releases/latest');
     expect(U.REGISTRY_LATEST_URL.startsWith('https://')).toBe(true);
-    expect(U.RELEASES_URL.startsWith('https://github.com/Glittering/ai-browser/')).toBe(true);
+    expect(U.RELEASES_URL.startsWith('https://github.com/Glittering/BFace/')).toBe(true);
   });
 });

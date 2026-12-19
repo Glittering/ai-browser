@@ -3,7 +3,7 @@ name: read-webpage
 description: >-
   read-webpage —— 只在「要把一整篇文章的正文取出来」时用我：标题 + 段落，新闻/博客/公众号/掘金这类页面。
   触发词：读这篇文章、看看这篇、帮我读一下、这页讲了啥、这篇写的是什么、提取正文、翻译这页、总结这篇。
-  不适用：读控件 / 按钮 / 少量文本 → browse_get_tree；要交互（登录 / 表单 / 评论 / 发布）→ ai-browser 主循环。
+  不适用：读控件 / 按钮 / 少量文本 → browse_get_tree；要交互（登录 / 表单 / 评论 / 发布）→ bface 主循环。
 ---
 
 # 网页正文提取（read-webpage）
@@ -49,9 +49,9 @@ description: >-
 
 ## 不适用（交给谁）
 - 只要读控件 / 标签 / 按钮 / 少量文本 → `browse_get_tree`，不要提正文
-- 目的是交互（登录、填表、评论、发布）→ 回 `ai-browser` 的主循环
-- 要的是接口返回的 JSON，而不是页面上的字 → `ai-browser` 的 `references/network.md`
-- 页面根本还没打开、不知道在哪 → 先用 `browse_navigate` 过去（`ai-browser` 主循环）
+- 目的是交互（登录、填表、评论、发布）→ 回 `bface` 的主循环
+- 要的是接口返回的 JSON，而不是页面上的字 → `bface` 的 `references/network.md`
+- 页面根本还没打开、不知道在哪 → 先用 `browse_navigate` 过去（`bface` 主循环）
 
 ## 技术边界
 - 只用于"正文文章"。登录框、评论、表格、导航等非文章内容走 `browse_get_tree` / `browse_act`。

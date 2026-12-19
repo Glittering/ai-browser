@@ -4,6 +4,8 @@
 
 BFace（双面）让 Agent 操作真实网站，而不是只在无头环境里跑脚本。Agent 通过结构化语义树理解页面、通过浏览器输入执行操作；遇到二维码登录、2FA 或需要人工确认的步骤，你可以直接使用同一个浏览器窗口，完成后 Agent 继续使用同一份会话。
 
+> 旧名兼容：项目原名为 `ai-browser`，自 v3.5.0 起统一更名为 **BFace（双面）**；旧 npm 包 `@glittering0717/ai-browser`、CLI 命令 `ai-browser` 与旧 MCP 配置名仍可正常调用。
+
 ## 它解决什么问题
 
 - **登录态持续存在**：浏览器 Profile 和网站会话可以跨任务保留，不必每次从零登录。
@@ -22,15 +24,15 @@ BFace（双面）让 Agent 操作真实网站，而不是只在无头环境里�
 先将 MCP server 配置加入你的客户端：
 
 ```bash
-npx -y @glittering0717/ai-browser mcp
+npx -y @glittering0717/bface mcp
 ```
 
 然后把 MCP server 注册进你的客户端（Claude Code / Cursor / Codex 同理）：
 
 ```json
-{ "mcpServers": { "ai-browser": {
+{ "mcpServers": { "bface": {
   "command": "npx",
-  "args": ["-y", "@glittering0717/ai-browser", "mcp"]
+  "args": ["-y", "@glittering0717/bface", "mcp"]
 } } }
 ```
 
@@ -40,7 +42,7 @@ npx -y @glittering0717/ai-browser mcp
 | 客户端 | 配置位置 |
 |---|---|
 | Claude Desktop | 设置 → 开发者 → 编辑配置（`claude_desktop_config.json`） |
-| Claude Code | `claude mcp add ai-browser -- npx -y @glittering0717/ai-browser mcp` |
+| Claude Code | `claude mcp add bface -- npx -y @glittering0717/bface mcp` |
 | Cursor | `~/.cursor/mcp.json`（或项目内 `.cursor/mcp.json`） |
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers]` 段 |
 | Cline / Roo | 扩展设置 → MCP Servers → Add，粘贴上面的 JSON |
@@ -61,13 +63,13 @@ npx -y @glittering0717/ai-browser mcp
 **30 秒验证**：新会话里让 agent 列出浏览器工具，应该看到 `browse_navigate` / `browse_get_tree` /
 `browse_act` / `browse_fill`（共 18 个）。如果只看到通用的电脑操作 / 截图工具，说明这个 agent
 没连上 MCP——回上面查配置并新开会话。如果你的客户端有按 agent 勾选工具的开关，也要确认
-`ai-browser` 已勾选。
+`bface`（旧名 `ai-browser` 仍兼容）已勾选。
 
 国内网络下载 Electron 慢的话，加镜像：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。
 
-如果 [Releases](https://github.com/Glittering/ai-browser/releases) 提供适合你设备架构的 macOS `.dmg`，可以直接下载安装，不必单独安装 Node.js；但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。不同版本提供的安装包可能不同，请以对应 Release 的实际附件为准。
+如果 [Releases](https://github.com/Glittering/BFace/releases) 提供适合你设备架构的 macOS `.dmg`，可以直接下载安装，不必单独安装 Node.js；但 MCP 的 npx 桥接依然需要，它负责把服务器注册进客户端。不同版本提供的安装包可能不同，请以对应 Release 的实际附件为准。
 
-Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附带 Windows 安装包，可下载对应的 x64 安装程序；若没有提供安装包，则使用下面的 npm 启动方式。具体以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准。
+Windows x64：项目维护 Windows 构建与测试路径。若某个 Release 附带 Windows 安装包，可下载对应的 x64 安装程序；若没有提供安装包，则使用下面的 npm 启动方式。具体以 [Releases 页面](https://github.com/Glittering/BFace/releases) 的实际附件为准。
 
 ## 5 分钟跑第一个任务
 
@@ -279,8 +281,8 @@ Chromium 130 里没有 `Emulation.setPageVisibilityOverride` 这条命令。顺�
 
 ```bash
 # 裸 WS / CLI 同一个能力
-ai-browser call ui.new_tab '{"url":"https://example.com","profile":"shop-a"}'
-ai-browser call ui.profile_list
+bface call ui.new_tab '{"url":"https://example.com","profile":"shop-a"}'
+bface call ui.profile_list
 ```
 
 不传 `profile` 就走你现在这份登录态（`public`）—— 老调用一个字没变，升级不会掉登录。
@@ -321,7 +323,7 @@ agent 用 `browse_tabs {"op":"new","profile":"a1"}`，裸 WS / CLI 用 `ui.new_t
 ## 后台运行（跟无头一样无感知）
 
 ```bash
-AI_BROWSER_START_HIDDEN=1 npx -y @glittering0717/ai-browser   # 起来但不出窗口
+AI_BROWSER_START_HIDDEN=1 npx -y @glittering0717/bface   # 起来但不出窗口
 ```
 
 窗口隐藏/最小化时，读树、点击、输入、滚动、上传、下载、应答对话框、抓包、截图、白屏自检
@@ -335,7 +337,7 @@ agent 的任务一点不受影响。
 
 ## 诚实边界（请先看这里）
 
-- **平台与安装包状态**：macOS arm64、Windows x64 和 Linux 均有运行路径。预编译安装包会按平台和发布情况提供，请以 [Releases 页面](https://github.com/Glittering/ai-browser/releases) 的实际附件为准；没有对应安装包时使用 npm 启动方式。Windows 有真机安装/卸载和 e2e 测试路径，但 CI 目前只在 macOS 执行单测，因此 Windows 不会随每个版本自动复测。
+- **平台与安装包状态**：macOS arm64、Windows x64 和 Linux 均有运行路径。预编译安装包会按平台和发布情况提供，请以 [Releases 页面](https://github.com/Glittering/BFace/releases) 的实际附件为准；没有对应安装包时使用 npm 启动方式。Windows 有真机安装/卸载和 e2e 测试路径，但 CI 目前只在 macOS 执行单测，因此 Windows 不会随每个版本自动复测。
 - 首次启动要准备 ~110MB Electron 引擎
 - WebSocket 控制端口只绑 `127.0.0.1`，**且没有鉴权**——不要转发这个端口，不要在不可信网络里暴露
 - canvas 捕获默认关闭（见上）
@@ -351,7 +353,7 @@ agent 的任务一点不受影响。
 
 最想要的输入不是 star，是**日志**。
 
-跑不通的时候，别急着关掉——把 `browse_errors` 的输出或贴到 [GitHub Discussions](https://github.com/Glittering/ai-browser/discussions)，那才是让这个项目变好的地方。
+跑不通的时候，别急着关掉——把 `browse_errors` 的输出或贴到 [GitHub Discussions](https://github.com/Glittering/BFace/discussions)，那才是让这个项目变好的地方。
 
 ### 站点弹滑块验证 / "此浏览器可能不安全"
 
@@ -372,7 +374,7 @@ UA + UA-CH 元数据走 CDP；Accept-Language 只给干净的首选列表（不�
 宣称"我是 Chrome 官方版"。Google 会照这个宣称去验 Chrome 浏览器层的自证
 （`window.chrome` 那几个 Gaia 绑定 + 安装态），Electron 壳给不出，于是登录页直接
 `/v3/signin/rejected?rrk=46`。**冒名越像，判得越死。** 现在 UA 里带自家 token
-（`ai-browser/2.5.2`，Edge 带 `Edg/`、Vivaldi 带 `Vivaldi/` 是同一个道理），品牌只报
+（`BFace/2.5.2`，Edge 带 `Edg/`、Vivaldi 带 `Vivaldi/` 是同一个道理），品牌只报
 `Chromium`——我们是 Chromium 内核，这是真话——同一台机器、同一个账号、同样只输邮箱，
 服务端就从"拒绝"变成了正常进密码步。
 
@@ -382,7 +384,7 @@ rrk=46）、`AI_BROWSER_IDENTITY=0`（整层不覆盖，回到内核原生身份
 别猜，直接问：
 
 ```bash
-node bin/ai-browser.cjs call ui.server_info
+node bin/bface.cjs call ui.server_info
 # → identity: {user_agent, chrome_version, platform, platform_version, brands[],
 #              brands_mode, identity_override, navigation_hints_bridge,
 #              override_applied_tabs[]}
@@ -425,4 +427,4 @@ node bin/ai-browser.cjs call ui.server_info
 所以栏会闪回。现在加载中显示请求中的地址；`ui.list_tabs` 把同一件事放在
 **`pending_url`** 字段而不是 `url`——写进 `url` 会让 agent 以为已经到达，转头去读上一页的 DOM。
 
-仓库：https://github.com/Glittering/ai-browser · MIT
+仓库：https://github.com/Glittering/BFace · MIT

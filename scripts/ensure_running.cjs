@@ -5,7 +5,7 @@
 //
 // 原来这段只活在 mcp_server.js 里（ensureElectronRunning）。后果是：
 //   • 走 MCP 的 agent：浏览器没开也能用（服务端自动拉起）；
-//   • 走 CLI 的 agent：连不上只会看到 "先 ai-browser start" —— 得学两步。
+//   • 走 CLI 的 agent：连不上只会看到 "先 bface start" —— 得学两步。
 // 而「装完就能用」要求的是**一条命令**。所以把拉起逻辑挪到共享模块，
 // 两个壳调用同一份实现（与项目一贯的"一套实现、多个薄壳"对齐）。
 //
@@ -145,12 +145,12 @@ async function ensureRunning(opts = {}) {
     } catch (e) {
       throw new Error(
         `could not locate the Electron binary: ${e.message}\n`
-        + '  fix: run `npm install` once inside the ai-browser package (this also downloads Chromium).'
+        + '  fix: run `npm install` once inside the BFace package (this also downloads Chromium).'
       );
     }
   }
 
-  log(`[ensure] port ${port} not listening — starting ai-browser`);
+  log(`[ensure] port ${port} not listening — starting BFace（双面）`);
 
   // —— 第一轮：直接 spawn（Linux/Windows 的正常路径，macOS 也先试这个）——
   const env = { ...process.env, AI_BROWSER_LAUNCHED_BY_AGENT: '1' };
@@ -209,7 +209,7 @@ function buildFailureMessage({ port, earlyExit, lsTried }) {
   lines.push(
     '  common causes:',
     '    • ELECTRON_RUN_AS_NODE is set in the environment (unset it)',
-    '    • Chromium sandbox is blocked inside a container/sandbox — launch once from a normal terminal: `ai-browser start`',
+    '    • Chromium sandbox is blocked inside a container/sandbox — launch once from a normal terminal: `bface start`',
     '    • Chromium binary missing or partially extracted — `npm install` in the ai-browser package',
     '    • a stale lock: another instance owns this userData dir (quit it, or use --port for a separate profile)'
   );

@@ -1,10 +1,11 @@
 {
-  "name": "@glittering0717/ai-browser",
+  "name": "@glittering0717/bface",
   "productName": "BFace",
   "version": "3.4.0",
   "description": "BFace（双面） — a real, visible browser shared by humans and AI agents. Semantic MCP control.",
   "main": "src/main/index.js",
   "bin": {
+    "bface": "bin/bface.cjs",
     "ai-browser": "bin/ai-browser.cjs"
   },
   "files": [
@@ -27,16 +28,18 @@
     "name": "Glittering",
     "url": "https://github.com/Glittering"
   },
-  "homepage": "https://github.com/Glittering/ai-browser#readme",
+  "homepage": "https://github.com/Glittering/BFace#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Glittering/ai-browser.git"
+    "url": "git+https://github.com/Glittering/BFace.git"
   },
   "bugs": {
-    "url": "https://github.com/Glittering/ai-browser/issues"
+    "url": "https://github.com/Glittering/BFace/issues"
   },
-  "mcpName": "io.github.Glittering/ai-browser",
+  "mcpName": "io.github.Glittering/BFace",
   "keywords": [
+    "bface",
+    "双面",
     "ai",
     "ai-agent",
     "browser",

@@ -3,7 +3,7 @@ name: content-publish
 description: >-
   content-publish —— 只在「要把内容提交到某个平台」时用我：CSDN / 知乎 / 掘金 / 公众号 / 其它博客社区。
   触发词：发布到、发到、发博客、发帖、发一篇、投稿、发出去、上传到平台、帮我发。
-  不适用：只编辑不提交 → ai-browser 的 browse_act；只读文章 → read-webpage 技能。
+  不适用：只编辑不提交 → bface 的 browse_act；只读文章 → read-webpage 技能。
 ---
 
 # 内容发布 / 提交流程（content-publish）
@@ -58,8 +58,8 @@ description: >-
 ## 不适用（交给谁）
 - 只是编辑已有页面、不提交 → `browse_navigate` / `browse_act`，不需要发布校验
 - 只是读一篇文章 → `read-webpage` 技能
-- 还不知道正文从哪来（要先抓文章内容）→ 先用 `ai-browser` 取，再回来发布
-- 目标是某个接口而不是页面 → `ai-browser` 的 `references/network.md`
+- 还不知道正文从哪来（要先抓文章内容）→ 先用 `bface` 取，再回来发布
+- 目标是某个接口而不是页面 → `bface` 的 `references/network.md`
 
 ## 操作边界
 - skill 不保存账号/密码，登录与验证码需用户配合。

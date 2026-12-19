@@ -50,7 +50,7 @@ const { ensureRunning, checkPort } = ensureMod;
 // fails to connect triggers `ensureRunning`, which starts Electron on demand.
 //
 // 2026-10-20: the launch logic moved to scripts/ensure_running.cjs so the CLI
-// (`ai-browser call` / `ai-browser ensure`) shares ONE implementation with this
+// (`bface call` / `bface ensure`；旧名 `ai-browser` 同样可用) shares ONE implementation with this
 // server. Duplicating it here is what made "install and use" a two-step dance
 // for CLI callers: MCP auto-started the browser, the CLI did not.
 // 这个 MCP 进程的身份 —— 一次 agent 会话一个，进程内所有重连共用。
@@ -149,7 +149,7 @@ async function ensureBrowser() {
 
 function createMcpServer() {
 const server = new Server(
-  { name: 'ai-browser-mcp', version: VERSION },
+  { name: 'BFace', version: VERSION },
   // resources/prompts 声明为空能力：协议要求即使一个都没有也要正常应答这两个
   // list 请求（部分目录扫描器，如 Smithery，会把 "Method not found" 记为健康
   // 检查失败）。能力清单保留声明，客户端据此知道服务端支持该方法族。
@@ -163,7 +163,7 @@ const server = new Server(
 
 // Tool definitions — curated minimal MCP_TOOLS (see mcp_tools.js). Kept small
 // to reduce per-message token cost; low-frequency/flow capabilities live in
-// skills/ (ai-browser + read-webpage / content-publish) and its references/.
+// skills/ (bface + read-webpage / content-publish) and its references/.
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: MCP_TOOLS
 }));
@@ -540,7 +540,7 @@ async function main() {
   // ai-browser even before any browse_* tool was called. Now Electron is brought
   // up on first use, inside wsClient's connection-retry loop (via ensureRunning).
   const listening = await checkPort(ELECTRON_PORT);
-  if (!listening) console.error('[mcp] ai-browser not running — will auto-start on first browse_* call');
+  if (!listening) console.error('[mcp] BFace（双面） not running — will auto-start on first browse_* call');
 
   // 技能漂移提示：package upgrade 不会刷新用户目录里的技能副本，agent 会继续
   // 照着旧说明操作（实测有机器停在 2.1.1 而包已 2.4.1，缺 tabs.md 整节）。
@@ -553,7 +553,7 @@ async function main() {
       console.error(
         `[mcp] skills out of date (${s.target}/${s.skill} ${why})` +
           (stale.length > 1 ? ` and ${stale.length - 1} more` : '') +
-          ' — run `ai-browser skill install` to refresh'
+          ' — run `bface skill install` to refresh'
       );
     }
   } catch {

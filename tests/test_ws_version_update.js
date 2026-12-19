@@ -47,7 +47,7 @@ describe('WS 版本号与在线更新检测接口', () => {
   it('WU-1 ui.server_info 带应用版本号与更新快照', async () => {
     const snap = {
       current: VERSION, latest: '9.9.9', status: 'update', update_available: true,
-      checked_at: '2026-12-17T00:00:00.000Z', release_url: 'https://github.com/Glittering/ai-browser/releases/latest',
+      checked_at: '2026-12-17T00:00:00.000Z', release_url: 'https://github.com/Glittering/BFace/releases/latest',
     };
     const { client } = await start({
       updateChecker: { snapshot: () => snap, check: async () => ({ ok: true, ...snap }) },

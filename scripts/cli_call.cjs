@@ -12,12 +12,12 @@
 // 打出来。所有能力仍然只有一套实现（page_manager），MCP 和 CLI 都是它的薄壳。
 //
 // 用法：
-//   ai-browser call ui.list_tabs
-//   ai-browser call ui.get_tree '{"subset":"interactive"}'
-//   ai-browser call ui.navigate '{"url":"https://example.com"}'
+//   bface call ui.list_tabs
+//   bface call ui.get_tree '{"subset":"interactive"}'
+//   bface call ui.navigate '{"url":"https://example.com"}'
 //   echo '{"url":"https://example.com"}' | ai-browser call ui.navigate -
-//   ai-browser call ui.act '{"action":"click","target":"e:a-1"}'
-//   ai-browser status
+//   bface call ui.act '{"action":"click","target":"e:a-1"}'
+//   bface status
 //
 // 选项：
 //   --port <n>       默认 9223（也读 AI_BROWSER_WS_PORT）
@@ -48,7 +48,7 @@ function parseArgs(argv) {
   }
   if (!out.port || !Number.isFinite(out.port)) {
     // AI_BROWSER_PORT 是 Electron 侧（src/shared/config.js）用的名字，读它才和
-    // "AI_BROWSER_PORT=9701 ai-browser ensure" 这种用法对得上；WS_PORT 是历史别名。
+    // "AI_BROWSER_PORT=9701 bface ensure" 这种用法对得上；WS_PORT 是历史别名。
     const envPort = Number(process.env.AI_BROWSER_PORT ?? process.env.AI_BROWSER_WS_PORT);
     out.port = Number.isFinite(envPort) && envPort > 0 ? envPort : WS_PORT_DEFAULT;
   }
@@ -186,9 +186,9 @@ async function runCall(argv) {
   const opt = parseArgs(argv);
   const method = opt.rest[0];
   if (!method) {
-    process.stderr.write('usage: ai-browser call <method> [json|-] [--port n] [--timeout ms] [--pretty]\n'
-      + '  e.g. ai-browser call ui.list_tabs\n'
-      + '       ai-browser call ui.get_tree \'{"subset":"interactive"}\'\n');
+    process.stderr.write('usage: bface call <method> [json|-] [--port n] [--timeout ms] [--pretty]\n'
+      + '  e.g. bface call ui.list_tabs\n'
+      + '       bface call ui.get_tree \'{"subset":"interactive"}\'\n');
     return 2;
   }
   let params;
@@ -196,7 +196,7 @@ async function runCall(argv) {
     const raw = opt.rest[1] === '-' ? readStdin() : opt.rest[1];
     params = parsePayload(raw);
   } catch (e) {
-    process.stderr.write(`[ai-browser] ${e.message}\n`);
+    process.stderr.write(`[bface] ${e.message}\n`);
     return 2;
   }
   try {
@@ -207,7 +207,7 @@ async function runCall(argv) {
     // 连不上 → 默认把浏览器拉起来再试一次（见文件头"关于自动拉起"）。
     // 只在 connect_failed 时做：方法不存在、参数错这类不该去启动进程。
     if (e.code !== 'connect_failed' || !opt.start) {
-      process.stderr.write(`[ai-browser] ${e.message}\n`);
+      process.stderr.write(`[bface] ${e.message}\n`);
       return 1;
     }
     const { ensureRunning } = require('./ensure_running.cjs');
@@ -216,19 +216,19 @@ async function runCall(argv) {
         port: opt.port,
         log: (m) => process.stderr.write(m + '\n'),
       });
-      if (info.started) process.stderr.write(`[ai-browser] browser started (via ${info.via})\n`);
+      if (info.started) process.stderr.write(`[bface] browser started (via ${info.via})\n`);
       const result = await rpcCall({ port: opt.port, timeout: opt.timeout, method, params });
       printResult(result, opt.pretty);
       return 0;
     } catch (e2) {
       // ensure 的报错已经带原因和下一步；原始连接错误作为补充，别只丢一句 ECONNREFUSED。
-      process.stderr.write(`[ai-browser] ${e2.message}\n`);
+      process.stderr.write(`[bface] ${e2.message}\n`);
       return 1;
     }
   }
 }
 
-/** `ai-browser ensure` — 只负责把浏览器弄到"能连"的状态，不调任何业务方法。 */
+/** `bface ensure` — 只负责把浏览器弄到"能连"的状态，不调任何业务方法。 */
 async function runEnsure(argv) {
   const opt = parseArgs(argv);
   const { ensureRunning } = require('./ensure_running.cjs');
@@ -283,7 +283,7 @@ async function runStatus(argv) {
   }
 }
 
-// stdin 读成字符串（供 `... | ai-browser call ui.navigate -` 用）
+// stdin 读成字符串（供 `... | bface call ui.navigate -` 用）
 function readStdin() {
   try {
     return require('node:fs').readFileSync(0, 'utf8');

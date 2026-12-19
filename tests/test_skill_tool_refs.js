@@ -67,8 +67,8 @@ describe('交接契约：没有 chat 工具（2026-10-31）', () => {
   // 下面两条是**文档闸门**（文本本身就是交付物，grep 是唯一可验的东西），
   // 另两条钉住事实来源，防止"文档说没有、代码里其实有"或反过来。
   const HANDOFF_DOCS = [
-    'skills/ai-browser/SKILL.md',
-    'skills/ai-browser/references/tabs.md',
+    'skills/bface/SKILL.md',
+    'skills/bface/references/tabs.md',
     'llms-install.md',
     'examples/AGENT_INSTRUCTIONS.md',
   ];
@@ -181,7 +181,7 @@ describe('技能的形态（决定弱模型能不能用起来）', () => {
 // POST 出去的还是旧值。原技能只在"点东西"那节写了"只认 id"，没管"改值"，
 // 于是 evaluate 就成了默认近路。光有工具不够，入口得把顺序和禁令写死。
 describe('执行路径的优先级（别让 evaluate 变回默认近路）', () => {
-  const ROOT_DIR = join(ROOT, 'skills/ai-browser');
+  const ROOT_DIR = join(ROOT, 'skills/bface');
   const entry = readFileSync(join(ROOT_DIR, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
   const hard = readFileSync(join(ROOT_DIR, 'references/hard-pages.md'), 'utf8').replace(/\r\n/g, '\n');
   const fallback = readFileSync(join(ROOT, 'examples/AGENT_INSTRUCTIONS.md'), 'utf8').replace(/\r\n/g, '\n');
@@ -223,7 +223,7 @@ describe('执行路径的优先级（别让 evaluate 变回默认近路）', () 
 });
 
 describe('语义级 fill：改字段的首选入口（2026-11-29）', () => {
-  const ROOT_DIR = join(ROOT, 'skills/ai-browser');
+  const ROOT_DIR = join(ROOT, 'skills/bface');
   const entry = readFileSync(join(ROOT_DIR, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
   const hard = readFileSync(join(ROOT_DIR, 'references/hard-pages.md'), 'utf8').replace(/\r\n/g, '\n');
   const fallback = readFileSync(join(ROOT, 'examples/AGENT_INSTRUCTIONS.md'), 'utf8').replace(/\r\n/g, '\n');

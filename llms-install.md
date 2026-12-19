@@ -12,7 +12,7 @@ not screenshots. Input is trusted CDP keyboard/mouse events. A human can use the
 window's mouse and keyboard at any time (login, QR scan, CAPTCHA, payment).
 
 Two equivalent interfaces: **MCP stdio** (18 `browse_*` tools) and a raw WebSocket
-JSON-RPC API at `ws://localhost:9223` (`ui.*` methods). A CLI (`ai-browser call ui.xxx`) speaks
+JSON-RPC API at `ws://localhost:9223` (`ui.*` methods). A CLI (`bface call ui.xxx`) speaks
 the same JSON-RPC; it is an emergency fallback, **not** a substitute for MCP registration — see "Register as an MCP server" below.
 
 ## Requirements
@@ -36,11 +36,11 @@ the same JSON-RPC; it is an emergency fallback, **not** a substitute for MCP reg
 ## Install
 
 For agents (this is also the MCP bridge) — npm package
-[`@glittering0717/ai-browser`](https://www.npmjs.com/package/@glittering0717/ai-browser),
+[`@glittering0717/bface`](https://www.npmjs.com/package/@glittering0717/bface) (canonical name since v3.5.0; former `@glittering0717/ai-browser` package and `ai-browser` CLI alias remain supported),
 no clone needed:
 
 ```bash
-npx -y @glittering0717/ai-browser start
+npx -y @glittering0717/bface start
 ```
 
 The first launch prepares the Electron engine once (~100 MB). npm ≥ 11 skips dependency install
@@ -49,14 +49,14 @@ If the download is slow/fails (common on mainland-China networks), set a mirror 
 of the launch command:
 
 ```bash
-ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npx -y @glittering0717/ai-browser start
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npx -y @glittering0717/bface start
 ```
 
 Alternative — from source:
 
 ```bash
-git clone https://github.com/Glittering/ai-browser.git
-cd ai-browser
+git clone https://github.com/Glittering/BFace.git
+cd BFace
 npm install   # prefix ELECTRON_MIRROR=... if the Electron download is slow
 ```
 
@@ -66,7 +66,7 @@ Verify the binary exists before anything else:
 ls node_modules/electron/dist   # must contain Electron.app (macOS)
 ```
 
-Optional end-to-end check: `npx -y @glittering0717/ai-browser start` (or `npm start` from source) opens
+Optional end-to-end check: `npx -y @glittering0717/bface start` (or `npm start` from source) opens
 a 1280×800 window and logs `BFace WS server listening on ws://localhost:9223`.
 
 ## Fastest path — after MCP is registered
@@ -79,13 +79,13 @@ it still requires you to configure MCP for the agent to run normally. It also st
 itself if needed (idempotent; no separate `start` step):
 
 ```bash
-npm i -g @glittering0717/ai-browser     # or: npm link  (from a source checkout)
-ai-browser call ui.navigate '{"url":"https://example.com"}'
-ai-browser call ui.get_tree '{"subset":"interactive"}'
-ai-browser call ui.act '{"action":"click","target":"e:a-3"}'
+npm i -g @glittering0717/bface     # or: npm link  (from a source checkout)
+bface call ui.navigate '{"url":"https://example.com"}'
+bface call ui.get_tree '{"subset":"interactive"}'
+bface call ui.act '{"action":"click","target":"e:a-3"}'
 ```
 
-No global install? Prefix every command with `npx -y @glittering0717/ai-browser`.
+No global install? Prefix every command with `npx -y @glittering0717/bface`.
 
 Why this matters more than it looks: registering an MCP server passes through **three gates the
 agent does not control** — the config file, a one-time trust/approval for executing a local
@@ -110,9 +110,9 @@ Cline, etc.):
 ```json
 {
   "mcpServers": {
-    "ai-browser": {
+    "bface": {
       "command": "npx",
-      "args": ["-y", "@glittering0717/ai-browser", "mcp"]
+      "args": ["-y", "@glittering0717/bface", "mcp"]
     }
   }
 }
@@ -123,17 +123,17 @@ From-source alternative: `"command": "node"` with the absolute path to
 
 > **Match the version, or nothing lines up.** The skill shipped in this package documents the
 > tool surface of the *same* version. Before pasting `npx` above, compare
-> `npm view @glittering0717/ai-browser version` with this repo's `package.json`. If they differ
+> `npm view @glittering0717/bface version` with this repo's `package.json`. If they differ
 > (they have: npm 1.3.1 vs repo 2.0.0), use the from-source form with the source path — a 1.x
 > server behind a 2.x skill means every tool name and parameter in the skill is wrong, and a
 > small model cannot tell that apart from "the MCP server is down". A concrete field report:
 > a 35B local model spent a long session concluding "the skill is installed but the MCP server
 > is not mounted", correctly diagnosing a missing config entry while the real trap was that
-> nothing had been registered at all — see the `ai-browser` entry in the client's `mcp.json`.
+> nothing had been registered at all — see the `bface` entry in the client's `mcp.json`.
 >
 > **Emergency only (MCP still must be registered):** the CLI speaks the same JSON-RPC without registration:
-> `ai-browser status`, `ai-browser call ui.navigate '{"url":"..."}'`. Installing the package
-> globally (`npm i -g @glittering0717/ai-browser`) puts that binary on PATH; from a source
+> `bface status`, `bface call ui.navigate '{"url":"..."}'`. Installing the package
+> globally (`npm i -g @glittering0717/bface`) puts that binary on PATH; from a source
 > checkout, `npm link` does the same. But the agent still needs MCP registered —
 > the CLI is only a bridge for a session that has not picked up the new config yet.
 
@@ -210,10 +210,10 @@ supported path for every agent. The CLI hits the same `page_manager` and is an e
 fallback when the MCP tools are genuinely unavailable, not a reason to skip registration.
 
 ```bash
-ai-browser status                                   # is it running? pid / port / tabs
-ai-browser ensure                                   # start it if needed, then exit
-ai-browser call ui.list_tabs
-ai-browser call ui.navigate '{"url":"..."}'
+bface status                                   # is it running? pid / port / tabs
+bface ensure                                   # start it if needed, then exit
+bface call ui.list_tabs
+bface call ui.navigate '{"url":"..."}'
 ```
 
 CLI method names are the tool names with `browse_` → `ui.` (`get_tree`, `act`, `navigate`,

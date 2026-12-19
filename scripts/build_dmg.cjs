@@ -10,7 +10,7 @@
 // （ALLOW_ELECTRON_BUILDER_AS_PRODUCTION_DEPENDENCY 只管 electron-builder 自己）。
 //
 // 这条校验的假设是"Electron 应用不该把 electron 当运行时依赖分发"。而本项目的
-// npm 渠道恰恰是这么设计的：`npx -y @glittering0717/ai-browser mcp` 要把 electron
+// npm 渠道恰恰是这么设计的：`npx -y @glittering0717/bface mcp` 要把 electron
 // 装进 node_modules 再拉起来。所以两个渠道对 package.json 的要求是冲突的。
 //
 // 眼前的产物只是一个**未签名、不自动更新**的 dmg，electron-builder 的核心卖点

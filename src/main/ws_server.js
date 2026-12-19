@@ -164,7 +164,7 @@ export function startWSServer(pageManager, port = config.wsPort, onQuit = null, 
     console.error(
       `[ws] 监听失败 ${config.wsBindHost}:${port} — ${code}: ${e.message}`
         + (code === 'EADDRINUSE'
-          ? '（端口已被占用：先关掉另一个 ai-browser，或用 AI_BROWSER_PORT 换一个端口）'
+          ? '（端口已被占用：先关掉另一个 BFace，或用 AI_BROWSER_PORT 换一个端口）'
           : '')
     );
   });

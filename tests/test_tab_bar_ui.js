@@ -1172,7 +1172,7 @@ describe('版本号与在线更新提示（2026-12-17）', () => {
     h2.state.updateCheckResult = {
       ok: true, cached: false, error: null, current: '3.2.0', latest: '3.2.0',
       status: 'up-to-date', update_available: false, checked_at: '2026-12-17T00:00:00.000Z',
-      release_url: 'https://github.com/Glittering/ai-browser/releases/latest',
+      release_url: 'https://github.com/Glittering/BFace/releases/latest',
     };
     click(h2, v);
     await flush();

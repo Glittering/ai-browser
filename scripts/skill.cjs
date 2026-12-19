@@ -5,7 +5,7 @@
 // agent 每次开新会话就只能靠人贴说明书（这就是"每次都要重新学"的真相）。
 //
 // 设计取舍：
-//  - 只写自己管理的目录，靠 .ai-browser-skill 标记文件区分"我装的"和"用户自己写的"。
+//  - 只写自己管理的目录，靠 .bface-skill 标记文件（兼容旧 .ai-browser-skill）区分"我装的"和"用户自己写的"。
 //    没有标记就跳过并提示，绝不覆盖用户手改的技能。
 //  - 不猜路径：每个客户端一个明确常量，装不装得上让用户看见。
 
@@ -18,7 +18,21 @@ const crypto = require('node:crypto');
 const pkg = require('../package.json');
 
 const SKILLS_ROOT = path.join(__dirname, '..', 'skills');
-const MARKER = '.ai-browser-skill';
+const MARKER = '.bface-skill';
+// 旧版安装器留下的标记：仍视为"本工具装的"，升级时才能把旧名技能清走/接管。
+const LEGACY_MARKERS = ['.ai-browser-skill'];
+
+function markerFile(dest) {
+  for (const name of [MARKER, ...LEGACY_MARKERS]) {
+    const file = path.join(dest, name);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+function hasMarker(dest) {
+  return !!markerFile(dest);
+}
 
 // 已知客户端的技能目录。宁可只列确定正确的几个，也不猜。
 // 每个客户端从自己的目录扫 SKILL.md（frontmatter 里 name + description），
@@ -47,7 +61,7 @@ function detectTargets() {
   return TARGETS.map((t) => ({
     ...t,
     exists: fs.existsSync(t.dir),
-    installed: listSkills().filter((s) => fs.existsSync(path.join(t.dir, s, MARKER))),
+    installed: listSkills().filter((s) => hasMarker(path.join(t.dir, s))),
   }));
 }
 
@@ -55,10 +69,10 @@ function detectTargets() {
 //   null = 这个目录没有标记（不是本工具装的，绝不碰）
 //   ''   = 有标记但读不出/格式旧（当作需要重装，不要当成"已是最新"）
 function readMarker(dest) {
-  const marker = path.join(dest, MARKER);
-  if (!fs.existsSync(marker)) return null;
+  const marker = markerFile(dest);
+  if (!marker) return null;
   try {
-    const m = fs.readFileSync(marker, 'utf8').match(/ai-browser\s+(\S+)/);
+    const m = fs.readFileSync(marker, 'utf8').match(/(?:bface|ai-browser)\s+(\S+)/);
     return m ? m[1] : '';
   } catch {
     return '';
@@ -90,10 +104,10 @@ function skillSignature(dir) {
 }
 
 function readSignature(dest) {
-  const marker = path.join(dest, MARKER);
-  if (!fs.existsSync(marker)) return null;
+  const marker = markerFile(dest);
+  if (!marker) return null;
   try {
-    const m = fs.readFileSync(marker, 'utf8').match(/ai-browser\s+\S+\s+([0-9a-f]{4,})/);
+    const m = fs.readFileSync(marker, 'utf8').match(/(?:bface|ai-browser)\s+\S+\s+([0-9a-f]{4,})/);
     return m ? m[1] : '';
   } catch {
     return '';
@@ -101,7 +115,7 @@ function readSignature(dest) {
 }
 
 function markerText(sig) {
-  return `ai-browser ${pkg.version} ${sig}\n`;
+  return `bface ${pkg.version} ${sig}\n`;
 }
 
 // 包里已经删掉的技能，在用户目录里不会自己消失 —— 它会继续被客户端发现、
@@ -115,7 +129,7 @@ function removeOrphans(targetDir) {
   for (const e of fs.readdirSync(targetDir, { withFileTypes: true })) {
     if (!e.isDirectory() || current.has(e.name)) continue;
     const dir = path.join(targetDir, e.name);
-    if (!fs.existsSync(path.join(dir, MARKER))) continue;
+    if (!hasMarker(dir)) continue;
     fs.rmSync(dir, { recursive: true, force: true });
     removed.push(e.name);
   }
@@ -237,9 +251,9 @@ function install({ dir, all }) {
 }
 
 function printEntry() {
-  const entry = path.join(SKILLS_ROOT, 'ai-browser', 'SKILL.md');
+  const entry = path.join(SKILLS_ROOT, 'bface', 'SKILL.md');
   if (!fs.existsSync(entry)) {
-    console.error('[skill] 找不到 skills/ai-browser/SKILL.md');
+    console.error('[skill] 找不到 skills/bface/SKILL.md');
     return 1;
   }
   process.stdout.write(fs.readFileSync(entry, 'utf8'));
@@ -251,7 +265,7 @@ function run(argv) {
 
   if (sub === 'list') {
     const skills = listSkills();
-    console.log(`ai-browser ${pkg.version} 附带 ${skills.length} 个技能：${skills.join(', ')}\n`);
+    console.log(`BFace（双面） ${pkg.version} 附带 ${skills.length} 个技能：${skills.join(', ')}\n`);
     const rows = detectTargets();
     for (const t of rows) {
       const state = !t.exists ? '目录不存在' : t.installed.length ? `已装 ${t.installed.length} 个` : '未装';
@@ -265,11 +279,12 @@ function run(argv) {
         const why = d.contentOnly ? `内容变了（版本仍是 ${pkg.version}）` : `${d.from} → ${pkg.version}`;
         console.log(`    ${d.target}/${d.skill}  ${why}`);
       }
-      console.log('  运行 `ai-browser skill install` 刷新。');
+      console.log('  运行 `bface skill install` 刷新。');
     }
-    console.log('\n装上：ai-browser skill install        只装到已存在的客户端目录');
-    console.log('      ai-browser skill install --all  三个位置都装');
-    console.log('      ai-browser skill print          打印入口 SKILL.md（手动粘贴用）');
+    console.log('\n装上：bface skill install        只装到已存在的客户端目录');
+    console.log('      bface skill install --all  全部已安装客户端都装');
+    console.log('      bface skill print          打印入口 SKILL.md（手动粘贴用）');
+    console.log('      （旧命令名 ai-browser skill ... 同样可用）');
     return 0;
   }
 
@@ -280,7 +295,7 @@ function run(argv) {
 
   if (sub === 'print') return printEntry();
 
-  console.error(`[skill] 未知子命令: ${sub}\n用法: ai-browser skill [list|install|print] [--dir <path>] [--all]`);
+  console.error(`[skill] 未知子命令: ${sub}\n用法: bface skill [list|install|print] [--dir <path>] [--all]（旧名 ai-browser skill 同效）`);
   return 2;
 }
 
@@ -302,4 +317,6 @@ module.exports = {
   removeOrphans,
   SKILLS_ROOT,
   MARKER,
+  LEGACY_MARKERS,
+  hasMarker,
 };

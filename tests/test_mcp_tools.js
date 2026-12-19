@@ -271,7 +271,7 @@ describe('MCP tab / group semantics (Bug 2)', () => {
   });
 
   it('BUG2-4: agent 端 skill 文档不得再出现 stale 的 tab / 窗口语义', () => {
-    const tasks = readFileSync(join(process.cwd(), 'skills', 'ai-browser', 'references', 'tasks.md'), 'utf8');
+    const tasks = readFileSync(join(process.cwd(), 'skills', 'bface', 'references', 'tasks.md'), 'utf8');
     expect(tasks, 'tasks.md 仍出现“默认动作落在”这类旧措辞').not.toContain('默认动作落在');
     expect(tasks, 'tasks.md 仍出现“自动接管为 active”这类旧措辞').not.toContain('自动接管为 active');
     expect(tasks, 'tasks.md 必须说明省略 tab 打自己工作页').toContain('自己的工作页');
