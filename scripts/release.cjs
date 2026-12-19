@@ -567,8 +567,15 @@ function publishLegacyNpmAlias(pkgName, version) {
     const pub = spawnSync('npm', ['publish', path.join(tmp, 'package'), '--access', 'public'], { cwd: ROOT, encoding: 'utf8', ...shellOpt });
     const out = `${pub.stdout || ''}${pub.stderr || ''}`;
     if (pub.status === 0) {
-      ok(`${LEGACY_PKG_NAME}@${version} 旧包名兼容版本已发布`);
-      mark('npm publish (legacy)');
+      // npm 11+ 会把更新先放进 staged 队列，命令返回 0 不代表 registry 已可读；
+      // 必须像新包一样等索引可见，否则发版摘要会假绿、旧入口还会拿到旧版本。
+      const w = waitForNpmVersion(LEGACY_PKG_NAME, version, 300000);
+      if (w.ok) {
+        ok(`${LEGACY_PKG_NAME}@${version} 旧包名兼容版本已发布（等了 ${w.waited}s）`);
+        mark('npm publish (legacy)');
+      } else {
+        warn(`${LEGACY_PKG_NAME}@${version} 尚未被 registry 索引（${w.lastCode}），旧包名可能仍是旧版本`);
+      }
     } else if (/EPUBLISHCONFLICT|cannot publish over|already present/i.test(out)) {
       warn(`${LEGACY_PKG_NAME}@${version} 已存在，跳过旧包名发布`);
     } else {
